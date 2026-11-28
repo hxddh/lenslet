@@ -33,6 +33,69 @@ struct Summary {
     functions: Functions,
     retries: Retries,
     timing: Timing,
+    /// The failures, grouped by what failed and how, most first.
+    groups: Vec<FailureGroup>,
+    /// The dead-letter queues holding messages: each one's name, how many it
+    /// holds, and how many came since the run started.
+    dead_letters: Vec<(String, u64, u64)>,
+}
+
+/// Failures of one operation with one error.
+#[derive(Clone, Debug, PartialEq)]
+struct FailureGroup {
+    service: String,
+    operation: String,
+    code: String,
+    count: usize,
+}
+
+/// The run's failures grouped by service, operation and error, most first.
+fn groups(scope: &[&Arc<Call>]) -> Vec<FailureGroup> {
+    let mut counts: std::collections::BTreeMap<(&str, &str, String), usize> = Default::default();
+    for c in scope.iter().filter(|c| c.failed() && !c.unsupported) {
+        let code = c
+            .failure
+            .as_ref()
+            .map_or_else(|| c.status.to_string(), |f| f.code.clone());
+        *counts.entry((&c.service, &c.operation, code)).or_default() += 1;
+    }
+    let mut groups: Vec<FailureGroup> = counts
+        .into_iter()
+        .map(|((service, operation, code), count)| FailureGroup {
+            service: service.to_string(),
+            operation: operation.to_string(),
+            code,
+            count,
+        })
+        .collect();
+    groups.sort_by_key(|g| std::cmp::Reverse(g.count));
+    groups
+}
+
+/// The dead-letter queues that hold messages, and how many came since
+/// `run` started (all of them, for no run).
+fn dead_letters(resources: &[crate::session::Group], run: Option<&Run>) -> Vec<(String, u64, u64)> {
+    resources
+        .iter()
+        .filter(|g| g.service == "sqs")
+        .flat_map(|g| g.items.iter())
+        .filter(|q| q.dead_letter)
+        .filter_map(|q| {
+            let now = q.count?;
+            let came = match run {
+                Some(run) => {
+                    let then = run
+                        .dead_letters
+                        .iter()
+                        .find(|(name, _)| *name == q.name)
+                        .map_or(0, |(_, n)| *n);
+                    now.saturating_sub(then)
+                }
+                None => now,
+            };
+            (came > 0).then(|| (q.name.clone(), now, came))
+        })
+        .collect()
 }
 
 /// What the functions a run invoked spent, from their runs' `REPORT`s.
@@ -221,15 +284,18 @@ fn timing(scope: &[&Arc<Call>]) -> Timing {
 /// last run of the same command: whether the fix worked.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Compared {
-    fixed: Vec<String>,
-    new: Vec<String>,
+    /// Each with the call that failed so: in the run before, in this one.
+    fixed: Vec<(String, usize)>,
+    new: Vec<(String, usize)>,
     /// How many failures both have.
     still: usize,
 }
 
-/// The failures of the run `id`, each once: what failed, and how.
-fn failures(calls: &[Arc<Call>], id: u64) -> std::collections::BTreeSet<String> {
-    calls
+/// The failures of the run `id`, each once: what failed, and how, and the
+/// first call that failed so.
+fn failures(calls: &[Arc<Call>], id: u64) -> std::collections::BTreeMap<String, usize> {
+    let mut failures = std::collections::BTreeMap::new();
+    for (what, seq) in calls
         .iter()
         .filter(|c| c.run == Some(id) && c.failed() && !c.unsupported)
         .map(|c| {
@@ -242,13 +308,19 @@ fn failures(calls: &[Arc<Call>], id: u64) -> std::collections::BTreeSet<String> 
                 .as_deref()
                 .map(|t| format!(" {t}"))
                 .unwrap_or_default();
-            format!(
-                "{} {}{target} · {code}",
-                service_title(&c.service),
-                c.operation
+            (
+                format!(
+                    "{} {}{target} · {code}",
+                    service_title(&c.service),
+                    c.operation
+                ),
+                c.seq,
             )
         })
-        .collect()
+    {
+        failures.entry(what).or_insert(seq);
+    }
+    failures
 }
 
 /// `run` against the last run before it of the same command, both over.
@@ -263,15 +335,27 @@ fn compared(calls: &[Arc<Call>], runs: &[Run], run: &Run) -> Option<Compared> {
         return None;
     }
     let (then, now) = (failures(calls, before.id), failures(calls, run.id));
+    let only = |a: &std::collections::BTreeMap<String, usize>,
+                b: &std::collections::BTreeMap<String, usize>| {
+        a.iter()
+            .filter(|(what, _)| !b.contains_key(*what))
+            .map(|(what, seq)| (what.clone(), *seq))
+            .collect()
+    };
     Some(Compared {
-        fixed: then.difference(&now).cloned().collect(),
-        new: now.difference(&then).cloned().collect(),
-        still: then.intersection(&now).count(),
+        fixed: only(&then, &now),
+        new: only(&now, &then),
+        still: then.keys().filter(|what| now.contains_key(*what)).count(),
     })
 }
 
 impl Summary {
-    fn of(calls: &[Arc<Call>], run: Option<Run>, runs: &[Run]) -> Summary {
+    fn of(
+        calls: &[Arc<Call>],
+        run: Option<Run>,
+        runs: &[Run],
+        resources: &[crate::session::Group],
+    ) -> Summary {
         let id = run.as_ref().map(|r| r.id);
         let scope: Vec<&Arc<Call>> = calls
             .iter()
@@ -337,6 +421,8 @@ impl Summary {
             functions: functions(&scope),
             retries: retries(&scope),
             timing: timing(&scope),
+            groups: groups(&scope),
+            dead_letters: dead_letters(resources, run.as_ref()),
             run,
         }
     }
@@ -345,8 +431,8 @@ impl Summary {
 /// One line on what changed since the last run of the command; `None` when
 /// neither run failed.
 fn compared_line(c: &Compared) -> Option<String> {
-    let names = |list: &[String]| {
-        let mut shown: Vec<&str> = list.iter().take(2).map(String::as_str).collect();
+    let names = |list: &[(String, usize)]| {
+        let mut shown: Vec<&str> = list.iter().take(2).map(|(n, _)| n.as_str()).collect();
         if list.len() > 2 {
             shown.push("…");
         }
@@ -398,7 +484,8 @@ pub fn summary(ui: Ui) -> impl IntoElement {
                 .with(|s| s.runs.iter().find(|r| r.id == id).cloned()),
             _ => None,
         };
-        ui.snap.with(|s| Summary::of(&s.calls, run, &s.runs))
+        ui.snap
+            .with(|s| Summary::of(&s.calls, run, &s.runs, &s.resources))
     });
     let status = move || {
         summary.with(|s| match &s.run {
@@ -698,6 +785,173 @@ pub fn summary(ui: Ui) -> impl IntoElement {
                     .text_color(accent()),
             )
     };
+    // The failures and fixes the comparison names, each opening its call.
+    let compared_calls = when(
+        move || {
+            summary.with(|s| {
+                s.compared
+                    .as_ref()
+                    .is_some_and(|c| !c.fixed.is_empty() || !c.new.is_empty())
+            })
+        },
+        move || {
+            let entry = |new: bool, i: usize| {
+                when(
+                    move || {
+                        summary.with(|s| {
+                            s.compared.as_ref().is_some_and(|c| {
+                                if new {
+                                    c.new.len() > i
+                                } else {
+                                    c.fixed.len() > i
+                                }
+                            })
+                        })
+                    },
+                    move || {
+                        link(
+                            Box::new(move |s| {
+                                let c = s.compared.as_ref();
+                                let list = c.map(|c| if new { &c.new } else { &c.fixed });
+                                list.and_then(|l| l.get(i))
+                                    .map(|(what, _)| {
+                                        format!(
+                                            "{} {what}",
+                                            if new {
+                                                t("New:", "新增：")
+                                            } else {
+                                                t("Fixed:", "已修好：")
+                                            }
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            }),
+                            Box::new(move |s| {
+                                let c = s.compared.as_ref();
+                                let list = c.map(|c| if new { &c.new } else { &c.fixed });
+                                if let Some((_, seq)) = list.and_then(|l| l.get(i)) {
+                                    ui.show_call(*seq);
+                                }
+                            }),
+                        )
+                    },
+                )
+            };
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(entry(true, 0))
+                .child(entry(true, 1))
+                .child(entry(true, 2))
+                .child(entry(false, 0))
+                .child(entry(false, 1))
+                .child(entry(false, 2))
+        },
+    );
+    // The failures grouped: what failed how often, each listing its calls.
+    let failure_groups = when(
+        move || {
+            summary.with(|s| s.groups.len() > 1 || s.groups.first().is_some_and(|g| g.count > 1))
+        },
+        move || {
+            let group = |i: usize| {
+                when(
+                    move || summary.with(|s| s.groups.len() > i),
+                    move || {
+                        link(
+                            Box::new(move |s| {
+                                s.groups
+                                    .get(i)
+                                    .map(|g| {
+                                        format!(
+                                            "{} {} · {} ×{}",
+                                            service_title(&g.service),
+                                            g.operation,
+                                            g.code,
+                                            g.count
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            }),
+                            Box::new(move |s| {
+                                if let Some(g) = s.groups.get(i) {
+                                    ui.filter.set(Filter::Failed);
+                                    ui.service.set(Some(g.service.clone()));
+                                    ui.query.set(g.code.clone());
+                                }
+                            }),
+                        )
+                    },
+                )
+            };
+            let mut parts = view().flex_row().flex_wrap().gap(px(6.0)).flex_1();
+            for i in 0..5 {
+                parts = parts.child(group(i));
+            }
+            parts = parts.child(
+                text(move || {
+                    summary.with(|s| match s.groups.len() {
+                        n if n > 5 => format!("+{}", n - 5),
+                        _ => String::new(),
+                    })
+                })
+                .text_size(small())
+                .text_color(secondary_text()),
+            );
+            line(|| ts("Failures", "失败"), parts.into_element())
+        },
+    );
+    // Messages that went to a dead-letter queue: an asynchronous failure's
+    // last stop.
+    let dead_letters = when(
+        move || summary.with(|s| !s.dead_letters.is_empty()),
+        move || {
+            let queue = |i: usize| {
+                when(
+                    move || summary.with(|s| s.dead_letters.len() > i),
+                    move || {
+                        link(
+                            Box::new(move |s| {
+                                let in_run = s.run.is_some();
+                                s.dead_letters
+                                    .get(i)
+                                    .map(|(name, holds, came)| {
+                                        match (in_run, super::lang().get()) {
+                                            (true, super::Lang::Zh) => {
+                                                format!("运行开始后有 {came} 条消息进入 {name}")
+                                            }
+                                            (true, super::Lang::En) => format!(
+                                                "{came} message{} went to {name} since the run started",
+                                                if *came == 1 { "" } else { "s" }
+                                            ),
+                                            (false, super::Lang::Zh) => {
+                                                format!("{name} 中有 {holds} 条消息")
+                                            }
+                                            (false, super::Lang::En) => format!(
+                                                "{name} holds {holds} message{}",
+                                                if *holds == 1 { "" } else { "s" }
+                                            ),
+                                        }
+                                    })
+                                    .unwrap_or_default()
+                            }),
+                            Box::new(move |s| {
+                                if let Some((name, ..)) = s.dead_letters.get(i) {
+                                    ui.page.set(Page::Resource("sqs", name.clone()));
+                                }
+                            }),
+                        )
+                    },
+                )
+            };
+            let mut parts = view().flex_row().flex_wrap().gap(px(6.0)).flex_1();
+            for i in 0..4 {
+                parts = parts.child(queue(i));
+            }
+            line(|| ts("Dead letters", "死信"), parts.into_element())
+        },
+    );
     let took = |ms: u64| crate::functions::ms_label(ms as f64);
     // In AWS and out of it, the slowest calls, how long AWS took to act.
     let time = when(
@@ -1016,7 +1270,10 @@ pub fn summary(ui: Ui) -> impl IntoElement {
         .child(chips)
         .child(cut)
         .child(since)
+        .child(compared_calls)
         .child(failure)
+        .child(failure_groups)
+        .child(dead_letters)
         .child(time)
         .child(functions)
         .child(services)
@@ -1043,6 +1300,7 @@ mod tests {
             generation: 0,
             undone: false,
             cut: false,
+            dead_letters: Vec::new(),
         }
     }
 
@@ -1073,7 +1331,10 @@ mod tests {
         let c = compared(&calls, &runs, &runs[2]).expect("an earlier run of pytest");
         assert_eq!(
             c.fixed,
-            vec!["Lambda Invoke fn/resize · AccessDeniedException".to_string()]
+            vec![(
+                "Lambda Invoke fn/resize · AccessDeniedException".to_string(),
+                0
+            )]
         );
         assert!(c.new.is_empty());
         assert_eq!(c.still, 1);
@@ -1165,5 +1426,48 @@ mod tests {
                 throttled: 3
             }
         );
+    }
+
+    #[test]
+    fn groups_failures_by_what_failed_and_how() {
+        let calls = vec![
+            failed(1, "AccessDeniedException"),
+            failed(1, "ValueError"),
+            failed(1, "AccessDeniedException"),
+        ];
+        let scope: Vec<&Arc<Call>> = calls.iter().collect();
+        let g = groups(&scope);
+        assert_eq!(g.len(), 2);
+        assert_eq!(
+            (g[0].code.as_str(), g[0].count),
+            ("AccessDeniedException", 2)
+        );
+        assert_eq!(g[1].count, 1);
+    }
+
+    #[test]
+    fn says_what_went_to_a_dead_letter_queue_since_a_run_started() {
+        let queue = |name: &str, count: u64, dead_letter: bool| crate::session::Resource {
+            name: name.into(),
+            id: name.into(),
+            count: Some(count),
+            dead_letter,
+        };
+        let resources = vec![crate::session::Group {
+            service: "sqs",
+            items: vec![
+                queue("orders", 4, false),
+                queue("orders-dlq", 5, true),
+                queue("old-dlq", 2, true),
+            ],
+        }];
+        let mut r = run(1, "pytest");
+        r.dead_letters = vec![("orders-dlq".into(), 2), ("old-dlq".into(), 2)];
+        assert_eq!(
+            dead_letters(&resources, Some(&r)),
+            vec![("orders-dlq".to_string(), 5, 3)]
+        );
+        // Everything since Lenslet started: what each holds.
+        assert_eq!(dead_letters(&resources, None).len(), 2);
     }
 }

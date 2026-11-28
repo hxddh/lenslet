@@ -482,6 +482,41 @@ fn summary(ui: Ui, call: Held) -> impl IntoElement {
             ))
         },
     );
+    // A call a role's own policies keep from it (a Deny, its boundary, the
+    // session's policy): the fix is on the role, so open it.
+    let blocking_role = move || {
+        call.with(|c| {
+            let c = c.as_ref()?;
+            let f = c.0.failure.as_ref()?;
+            let message = f.message.as_deref()?;
+            use lenslet_core::problem::Denial;
+            match lenslet_core::problem::denial(&f.code, message)? {
+                Denial::Denied | Denial::Boundary | Denial::Session => {
+                    crate::resources::denied_role(message)
+                }
+                _ => None,
+            }
+        })
+    };
+    let show_role = when(
+        move || blocking_role().is_some(),
+        move || {
+            view().flex_row().child(push_button(
+                move || {
+                    format!(
+                        "{} {}",
+                        t("Show Role", "查看角色"),
+                        blocking_role().unwrap_or_default()
+                    )
+                },
+                move || {
+                    if let Some(role) = blocking_role() {
+                        ui.page.set(super::Page::Resource("iam", role));
+                    }
+                },
+            ))
+        },
+    );
     // A call a resource's own policy denied: the statement that policy needs
     // for the caller, to add there. Lenslet does not change the policy.
     let resource_statement = move || {
@@ -578,6 +613,7 @@ fn summary(ui: Ui, call: Held) -> impl IntoElement {
         .pt(px(12.0))
         .child(failure)
         .child(grant)
+        .child(show_role)
         .child(statement)
         .child(printed)
         .child(origin)

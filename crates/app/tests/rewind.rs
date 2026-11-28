@@ -115,6 +115,7 @@ fn rewinding_a_run_puts_the_account_back() {
             name: role.clone(),
             id: role.clone(),
             count: None,
+            dead_letter: false,
         },
     ));
     assert!(
@@ -240,4 +241,66 @@ fn rewinding_a_run_puts_the_account_back() {
     assert_eq!(saved, reopened, "the opened account is the saved one");
     assert_eq!(py(&engine, "invoke"), "ok");
     assert!(py(&engine, "policy").contains("table/carts"));
+
+    // Writes past a table's provisioned capacity: throttled, and the SDK
+    // tried again; Lenslet counts the attempts.
+    mark(Mark::Start("throttle".into()));
+    let gave_up = py(&engine, "throttle");
+    mark(Mark::End(0));
+    // The script signs with its own key, not the terminal's: its calls are
+    // told by the table they write to.
+    let snap = engine.snapshot();
+    let slow = |c: &&std::sync::Arc<lenslet::session::Call>| {
+        c.operation == "PutItem"
+            && c.target
+                .as_deref()
+                .is_some_and(|t| t.contains("table/slow"))
+    };
+    let throttled = snap
+        .calls
+        .iter()
+        .filter(slow)
+        .filter(|c| {
+            c.failure
+                .as_ref()
+                .is_some_and(|f| f.code == "ProvisionedThroughputExceededException")
+        })
+        .count();
+    let retries = snap
+        .calls
+        .iter()
+        .filter(slow)
+        .filter(|c| c.is_retry())
+        .count();
+    println!("throttled {throttled}, retried {retries}, gave up on {gave_up}");
+    assert!(
+        throttled > 0 && retries > 0,
+        "throttled {throttled}, retried {retries}"
+    );
+
+    // A message a failing function could not take ends in its queue's
+    // dead-letter queue; the queue is known for one.
+    mark(Mark::Start("deadletter".into()));
+    assert_eq!(py(&engine, "deadletter"), "1");
+    mark(Mark::End(0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let dlq = engine.snapshot().resources.iter().find_map(|g| {
+            g.items
+                .iter()
+                .find(|q| g.service == "sqs" && q.name == "orders-dlq")
+                .cloned()
+        });
+        if dlq
+            .as_ref()
+            .is_some_and(|q| q.dead_letter && q.count == Some(1))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dead-letter queue: {dlq:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }

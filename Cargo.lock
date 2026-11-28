@@ -5050,7 +5050,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lenslet"
-version = "18.1.0"
+version = "18.2.0"
 dependencies = [
  "aws-emulator-engine",
  "aws-emulator-server",
@@ -5088,7 +5088,7 @@ dependencies = [
 
 [[package]]
 name = "lenslet-core"
-version = "18.1.0"
+version = "18.2.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -7042,6 +7042,7 @@ dependencies = [
 name = "python-guest-substrate"
 version = "0.1.0"
 dependencies = [
+ "malachite-bigint",
  "nix 0.31.4",
  "rustpython-pylib",
  "rustpython-ruff_python_ast",
@@ -9880,6 +9881,7 @@ dependencies = [
  "service-com-amazonaws-s3tables-s3tablebuckets",
  "service-com-amazonaws-sts-awssecuritytokenservicev20110615",
  "service-common",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tokio",
  "tracing",

@@ -135,6 +135,8 @@ pub struct Resource {
     pub id: String,
     /// A count: objects, items, messages.
     pub count: Option<u64>,
+    /// A queue that is another queue's dead-letter queue.
+    pub dead_letter: bool,
 }
 
 /// The resources one service holds.
@@ -170,6 +172,8 @@ pub struct Run {
     /// Some of its calls are no longer kept (the list keeps the latest
     /// 20,000): what is said of it is of the calls that are.
     pub cut: bool,
+    /// The dead-letter queues and the messages each held as it started.
+    pub dead_letters: Vec<(String, u64)>,
 }
 
 /// A call from outside that changed the account, kept as it was sent, so
@@ -339,6 +343,9 @@ struct Inner {
     log_bytes: usize,
     /// The log no longer holds everything (it grew past its limit).
     log_broken: bool,
+    /// How many times the log changed: whether the account kept on disk
+    /// is behind.
+    log_changes: u64,
     /// The calls, in order of `seq`.
     calls: Vec<Arc<Call>>,
     next_seq: usize,
@@ -622,6 +629,14 @@ impl Session {
         inner.next_run += 1;
         let id = inner.next_run;
         let generation = inner.generation;
+        let dead_letters = inner
+            .resources
+            .iter()
+            .filter(|g| g.service == "sqs")
+            .flat_map(|g| g.items.iter())
+            .filter(|q| q.dead_letter)
+            .map(|q| (q.name.clone(), q.count.unwrap_or(0)))
+            .collect();
         inner.runs.push(Run {
             id,
             command,
@@ -631,6 +646,7 @@ impl Session {
             generation,
             undone: false,
             cut: false,
+            dead_letters,
         });
         inner.current = Some(id);
         inner.version += 1;
@@ -667,6 +683,7 @@ impl Session {
         inner.log.clear();
         inner.log_bytes = 0;
         inner.log_broken = false;
+        inner.log_changes += 1;
         for run in &mut inner.runs {
             run.undone = true;
         }
@@ -694,6 +711,7 @@ impl Session {
             inner.log.clear();
             inner.log_bytes = 0;
             inner.log_broken = true;
+            inner.log_changes += 1;
             for run in &mut inner.runs {
                 run.undone = true;
             }
@@ -701,6 +719,7 @@ impl Session {
             return;
         }
         inner.log.push(sent);
+        inner.log_changes += 1;
     }
 
     /// What changed the account since it was empty, to save it.
@@ -718,7 +737,13 @@ impl Session {
         let mut inner = self.lock();
         inner.log_bytes = log.iter().map(Sent::size).sum();
         inner.log = log;
+        inner.log_changes += 1;
         inner.version += 1;
+    }
+
+    /// How many times what made the account has changed.
+    pub fn log_changes(&self) -> u64 {
+        self.lock().log_changes
     }
 
     /// Whether the account can go back to before the run `id`.
@@ -752,6 +777,7 @@ impl Session {
         let at_ms = inner.rewind_start(id)?;
         inner.log_bytes = log.iter().map(Sent::size).sum();
         inner.log = log;
+        inner.log_changes += 1;
         for run in &mut inner.runs {
             if run.started_ms >= at_ms {
                 run.undone = true;

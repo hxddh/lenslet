@@ -288,6 +288,35 @@ impl Engine {
         }
     }
 
+    /// Keep the account in Lenslet's own file as it changes (a few seconds
+    /// after each change), and give back the one kept as Lenslet last ran:
+    /// its file and when it was saved. For the window: an engine in a test
+    /// keeps nothing.
+    pub fn keep_account(&self) -> Option<(std::path::PathBuf, std::time::SystemTime)> {
+        let dir = crate::account::kept_dir()?;
+        let last = crate::account::set_aside_last(&dir);
+        let session = self.session.clone();
+        self.runtime.spawn(async move {
+            let mut kept = session.log_changes();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let changes = session.log_changes();
+                if changes == kept {
+                    continue;
+                }
+                kept = changes;
+                let (session, dir) = (session.clone(), dir.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    // An account too large to keep whole is not kept.
+                    let log = session.log().unwrap_or_default();
+                    crate::account::keep(&dir, &log)
+                })
+                .await;
+            }
+        });
+        last
+    }
+
     /// The account as a file's text, to save it: made on the engine's
     /// threads (it can be large).
     pub fn save_account(&self) -> impl Future<Output = Result<String, String>> + use<> {

@@ -91,6 +91,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                 id: name.clone(),
                 name,
                 count,
+                dead_letter: false,
             });
         }
     }
@@ -116,13 +117,16 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                 id: name.clone(),
                 name,
                 count,
+                dead_letter: false,
             });
         }
     }
     add("dynamodb", tables);
 
-    // SQS: queues and the messages waiting in them.
+    // SQS: queues and the messages waiting in them, and which are other
+    // queues' dead-letter queues.
     let mut queues = Vec::new();
+    let mut dead_letter_queues = std::collections::HashSet::new();
     if let Some(v) = ask
         .json("sqs", "AmazonSQS.ListQueues", "1.0", json!({}))
         .await
@@ -133,22 +137,36 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                     "sqs",
                     "AmazonSQS.GetQueueAttributes",
                     "1.0",
-                    json!({"QueueUrl": url, "AttributeNames": ["ApproximateNumberOfMessages"]}),
+                    json!({"QueueUrl": url, "AttributeNames": ["ApproximateNumberOfMessages", "RedrivePolicy"]}),
                 )
-                .await
-                .and_then(|v| {
-                    v["Attributes"]["ApproximateNumberOfMessages"]
-                        .as_str()?
-                        .parse::<u64>()
-                        .ok()
-                });
+                .await;
+            let count = waiting.as_ref().and_then(|v| {
+                v["Attributes"]["ApproximateNumberOfMessages"]
+                    .as_str()?
+                    .parse::<u64>()
+                    .ok()
+            });
+            // The queue its failed messages go to.
+            if let Some(target) = waiting
+                .as_ref()
+                .and_then(|v| v["Attributes"]["RedrivePolicy"].as_str())
+                .and_then(|p| serde_json::from_str::<Value>(p).ok())
+                .and_then(|p| p["deadLetterTargetArn"].as_str().map(str::to_string))
+            {
+                dead_letter_queues
+                    .insert(target.rsplit(':').next().unwrap_or_default().to_string());
+            }
             let name = url.rsplit('/').next().unwrap_or(&url).to_string();
             queues.push(Resource {
                 name,
                 id: url,
-                count: waiting,
+                count,
+                dead_letter: false,
             });
         }
+    }
+    for queue in &mut queues {
+        queue.dead_letter = dead_letter_queues.contains(&queue.name);
     }
     add("sqs", queues);
 
@@ -227,6 +245,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                         id: n.clone(),
                         name: n,
                         count: None,
+                        dead_letter: false,
                     })
                     .collect()
             })
@@ -253,6 +272,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                             name: a["AliasName"].as_str()?.to_string(),
                             id: a["TargetKeyId"].as_str().unwrap_or_default().to_string(),
                             count: None,
+                            dead_letter: false,
                         })
                     })
                     .take(MAX_ITEMS)
@@ -272,6 +292,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                         id: n.clone(),
                         name: n,
                         count: None,
+                        dead_letter: false,
                     })
                     .collect()
             })
@@ -871,6 +892,7 @@ fn list(value: &Value, name: &str, id: &str) -> Vec<Resource> {
                 name,
                 id,
                 count: None,
+                dead_letter: false,
             })
         })
         .take(MAX_ITEMS)
@@ -882,6 +904,7 @@ fn named_by_arn(arn: &str) -> Resource {
         name: arn.rsplit(':').next().unwrap_or(arn).to_string(),
         id: arn.to_string(),
         count: None,
+        dead_letter: false,
     }
 }
 
