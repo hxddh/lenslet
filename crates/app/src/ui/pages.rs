@@ -64,6 +64,39 @@ fn welcome_steps(ui: Ui) -> impl IntoElement {
                     .text_color(secondary_text()),
                 ),
         )
+        .child(when(
+            || super::last_account().is_some(),
+            move || {
+                // The account kept as Lenslet last ran: offered, never opened unasked.
+                nsh_base::button()
+                    .on_press(move || ui.open_last_account())
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(fill_bg())
+                    .hover(|s| s.bg(hover_bg()))
+                    .child(icon(Icon::Restart, 15.0))
+                    .child(
+                        text(move || ts("Open the account from last time", "打开上次的账户"))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1(),
+                    )
+                    .child(
+                        text(move || {
+                            let saved = super::last_account().map(|(_, at)| super::ago(*at)).unwrap_or_default();
+                            match super::lang().get() {
+                                super::Lang::Zh => format!("{saved}保存"),
+                                super::Lang::En => format!("saved {saved}"),
+                            }
+                        })
+                        .text_size(small())
+                        .text_color(secondary_text()),
+                    )
+            },
+        ))
         .child(
             view()
                 .gap(px(8.0))

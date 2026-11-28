@@ -14,15 +14,17 @@ inside AWS:
   made, and the first thing that failed and why. It also shows what the run
   changed, the IAM policy it needed, and how it spent its time: waiting on
   AWS, its slowest calls, each service, the SDKs' retries and throttling,
-  and what its functions spent (duration, cold starts, memory).
+  and what its functions spent (duration, cold starts, memory). Failures
+  are grouped by what failed and how; F8 steps through them.
 - **What AWS did because of it.** The calls are a tree. Under the upload sits
   the function its notification invoked, and under the function its own calls
   to DynamoDB, and why one was denied. Deliveries, triggers and your
   functions' code are all there: a function that failed is a failed call,
   with its error, what it printed and what its run spent, whether you
   invoked it or a notification did; so is a state machine's execution that
-  failed, with the state it failed in. On AWS this takes CloudTrail, X-Ray
-  and CloudWatch together.
+  failed, with the state it failed in, and so is a message that ended in a
+  dead-letter queue. On AWS this takes CloudTrail, X-Ray and CloudWatch
+  together.
 - **Your code or the emulator?** When a call fails, Lenslet says whether
   AWS Emulator is known to differ from AWS there, from the emulator's own
   list of what it does not do yet, with a link to the issue.
@@ -32,7 +34,8 @@ inside AWS:
   the statement a resource's policy needs). Rewind and Run Again puts the
   account back as it was before the run, in seconds, and runs the command
   again; the run says what changed since it last ran.
-- **Keep the account.** Save the account to a file and open it again later,
+- **Keep the account.** Lenslet offers the account you had when it starts
+  again. Save the account to a file and open it again later,
   or on a teammate's machine: Lenslet builds it again from the calls that
   made it.
 - **Every resource, opened.** Buckets, tables, queues, topics, functions, log
@@ -91,9 +94,10 @@ and the rest still reach your shell.
 S3, DynamoDB, SQS, SNS, STS, IAM, KMS, Lambda, Secrets Manager, SSM
 Parameter Store, EventBridge, CloudWatch Logs, Step Functions and Kinesis.
 
-The account is `000000000000` in `us-east-1`. It lives in memory: quitting
-Lenslet or starting a new empty account throws it away, unless you save it
-(File → Save Account). Request signatures are not checked, so any
+The account is `000000000000` in `us-east-1`. It lives in memory; Lenslet
+also keeps it in a file of its own as it changes, and offers it back (never
+opens it unasked) the next time it starts. Starting a new empty account
+throws it away, unless you save it (File → Save Account). Request signatures are not checked, so any
 credentials work.
 
 ## Install

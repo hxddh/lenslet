@@ -1,3 +1,46 @@
+# Lenslet 18.2.0
+
+Many failures, read at a glance; where an asynchronous failure ends up; and
+the account you had, offered back when Lenslet starts.
+
+## Many failures, read at a glance
+- **Failures, grouped.** A run's summary groups its failures by what failed
+  and how (`DynamoDB PutItem · AccessDeniedException ×8`), most first.
+  Click one to list those calls.
+- **Since the last run, by name.** The comparison with the last run of the
+  same command names what is fixed and what is new, each opening its call.
+- **Next Failure** (F8, and Shift+F8 back) steps through the failed calls in
+  the list.
+
+## Where an asynchronous failure ends up
+- **Dead-letter queues.** Lenslet knows which queues are other queues'
+  dead-letter queues. A run's summary says how many messages went to one
+  since it started (a function that kept failing on them), and opens it.
+- **The fix is on the role?** For a call an explicit Deny, a permissions
+  boundary or a session policy kept from a role, the inspector opens the
+  role.
+
+## The account you had
+- Lenslet keeps the account in a file of its own, a few seconds after each
+  change. The next time it starts, the welcome page offers **Open the
+  account from last time**, and so does File → Open Last Account. It is
+  never opened unasked; a new empty account keeps nothing.
+
+## Under the hood
+- **AWS Emulator** is at its latest, with fixes in Step Functions (nested
+  activity tasks, Map concurrency), DynamoDB, Lambda and SSM.
+- A running Step Functions execution is looked at less often the longer it
+  runs (at most every 5 seconds), not every second.
+- Releases build each macOS architecture on its own runner at the same
+  time.
+- The retries a run's summary counts are now tested end to end: a table
+  provisioned for one write a second, written to as fast as boto3 can.
+- Every Rust dependency is at its latest release.
+
+## Known limits
+- On macOS a function's memory is not measured, so its memory size is not
+  enforced or shown; its timeout is.
+
 # Lenslet 18.1.0
 
 What CloudWatch and X-Ray would tell you about a run, in its summary; the

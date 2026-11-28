@@ -6,6 +6,8 @@ python rewind.py deny  -> a function denied by its role; prints "denied" or "ok"
 python rewind.py invoke -> invoke that function again
 python rewind.py crash  -> a function that fails, invoked and by a notification
 python rewind.py observe -> a function that times out, an execution that fails
+python rewind.py throttle -> writes past a table's provisioned capacity, retried
+python rewind.py deadletter -> a message a failing function sends to a dead-letter queue
 python rewind.py policy -> print its role's inline policies
 python rewind.py dump  -> print the account's contents as JSON
 """
@@ -201,6 +203,45 @@ def observe():
         time.sleep(0.25)
     print(status, end="")
 
+def throttle():
+    """A table provisioned for one write a second, written to as fast as
+    boto3 can: the SDK retries what was throttled."""
+    retrying = boto3.client("dynamodb", **{**c, "config": Config(retries={"mode": "standard", "max_attempts": 4})})
+    ddb.create_table(TableName="slow", KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+                     AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
+                     ProvisionedThroughput={"ReadCapacityUnits": 1, "WriteCapacityUnits": 1})
+    ddb.get_waiter("table_exists").wait(TableName="slow", WaiterConfig={"Delay": 1})
+    failed = 0
+    for i in range(40):
+        try:
+            retrying.put_item(TableName="slow", Item={"id": {"S": f"k{i}"}})
+        except retrying.exceptions.ProvisionedThroughputExceededException:
+            failed += 1
+    print(failed, end="")
+
+def deadletter():
+    """A queue whose failed messages go to a dead-letter queue after one
+    receive, feeding the function that fails."""
+    dlq = sqs.create_queue(QueueName="orders-dlq")["QueueUrl"]
+    dlq_arn = sqs.get_queue_attributes(QueueUrl=dlq, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    src = sqs.create_queue(QueueName="orders", Attributes={
+        "VisibilityTimeout": "1",
+        "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": "1"})})["QueueUrl"]
+    src_arn = sqs.get_queue_attributes(QueueUrl=src, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    esm = lam.create_event_source_mapping(EventSourceArn=src_arn, FunctionName="crasher", BatchSize=1)["UUID"]
+    while lam.get_event_source_mapping(UUID=esm)["State"] != "Enabled":
+        time.sleep(0.5)
+    sqs.send_message(QueueUrl=src, MessageBody="order 1")
+    for _ in range(120):
+        n = int(sqs.get_queue_attributes(QueueUrl=dlq, AttributeNames=["ApproximateNumberOfMessages"])["Attributes"]["ApproximateNumberOfMessages"])
+        if n:
+            break
+        time.sleep(0.5)
+    lam.delete_event_source_mapping(UUID=esm)
+    # A change, so Lenslet looks at the queues again.
+    sqs.tag_queue(QueueUrl=dlq, Tags={"seen": "yes"})
+    print(n, end="")
+
 def policy():
     names = iam.list_role_policies(RoleName="writer-role")["PolicyNames"]
     print(json.dumps({n: iam.get_role_policy(RoleName="writer-role", PolicyName=n)["PolicyDocument"] for n in names}))
@@ -236,4 +277,4 @@ def dump():
         out["roles"][r["RoleName"]] = sorted(iam.list_role_policies(RoleName=r["RoleName"])["PolicyNames"])
     print(json.dumps(out, sort_keys=True))
 
-{"one": one, "two": two, "deny": deny, "invoke": invoke, "crash": crash, "observe": observe, "policy": policy, "dump": dump}[sys.argv[1]]()
+{"one": one, "two": two, "deny": deny, "invoke": invoke, "crash": crash, "observe": observe, "throttle": throttle, "deadletter": deadletter, "policy": policy, "dump": dump}[sys.argv[1]]()

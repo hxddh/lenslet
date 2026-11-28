@@ -8,7 +8,7 @@ on:
       tag:
         description: 'lenslet-v* tag to publish (created at the dispatched commit if it does not exist)'
         required: true
-        default: 'lenslet-v18.1.0'
+        default: 'lenslet-v18.2.0'
 
 permissions:
   contents: write
@@ -81,10 +81,15 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  macos:
+  # Each architecture on its own runner, at the same time; then one
+  # universal app from both.
+  macos-build:
     needs: resolve
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
-    timeout-minutes: 300
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
         with:
@@ -96,14 +101,39 @@ jobs:
           git -C third_party/aws-emulator apply ../../patches/aws-emulator-macos.patch
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked --target aarch64-apple-darwin -p lenslet
-      - run: cargo build --release --locked --target x86_64-apple-darwin -p lenslet
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p lenslet
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-bin-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/lenslet
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    needs: [resolve, macos-build]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-bin-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-bin-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release
       - name: Package
         env:
           TAG: ${{ needs.resolve.outputs.tag }}
-        run: bash scripts/package-macos.sh "${TAG#lenslet-v}" dist
+        run: |
+          chmod +x target/*-apple-darwin/release/lenslet
+          bash scripts/package-macos.sh "${TAG#lenslet-v}" dist
       - uses: actions/upload-artifact@v7
         with:
           name: macos
@@ -120,8 +150,13 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
       - uses: actions/download-artifact@v8
         with:
+          pattern: linux-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos
+          path: dist
       - name: Upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -147,6 +147,29 @@ pub struct Ui {
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+/// The account Lenslet kept as it last ran, if any: its file, and when.
+static LAST_ACCOUNT: OnceLock<Option<(std::path::PathBuf, std::time::SystemTime)>> =
+    OnceLock::new();
+
+/// The account kept as Lenslet last ran, to offer back.
+pub fn last_account() -> Option<&'static (std::path::PathBuf, std::time::SystemTime)> {
+    LAST_ACCOUNT.get()?.as_ref()
+}
+
+/// `5 minutes ago`, `3 days ago`.
+pub fn ago(when: std::time::SystemTime) -> String {
+    let s = when.elapsed().map_or(0, |d| d.as_secs());
+    let (n, en, zh) = match s {
+        s if s < 60 => return ts("just now", "刚才"),
+        s if s < 3600 => (s / 60, "minute", "分钟"),
+        s if s < 86_400 => (s / 3600, "hour", "小时"),
+        s => (s / 86_400, "day", "天"),
+    };
+    match lang().get_untracked() {
+        Lang::Zh => format!("{n} {zh}前"),
+        Lang::En => format!("{n} {en}{} ago", if n == 1 { "" } else { "s" }),
+    }
+}
 
 /// The engine the window shows.
 pub fn engine() -> &'static Engine {
@@ -246,6 +269,32 @@ impl Ui {
         }
         self.selected.set(Some(seq));
         self.inspector.set(true);
+    }
+
+    /// Select the next failed call in the list after the one selected (the
+    /// one before it, `back`), around from the end.
+    pub fn next_failure(&self, back: bool) {
+        let failed: Vec<usize> = self.visible.with_untracked(|rows| {
+            rows.iter()
+                .filter(|r| r.call.failed() && !r.call.unsupported)
+                .map(|r| r.call.seq)
+                .collect()
+        });
+        if failed.is_empty() {
+            self.say(t("No failed calls here", "这里没有失败的调用"));
+            return;
+        }
+        let at = self
+            .selected
+            .get_untracked()
+            .and_then(|seq| failed.iter().position(|&s| s == seq));
+        let next = match (at, back) {
+            (Some(i), false) => (i + 1) % failed.len(),
+            (Some(i), true) => (i + failed.len() - 1) % failed.len(),
+            (None, false) => 0,
+            (None, true) => failed.len() - 1,
+        };
+        self.show_call(failed[next]);
     }
 
     /// Show the calls (of the run on show, else of everything).
@@ -443,9 +492,24 @@ impl Ui {
             let Ok(Some(paths)) = pick_paths(dialog).await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
+            if let Some(path) = paths.into_iter().next() {
+                ui.open_account_file(path).await;
+            }
+        });
+    }
+
+    /// Open the account Lenslet kept as it last ran.
+    pub fn open_last_account(&self) {
+        let Some((path, _)) = last_account() else {
+            return;
+        };
+        let ui = *self;
+        ui.spawn(async move { ui.open_account_file(path.clone()).await });
+    }
+
+    async fn open_account_file(&self, path: std::path::PathBuf) {
+        let ui = *self;
+        {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(e) => return ui.say(e.to_string()),
@@ -471,7 +535,7 @@ impl Ui {
                 )),
                 Err(e) => ui.say(engine_error(e)),
             }
-        });
+        }
     }
 
     pub fn export_session(&self) {
@@ -590,6 +654,7 @@ pub fn App() -> impl IntoElement {
     let started = Engine::start(Engine::port_from_env());
     if let Ok(engine) = &started {
         let _ = ENGINE.set(engine.clone());
+        let _ = LAST_ACCOUNT.set(engine.keep_account());
     }
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
@@ -1108,6 +1173,9 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
             Some("ctrl+shift+o"),
         )
         .on_select(move || ui.open_account()),
+        MenuItem::new(t("Open Last Account", "打开上次的账户"))
+            .disabled(last_account().is_none())
+            .on_select(move || ui.open_last_account()),
         key(
             MenuItem::new(t("Save Account…", "保存账户…")),
             "cmd+s",
@@ -1220,6 +1288,13 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                     ui.show_calls();
                 },
             ),
+            MenuItem::separator(),
+            MenuItem::new(t("Next Failure", "下一个失败"))
+                .shortcut("f8")
+                .on_select(move || ui.next_failure(false)),
+            MenuItem::new(t("Previous Failure", "上一个失败"))
+                .shortcut("shift+f8")
+                .on_select(move || ui.next_failure(true)),
             MenuItem::separator(),
             check("Sidebar", "侧栏", ui.sidebar.get_untracked())
                 .shortcut(&sidebar_key())

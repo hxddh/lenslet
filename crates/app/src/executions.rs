@@ -66,6 +66,9 @@ const FAILED_EXECUTION: &str =
 
 /// How long an execution is watched for.
 const WATCH_FOR: Duration = Duration::from_secs(60 * 60);
+/// The longest it waits between looks at a running execution: a second at
+/// first, twice as long each time it is still running.
+const LOOK_AT_MOST_EVERY_MS: u64 = 5_000;
 
 /// Watch the executions calls started to their end, and mark a call failed
 /// when its execution failed; `StartSyncExecution`'s answer says so at once.
@@ -75,6 +78,9 @@ pub async fn watch(emulator: Emulator, session: Session) {
         execution: String,
         at_ms: u64,
         generation: u64,
+        /// When to look again, and how long it waited last.
+        next_ms: u64,
+        every_ms: u64,
     }
     let mut pending: Vec<Pending> = Vec::new();
     let mut seen = 0usize;
@@ -98,6 +104,8 @@ pub async fn watch(emulator: Emulator, session: Session) {
                     execution,
                     at_ms: call.at_ms,
                     generation: call.generation,
+                    next_ms: 0,
+                    every_ms: 1_000,
                 });
             }
         }
@@ -108,10 +116,14 @@ pub async fn watch(emulator: Emulator, session: Session) {
         let now = crate::session::now_ms();
         let ask = Ask::new(&emulator);
         let mut still = Vec::new();
-        for p in pending {
+        for mut p in pending {
             if p.generation != generation
                 || now.saturating_sub(p.at_ms) > WATCH_FOR.as_millis() as u64
             {
+                continue;
+            }
+            if now < p.next_ms {
+                still.push(p);
                 continue;
             }
             let arn = json!({ "executionArn": p.execution });
@@ -128,7 +140,11 @@ pub async fn watch(emulator: Emulator, session: Session) {
                 continue;
             };
             match description["status"].as_str() {
-                Some("RUNNING") | Some("PENDING_REDRIVE") => still.push(p),
+                Some("RUNNING") | Some("PENDING_REDRIVE") => {
+                    p.next_ms = now + p.every_ms;
+                    p.every_ms = (p.every_ms * 2).min(LOOK_AT_MOST_EVERY_MS);
+                    still.push(p);
+                }
                 Some("FAILED") | Some("TIMED_OUT") => {
                     let mut ask_for = arn;
                     ask_for["reverseOrder"] = true.into();

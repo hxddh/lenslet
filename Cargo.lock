@@ -7042,6 +7042,7 @@ dependencies = [
 name = "python-guest-substrate"
 version = "0.1.0"
 dependencies = [
+ "malachite-bigint",
  "nix 0.31.4",
  "rustpython-pylib",
  "rustpython-ruff_python_ast",
@@ -9880,6 +9881,7 @@ dependencies = [
  "service-com-amazonaws-s3tables-s3tablebuckets",
  "service-com-amazonaws-sts-awssecuritytokenservicev20110615",
  "service-common",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "tokio",
  "tracing",

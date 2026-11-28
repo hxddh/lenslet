@@ -1,6 +1,10 @@
 //! An account as a file: the calls that made it, in order, to send again to
 //! a new engine. Saving the account keeps it past quitting; opening one
 //! builds it again.
+//!
+//! The window also keeps the account it has in a file of its own, a few
+//! seconds after each change, and offers it back the next time Lenslet
+//! starts: never opened unasked.
 
 use crate::session::Sent;
 
@@ -129,6 +133,55 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Where the window keeps its account: the system's place for an app's
+/// data (`~/Library/Application Support/Lenslet` on macOS, the XDG data
+/// folder on Linux, `%APPDATA%\Lenslet` on Windows).
+pub fn kept_dir() -> Option<std::path::PathBuf> {
+    let env = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+    if cfg!(target_os = "macos") {
+        Some(env("HOME")?.join("Library/Application Support/Lenslet"))
+    } else if cfg!(windows) {
+        Some(env("APPDATA")?.join("Lenslet"))
+    } else {
+        Some(
+            env("XDG_DATA_HOME")
+                .filter(|p| p.is_absolute())
+                .or_else(|| Some(env("HOME")?.join(".local/share")))?
+                .join("lenslet"),
+        )
+    }
+}
+
+/// The account kept as Lenslet last ran, set aside (renamed) so that this
+/// run's keeping does not write over it: its path, and when it was saved.
+pub fn set_aside_last(
+    dir: &std::path::Path,
+) -> Option<(std::path::PathBuf, std::time::SystemTime)> {
+    let last = dir.join("account.json");
+    let previous = dir.join("previous-account.json");
+    std::fs::rename(&last, &previous).ok()?;
+    let saved = std::fs::metadata(&previous)
+        .and_then(|m| m.modified())
+        .ok()?;
+    Some((previous, saved))
+}
+
+/// Keep the account `log` made in `dir`, replacing what was kept: written
+/// beside it, then moved into place. An empty account removes it.
+pub fn keep(dir: &std::path::Path, log: &[Sent]) -> std::io::Result<()> {
+    let kept = dir.join("account.json");
+    if log.is_empty() {
+        return match std::fs::remove_file(&kept) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    std::fs::create_dir_all(dir)?;
+    let writing = dir.join("account.json.part");
+    std::fs::write(&writing, to_json(log))?;
+    std::fs::rename(&writing, &kept)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +235,33 @@ mod tests {
         assert_eq!(back[1].issued, vec!["upload-1234".to_string()]);
         assert!(back[0].issued.is_empty() && back[1].grant.is_none());
         assert!(from_json("{\"kind\":\"something else\"}").is_err());
+    }
+
+    #[test]
+    fn keeps_the_account_and_sets_last_times_aside() {
+        let dir = std::env::temp_dir().join(format!("lenslet-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let request = http::Request::builder()
+            .method("PUT")
+            .uri("/bucket")
+            .body(bytes::Bytes::new())
+            .unwrap();
+        let log = vec![crate::session::Sent::of(&request, 1)];
+        keep(&dir, &log).unwrap();
+        assert!(dir.join("account.json").exists());
+        // Set aside for the next run, which offers it back.
+        let (previous, _) = set_aside_last(&dir).expect("kept last time");
+        assert_eq!(
+            from_json(&std::fs::read_to_string(&previous).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!dir.join("account.json").exists());
+        // Emptied: nothing is kept.
+        keep(&dir, &log).unwrap();
+        keep(&dir, &[]).unwrap();
+        assert!(!dir.join("account.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
