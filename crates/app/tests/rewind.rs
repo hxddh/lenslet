@@ -247,22 +247,30 @@ fn rewinding_a_run_puts_the_account_back() {
     mark(Mark::Start("throttle".into()));
     let gave_up = py(&engine, "throttle");
     mark(Mark::End(0));
+    // The script signs with its own key, not the terminal's: its calls are
+    // told by the table they write to.
     let snap = engine.snapshot();
-    let run = snap.runs.last().unwrap().id;
+    let slow = |c: &&std::sync::Arc<lenslet::session::Call>| {
+        c.operation == "PutItem"
+            && c.target
+                .as_deref()
+                .is_some_and(|t| t.contains("table/slow"))
+    };
     let throttled = snap
         .calls
         .iter()
+        .filter(slow)
         .filter(|c| {
-            c.run == Some(run)
-                && c.failure
-                    .as_ref()
-                    .is_some_and(|f| f.code == "ProvisionedThroughputExceededException")
+            c.failure
+                .as_ref()
+                .is_some_and(|f| f.code == "ProvisionedThroughputExceededException")
         })
         .count();
     let retries = snap
         .calls
         .iter()
-        .filter(|c| c.run == Some(run) && c.is_retry())
+        .filter(slow)
+        .filter(|c| c.is_retry())
         .count();
     println!("throttled {throttled}, retried {retries}, gave up on {gave_up}");
     assert!(

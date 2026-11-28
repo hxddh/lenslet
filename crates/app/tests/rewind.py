@@ -205,18 +205,23 @@ def observe():
 
 def throttle():
     """A table provisioned for one write a second, written to as fast as
-    boto3 can: the SDK retries what was throttled."""
+    boto3 can until the SDK gives up on a write: it retried what was
+    throttled."""
     retrying = boto3.client("dynamodb", **{**c, "config": Config(retries={"mode": "standard", "max_attempts": 4})})
     ddb.create_table(TableName="slow", KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
                      AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
                      ProvisionedThroughput={"ReadCapacityUnits": 1, "WriteCapacityUnits": 1})
     ddb.get_waiter("table_exists").wait(TableName="slow", WaiterConfig={"Delay": 1})
+    # About 9 KB each, 9 write units: the table's burst (300 seconds of its
+    # capacity, as on AWS) is spent in a few dozen writes.
+    big = "x" * 9000
     failed = 0
-    for i in range(40):
+    for i in range(80):
         try:
-            retrying.put_item(TableName="slow", Item={"id": {"S": f"k{i}"}})
+            retrying.put_item(TableName="slow", Item={"id": {"S": f"k{i}"}, "body": {"S": big}})
         except retrying.exceptions.ProvisionedThroughputExceededException:
             failed += 1
+            break
     print(failed, end="")
 
 def deadletter():
