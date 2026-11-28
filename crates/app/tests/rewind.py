@@ -230,7 +230,7 @@ def deadletter():
     dlq = sqs.create_queue(QueueName="orders-dlq")["QueueUrl"]
     dlq_arn = sqs.get_queue_attributes(QueueUrl=dlq, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
     src = sqs.create_queue(QueueName="orders", Attributes={
-        "VisibilityTimeout": "1",
+        "VisibilityTimeout": "3",
         "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": "1"})})["QueueUrl"]
     src_arn = sqs.get_queue_attributes(QueueUrl=src, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
     esm = lam.create_event_source_mapping(EventSourceArn=src_arn, FunctionName="crasher", BatchSize=1)["UUID"]
