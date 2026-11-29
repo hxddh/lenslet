@@ -115,7 +115,7 @@ fn rewinding_a_run_puts_the_account_back() {
             name: role.clone(),
             id: role.clone(),
             count: None,
-            dead_letter: false,
+            ..Default::default()
         },
     ));
     assert!(
@@ -291,9 +291,17 @@ fn rewinding_a_run_puts_the_account_back() {
                 .find(|q| g.service == "sqs" && q.name == "orders-dlq")
                 .cloned()
         });
+        // The queue it serves names it as where its failed messages go.
+        let orders = engine.snapshot().resources.iter().find_map(|g| {
+            g.items
+                .iter()
+                .find(|q| g.service == "sqs" && q.name == "orders")
+                .cloned()
+        });
         if dlq
             .as_ref()
             .is_some_and(|q| q.dead_letter && q.count == Some(1))
+            && orders.as_ref().and_then(|q| q.redrive.as_deref()) == Some("orders-dlq")
         {
             break;
         }

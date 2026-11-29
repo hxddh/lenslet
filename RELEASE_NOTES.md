@@ -1,3 +1,45 @@
+# Lenslet 18.3.0
+
+Open a resource and see how it is doing; a failure that comes after its run
+ended is told, not only counted; and the account kept for next time is kept
+safely.
+
+## How a resource is doing
+- A resource's page now opens on how it is doing, from the calls that
+  touched it: calls, failures and the last one (click to open it),
+  throttled writes.
+- A function's page adds what its runs spent: runs, p95 duration, cold
+  starts, memory used of memory size.
+- A queue's page says where its failed messages go, which queues send
+  theirs to it, and which functions take its messages, each a link.
+
+## A late failure is told
+- A function a notification invoked, a Step Functions execution: they can
+  fail after the command that set them off has ended. Lenslet now says so
+  ("After `pytest` ended: Lambda Invoke · ValueError"), with a way to the
+  call, instead of only turning the run red.
+
+## The account kept for next time, kept safely
+- **Offered again.** A launch that changed nothing no longer loses the
+  account from the time before: it is still offered.
+- **Readable by you only.** The file holds what your calls sent (a secret's
+  value, a parameter): it is now written for its owner only.
+- **Light on a large account.** It is written at most every ten times as
+  long as writing it took, so a large account is not rewritten every few
+  seconds while your code runs.
+- **One window keeps it.** With two Lenslet windows open, the first keeps
+  its account for next time and the second says it does not.
+
+## Under the hood
+- **AWS Emulator** is at its latest, with fixes in S3 (conditional
+  headers, metadata configuration), Lambda (layer versions), Step
+  Functions, Kinesis and SSM.
+- Every Rust dependency is at its latest release.
+
+## Known limits
+- On macOS a function's memory is not measured, so its memory size is not
+  enforced or shown; its timeout is.
+
 # Lenslet 18.2.0
 
 Many failures, read at a glance; where an asynchronous failure ends up; and

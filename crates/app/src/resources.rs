@@ -91,7 +91,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                 id: name.clone(),
                 name,
                 count,
-                dead_letter: false,
+                ..Default::default()
             });
         }
     }
@@ -117,7 +117,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                 id: name.clone(),
                 name,
                 count,
-                dead_letter: false,
+                ..Default::default()
             });
         }
     }
@@ -147,26 +147,56 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                     .ok()
             });
             // The queue its failed messages go to.
-            if let Some(target) = waiting
+            let redrive = waiting
                 .as_ref()
                 .and_then(|v| v["Attributes"]["RedrivePolicy"].as_str())
                 .and_then(|p| serde_json::from_str::<Value>(p).ok())
                 .and_then(|p| p["deadLetterTargetArn"].as_str().map(str::to_string))
-            {
-                dead_letter_queues
-                    .insert(target.rsplit(':').next().unwrap_or_default().to_string());
-            }
+                .map(|arn| arn.rsplit(':').next().unwrap_or_default().to_string());
+            dead_letter_queues.extend(redrive.clone());
             let name = url.rsplit('/').next().unwrap_or(&url).to_string();
             queues.push(Resource {
                 name,
                 id: url,
                 count,
-                dead_letter: false,
+                redrive,
+                ..Default::default()
             });
+        }
+    }
+    // The functions that take each queue's messages.
+    let mut consumers: std::collections::HashMap<String, Vec<String>> = Default::default();
+    if !queues.is_empty()
+        && let Some(v) = ask
+            .rest_json("lambda", "GET", "/2015-03-31/event-source-mappings/")
+            .await
+    {
+        for mapping in v["EventSourceMappings"].as_array().into_iter().flatten() {
+            let (Some(source), Some(function)) = (
+                mapping["EventSourceArn"].as_str(),
+                mapping["FunctionArn"].as_str(),
+            ) else {
+                continue;
+            };
+            if source.starts_with("arn:aws:sqs:") {
+                let queue = source.rsplit(':').next().unwrap_or_default().to_string();
+                let function = function
+                    .split(":function:")
+                    .nth(1)
+                    .unwrap_or(function)
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                consumers.entry(queue).or_default().push(function);
+            }
         }
     }
     for queue in &mut queues {
         queue.dead_letter = dead_letter_queues.contains(&queue.name);
+        queue.consumers = consumers.remove(&queue.name).unwrap_or_default();
+        queue.consumers.sort();
+        queue.consumers.dedup();
     }
     add("sqs", queues);
 
@@ -245,7 +275,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                         id: n.clone(),
                         name: n,
                         count: None,
-                        dead_letter: false,
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -272,7 +302,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                             name: a["AliasName"].as_str()?.to_string(),
                             id: a["TargetKeyId"].as_str().unwrap_or_default().to_string(),
                             count: None,
-                            dead_letter: false,
+                            ..Default::default()
                         })
                     })
                     .take(MAX_ITEMS)
@@ -292,7 +322,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
                         id: n.clone(),
                         name: n,
                         count: None,
-                        dead_letter: false,
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -892,7 +922,7 @@ fn list(value: &Value, name: &str, id: &str) -> Vec<Resource> {
                 name,
                 id,
                 count: None,
-                dead_letter: false,
+                ..Default::default()
             })
         })
         .take(MAX_ITEMS)
@@ -904,7 +934,7 @@ fn named_by_arn(arn: &str) -> Resource {
         name: arn.rsplit(':').next().unwrap_or(arn).to_string(),
         id: arn.to_string(),
         count: None,
-        dead_letter: false,
+        ..Default::default()
     }
 }
 

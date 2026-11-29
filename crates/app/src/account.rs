@@ -154,20 +154,40 @@ pub fn kept_dir() -> Option<std::path::PathBuf> {
 
 /// The account kept as Lenslet last ran, set aside (renamed) so that this
 /// run's keeping does not write over it: its path, and when it was saved.
+/// A run that changed nothing kept nothing new: the one set aside before is
+/// still the last.
 pub fn set_aside_last(
     dir: &std::path::Path,
 ) -> Option<(std::path::PathBuf, std::time::SystemTime)> {
     let last = dir.join("account.json");
     let previous = dir.join("previous-account.json");
-    std::fs::rename(&last, &previous).ok()?;
+    if last.exists() {
+        std::fs::rename(&last, &previous).ok()?;
+    }
     let saved = std::fs::metadata(&previous)
         .and_then(|m| m.modified())
         .ok()?;
     Some((previous, saved))
 }
 
+/// The right to keep the account in `dir`, for one window at a time: held
+/// while the returned lock is open; `None` while another window holds it.
+pub fn claim(dir: &std::path::Path) -> Option<std::fs::File> {
+    private_dir(dir).ok()?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("keeping.lock"))
+        .ok()?;
+    lock.try_lock().ok()?;
+    Some(lock)
+}
+
 /// Keep the account `log` made in `dir`, replacing what was kept: written
-/// beside it, then moved into place. An empty account removes it.
+/// beside it, then moved into place, readable by its owner only (it holds
+/// what the calls sent: a secret's value, a parameter). An empty account
+/// removes it.
 pub fn keep(dir: &std::path::Path, log: &[Sent]) -> std::io::Result<()> {
     let kept = dir.join("account.json");
     if log.is_empty() {
@@ -176,10 +196,34 @@ pub fn keep(dir: &std::path::Path, log: &[Sent]) -> std::io::Result<()> {
             _ => Ok(()),
         };
     }
-    std::fs::create_dir_all(dir)?;
+    private_dir(dir)?;
     let writing = dir.join("account.json.part");
-    std::fs::write(&writing, to_json(log))?;
+    let _ = std::fs::remove_file(&writing);
+    let mut file = private_file(&writing)?;
+    std::io::Write::write_all(&mut file, to_json(log).as_bytes())?;
+    drop(file);
     std::fs::rename(&writing, &kept)
+}
+
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 #[cfg(test)]
@@ -258,6 +302,24 @@ mod tests {
             1
         );
         assert!(!dir.join("account.json").exists());
+        // A run that kept nothing new still offers the one set aside.
+        assert_eq!(set_aside_last(&dir).map(|(p, _)| p), Some(previous.clone()));
+        // Readable by its owner only.
+        keep(&dir, &log).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("account.json"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // One window keeps it at a time.
+        let held = claim(&dir).expect("the first window keeps it");
+        assert!(claim(&dir).is_none(), "a second window does not");
+        drop(held);
+        assert!(claim(&dir).is_some());
         // Emptied: nothing is kept.
         keep(&dir, &log).unwrap();
         keep(&dir, &[]).unwrap();

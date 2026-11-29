@@ -40,7 +40,9 @@ inside AWS:
   made it.
 - **Every resource, opened.** Buckets, tables, queues, topics, functions, log
   groups, secrets and parameters, with their counts as they change. Open one
-  to see what it holds and every call that touched it.
+  to see how it is doing (its failures, a function's runs, where a queue's
+  failed messages go and who takes its messages), what it holds and every
+  call that touched it.
 - **Every call, in full.** Request and response, headers and bodies, the
   client and its retry attempt, the request ID; copy any call as an AWS CLI
   command, curl or boto3.
@@ -95,8 +97,8 @@ S3, DynamoDB, SQS, SNS, STS, IAM, KMS, Lambda, Secrets Manager, SSM
 Parameter Store, EventBridge, CloudWatch Logs, Step Functions and Kinesis.
 
 The account is `000000000000` in `us-east-1`. It lives in memory; Lenslet
-also keeps it in a file of its own as it changes, and offers it back (never
-opens it unasked) the next time it starts. Starting a new empty account
+also keeps it in a file of its own as it changes (readable by you only),
+and offers it back (never opens it unasked) the next time it starts. Starting a new empty account
 throws it away, unless you save it (File → Save Account). Request signatures are not checked, so any
 credentials work.
 
