@@ -27,7 +27,6 @@ struct Summary {
     changed: Vec<String>,
     more_changed: usize,
     permissions: usize,
-    first_failure: Option<(usize, String, String)>,
     /// What changed since the last run of the same command.
     compared: Option<Compared>,
     functions: Functions,
@@ -38,6 +37,12 @@ struct Summary {
     /// The dead-letter queues holding messages: each one's name, how many it
     /// holds, and how many came since the run started.
     dead_letters: Vec<(String, u64, u64)>,
+    /// Why it failed, and what to do.
+    diagnosis: Option<crate::diagnosis::Diagnosis>,
+    /// What each call of the diagnosis' chain was, by `seq`.
+    chain: Vec<(usize, String)>,
+    /// The failure at the bottom of the chain, in its own words.
+    root_message: String,
 }
 
 /// Failures of one operation with one error.
@@ -142,22 +147,7 @@ struct Timing {
 
 /// An answer that says the caller is going too fast.
 pub fn throttled(call: &Call) -> bool {
-    call.status == 429
-        || call.failure.as_ref().is_some_and(|f| {
-            matches!(
-                f.code.as_str(),
-                "Throttling"
-                    | "ThrottlingException"
-                    | "ThrottledException"
-                    | "TooManyRequestsException"
-                    | "ProvisionedThroughputExceededException"
-                    | "RequestLimitExceeded"
-                    | "RequestThrottled"
-                    | "RequestThrottledException"
-                    | "SlowDown"
-                    | "LimitExceededException"
-            )
-        })
+    call.throttled()
 }
 
 fn p95(mut ms: Vec<u64>) -> u64 {
@@ -362,6 +352,7 @@ impl Summary {
             .filter(|c| id.is_none() || c.run == id)
             .collect();
         let p95 = p95(scope.iter().map(|c| c.ms).collect());
+        let diagnosis = crate::diagnosis::diagnose(calls, run.as_ref(), runs, resources);
         // The first few, in order, and how many more: a set, not a scan of
         // the list, so thousands of objects stay cheap.
         let mut changed: Vec<String> = Vec::new();
@@ -384,26 +375,6 @@ impl Summary {
             .collect();
         accesses.sort();
         accesses.dedup();
-        let first_failure = scope
-            .iter()
-            .find(|c| c.failed() && !c.unsupported)
-            .map(|c| {
-                let code = c
-                    .failure
-                    .as_ref()
-                    .map(|f| f.code.clone())
-                    .unwrap_or_else(|| c.status.to_string());
-                let message = c
-                    .failure
-                    .as_ref()
-                    .and_then(|f| f.message.clone())
-                    .unwrap_or_default();
-                (
-                    c.seq,
-                    format!("{} {} · {code}", service_title(&c.service), c.operation),
-                    message,
-                )
-            });
         Summary {
             calls: scope.len(),
             internal: scope.iter().filter(|c| c.internal).count(),
@@ -416,13 +387,41 @@ impl Summary {
             changed,
             more_changed,
             permissions: accesses.len(),
-            first_failure,
             compared: run.as_ref().and_then(|r| compared(calls, runs, r)),
             functions: functions(&scope),
             retries: retries(&scope),
             timing: timing(&scope),
             groups: groups(&scope),
             dead_letters: dead_letters(resources, run.as_ref()),
+            diagnosis: diagnosis.clone(),
+            chain: diagnosis
+                .as_ref()
+                .map(|d| {
+                    d.chain
+                        .iter()
+                        .filter_map(|seq| scope.iter().find(|c| c.seq == *seq))
+                        .map(|c| {
+                            let mut what = name(c);
+                            if let Some(target) = crate::diagnosis::name_of(c) {
+                                what.push_str(&format!(" {target}"));
+                            }
+                            if c.failed() || c.unsupported {
+                                let code = c
+                                    .failure
+                                    .as_ref()
+                                    .map_or_else(|| c.status.to_string(), |f| f.code.clone());
+                                what.push_str(&format!(" · {code}"));
+                            }
+                            (c.seq, what)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            root_message: diagnosis
+                .as_ref()
+                .and_then(|d| scope.iter().find(|c| c.seq == d.root))
+                .and_then(|c| c.failure.as_ref()?.message.clone())
+                .unwrap_or_default(),
             run,
         }
     }
@@ -643,55 +642,6 @@ pub fn summary(ui: Ui) -> impl IntoElement {
             .text_size(body())
             .text_color(secondary_text())
             .selectable(true)
-        },
-    );
-    let failure = when(
-        move || summary.with(|s| s.first_failure.is_some()),
-        move || {
-            view()
-                .gap(px(2.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(red().opacity(0.09))
-                .on_press(move || {
-                    if let Some(seq) =
-                        summary.with_untracked(|s| s.first_failure.as_ref().map(|f| f.0))
-                    {
-                        ui.show_call(seq);
-                    }
-                })
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(icon_colored(Icon::Warning, 14.0, red()))
-                        .child(
-                            text(move || {
-                                summary.with(|s| {
-                                    s.first_failure
-                                        .as_ref()
-                                        .map(|f| f.1.clone())
-                                        .unwrap_or_default()
-                                })
-                            })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(red()),
-                        ),
-                )
-                .child(
-                    text(move || {
-                        summary.with(|s| {
-                            s.first_failure
-                                .as_ref()
-                                .map(|f| f.2.clone())
-                                .unwrap_or_default()
-                        })
-                    })
-                    .text_size(small())
-                    .text_color(secondary_text()),
-                )
         },
     );
     let changed = when(
@@ -1271,7 +1221,7 @@ pub fn summary(ui: Ui) -> impl IntoElement {
         .child(cut)
         .child(since)
         .child(compared_calls)
-        .child(failure)
+        .child(why(ui, summary))
         .child(failure_groups)
         .child(dead_letters)
         .child(time)
@@ -1279,6 +1229,335 @@ pub fn summary(ui: Ui) -> impl IntoElement {
         .child(services)
         .child(changed)
         .child(permissions)
+}
+
+/// Why the run failed: the chain from what it did to the failure at the
+/// bottom, what that failure says, and what to do about it.
+fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
+    use crate::diagnosis::Cause;
+    let cause = move || summary.with(|s| s.diagnosis.as_ref().map(|d| d.cause.clone()));
+    let step = move |i: usize| {
+        when(
+            move || summary.with(|s| s.chain.len() > i),
+            move || {
+                nsh_base::button()
+                    .on_press(move || {
+                        if let Some(seq) = summary.with_untracked(|s| s.chain.get(i).map(|c| c.0)) {
+                            ui.show_call(seq);
+                        }
+                    })
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .rounded(radius())
+                    .hover(|s| s.bg(hover_bg()))
+                    .child(
+                        text(move || if i == 0 { String::new() } else { "→".into() })
+                            .text_size(small())
+                            .text_color(secondary_text()),
+                    )
+                    .child(
+                        text(move || {
+                            summary
+                                .with(|s| s.chain.get(i).map(|c| c.1.clone()).unwrap_or_default())
+                        })
+                        .text_size(small())
+                        .text_color(move || {
+                            let last = summary.with(|s| i + 1 == s.chain.len());
+                            if last { red() } else { accent() }
+                        }),
+                    )
+            },
+        )
+    };
+    let mut chain = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+    for i in 0..8 {
+        chain = chain.child(step(i));
+    }
+    // What the failure at the bottom says, in a sentence.
+    let said = move || {
+        let zh = super::lang().get() == super::Lang::Zh;
+        match cause() {
+            Some(Cause::NotAllowed { role, accesses }) => {
+                let actions: Vec<String> = accesses.iter().map(|a| a.action.clone()).collect();
+                let role = role.unwrap_or_else(|| t("the caller", "调用者").into());
+                if zh {
+                    format!("{role} 没有任何策略允许 {}。", actions.join("、"))
+                } else {
+                    format!("No policy of {role} allows {}.", actions.join(", "))
+                }
+            }
+            Some(Cause::KeptFromRole { role, denial }) => {
+                use lenslet_core::problem::Denial;
+                let role = role.unwrap_or_else(|| t("the caller", "调用者").into());
+                let what = match (denial, zh) {
+                    (Denial::Denied, false) => "an explicit Deny in a policy of",
+                    (Denial::Denied, true) => "显式 Deny 拒绝了",
+                    (Denial::Boundary, false) => "the permissions boundary of",
+                    (Denial::Boundary, true) => "权限边界不允许",
+                    (_, false) => "the session policy of",
+                    (_, true) => "会话策略不允许",
+                };
+                if zh {
+                    format!("{what} {role} 的这个操作：要在角色上修改。")
+                } else {
+                    format!("Kept from it by {what} {role}: the fix is on the role.")
+                }
+            }
+            Some(Cause::ResourcePolicy { .. }) => ts(
+                "The resource's own policy does not allow the caller: it needs a statement for it.",
+                "资源自己的策略不允许这个调用者：需要为它加一条语句。",
+            ),
+            Some(Cause::Missing(m)) => {
+                let mut said = if zh {
+                    format!("{} 不在这个账户里。", m.name)
+                } else {
+                    format!("{} is not in this account.", m.name)
+                };
+                if let Some((_, command)) = &m.deleted_by {
+                    let by = command.clone().unwrap_or_else(|| {
+                        t("a call outside the terminal", "终端以外的调用").into()
+                    });
+                    said.push_str(&if zh {
+                        format!(" 它被“{by}”删掉了。")
+                    } else {
+                        format!(" “{by}” deleted it.")
+                    });
+                } else if m.made_before.is_some() {
+                    said.push_str(t(
+                        " It was made in the account before a rewind or a new account.",
+                        " 它是在倒回或新建账户之前的账户里创建的。",
+                    ));
+                }
+                if !m.like.is_empty() {
+                    said.push_str(&if zh {
+                        format!(" 是不是指 {}？", m.like.join("、"))
+                    } else {
+                        format!(" Did you mean {}?", m.like.join(", "))
+                    });
+                }
+                said
+            }
+            Some(Cause::TimedOut {
+                function,
+                timeout_s,
+                ..
+            }) => {
+                if zh {
+                    format!("{function} 运行超时：它的超时是 {timeout_s} 秒。")
+                } else {
+                    format!("{function} ran out of time: its timeout is {timeout_s} s.")
+                }
+            }
+            Some(Cause::Throttled { table, .. }) => {
+                if zh {
+                    format!("{table} 的预置写入容量用完了，SDK 重试后放弃。")
+                } else {
+                    format!("{table} spent its provisioned write capacity, and the SDK gave up.")
+                }
+            }
+            Some(Cause::Visibility { .. }) => ts(
+                "The queue's visibility timeout is shorter than the function's timeout, so Lambda would not connect them.",
+                "队列的可见性超时短于函数的超时，所以 Lambda 拒绝把它们连接起来。",
+            ),
+            Some(Cause::NotEmulated) => ts(
+                "AWS Emulator does not serve this operation.",
+                "AWS Emulator 不支持这个操作。",
+            ),
+            Some(Cause::KnownGap { title, .. }) => format!(
+                "{} {title}",
+                t(
+                    "AWS Emulator is known to differ from AWS here:",
+                    "AWS Emulator 在这里与 AWS 已知存在差异："
+                )
+            ),
+            Some(Cause::Other) | None => String::new(),
+        }
+    };
+    // What to do: one button for each thing the failure asks for.
+    let act = |label: Box<dyn Fn() -> String>, on_press: Box<dyn Fn()>| {
+        push_button(move || label(), move || on_press())
+    };
+    let fix_of = move || match cause() {
+        Some(Cause::TimedOut { fix, .. }) | Some(Cause::Throttled { fix, .. }) => Some(fix),
+        Some(Cause::Visibility { fix }) => fix,
+        _ => None,
+    };
+    let actions = view()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(when(
+            move || matches!(cause(), Some(Cause::NotAllowed { role: Some(_), .. })),
+            move || {
+                act(
+                    Box::new(move || match cause() {
+                        Some(Cause::NotAllowed { role: Some(role), .. }) => {
+                            format!("{} {role}", t("Allow for role", "允许角色"))
+                        }
+                        _ => String::new(),
+                    }),
+                    Box::new(move || {
+                        if let Some(Cause::NotAllowed { role: Some(role), accesses }) = cause() {
+                            let done = super::engine().grant(role.clone(), accesses);
+                            ui.spawn(async move {
+                                match done.await {
+                                    Ok(()) => ui.say(format!(
+                                        "{} {role}{}",
+                                        t("Allowed for", "已授权给"),
+                                        t(": it stays through Rewind", "：倒回后依然保留")
+                                    )),
+                                    Err(e) => ui.say(e),
+                                }
+                            });
+                        }
+                    }),
+                )
+            },
+        ))
+        .child(when(
+            move || fix_of().is_some(),
+            move || {
+                act(
+                    Box::new(move || fix_of().map(|f| f.label()).unwrap_or_default()),
+                    Box::new(move || {
+                        if let Some(fix) = fix_of() {
+                            let done = super::engine().fix(fix);
+                            ui.spawn(async move {
+                                match done.await {
+                                    Ok(()) => ui.say(t(
+                                        "Fixed: it stays through Rewind. Rewind and Run Again to try it.",
+                                        "已修复：倒回后依然保留。点“回到之前并再运行”试试。",
+                                    )),
+                                    Err(e) => ui.say(e),
+                                }
+                            });
+                        }
+                    }),
+                )
+            },
+        ))
+        .child(when(
+            move || matches!(cause(), Some(Cause::KeptFromRole { role: Some(_), .. })),
+            move || {
+                act(
+                    Box::new(|| ts("Show Role", "查看角色")),
+                    Box::new(move || {
+                        if let Some(Cause::KeptFromRole { role: Some(role), .. }) = cause() {
+                            ui.page.set(Page::Resource("iam", role));
+                        }
+                    }),
+                )
+            },
+        ))
+        .child(when(
+            move || matches!(cause(), Some(Cause::ResourcePolicy { statement: Some(_) })),
+            move || {
+                act(
+                    Box::new(|| ts("Copy Statement", "复制语句")),
+                    Box::new(move || {
+                        if let Some(Cause::ResourcePolicy { statement: Some(text) }) = cause() {
+                            ui.copy(text, "Copied: add it to the resource's policy", "已复制：把它加入该资源的策略");
+                        }
+                    }),
+                )
+            },
+        ))
+        .child(when(
+            move || matches!(cause(), Some(Cause::Missing(m)) if m.deleted_by.is_some() || m.made_before.is_some()),
+            move || {
+                act(
+                    Box::new(|| ts("Show Where It Went", "查看它去了哪里")),
+                    Box::new(move || {
+                        if let Some(Cause::Missing(m)) = cause()
+                            && let Some(seq) = m.deleted_by.map(|d| d.0).or(m.made_before)
+                        {
+                            ui.show_call(seq);
+                        }
+                    }),
+                )
+            },
+        ))
+        .child(when(
+            move || matches!(cause(), Some(Cause::Missing(m)) if !m.like.is_empty()),
+            move || {
+                act(
+                    Box::new(move || match cause() {
+                        Some(Cause::Missing(m)) => format!("{} {}", t("Open", "打开"), m.like[0]),
+                        _ => String::new(),
+                    }),
+                    Box::new(move || {
+                        let service = summary.with_untracked(|s| {
+                            let root = s.diagnosis.as_ref()?.root;
+                            s.chain.iter().find(|c| c.0 == root)?;
+                            Some(root)
+                        });
+                        if let (Some(Cause::Missing(m)), Some(root)) = (cause(), service) {
+                            let service = ui.snap.with_untracked(|s| {
+                                s.calls.iter().find(|c| c.seq == root).map(|c| c.service.clone())
+                            });
+                            let group = service.and_then(|service| {
+                                crate::resources::LISTED.iter().find(|l| **l == service).copied()
+                            });
+                            if let Some(group) = group {
+                                ui.page.set(Page::Resource(group, m.like[0].clone()));
+                            }
+                        }
+                    }),
+                )
+            },
+        ))
+        .child(when(
+            move || matches!(cause(), Some(Cause::KnownGap { .. })),
+            move || {
+                act(
+                    Box::new(|| ts("Open the issue", "查看这个问题")),
+                    Box::new(move || {
+                        if let Some(Cause::KnownGap { url, .. }) = cause() {
+                            drop(open_url(&url));
+                        }
+                    }),
+                )
+            },
+        ));
+    when(
+        move || summary.with(|s| s.diagnosis.is_some()),
+        move || {
+            view()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(red().opacity(0.09))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon_colored(Icon::Warning, 14.0, red()))
+                        .child(
+                            text(move || ts("Why it failed", "为什么失败"))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(red()),
+                        ),
+                )
+                .child(chain.clone())
+                .child(when(
+                    move || !said().is_empty(),
+                    move || text(said).text_size(body()).selectable(true),
+                ))
+                .child(when(
+                    move || summary.with(|s| !s.root_message.is_empty()),
+                    move || {
+                        text(move || summary.with(|s| s.root_message.clone()))
+                            .text_size(small())
+                            .text_color(secondary_text())
+                            .selectable(true)
+                    },
+                ))
+                .child(actions.clone())
+        },
+    )
 }
 
 #[allow(dead_code)]

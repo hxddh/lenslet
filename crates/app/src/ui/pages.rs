@@ -20,6 +20,29 @@ pub fn welcome(ui: Ui) -> AnyElement {
 }
 
 fn welcome_steps(ui: Ui) -> impl IntoElement {
+    let project = std::rc::Rc::new(crate::project::test_commands(
+        &crate::shell::default_folder(),
+    ));
+    let has_project = !project.is_empty();
+    let example_owned = move |command: String, about: fn() -> String| {
+        let run = command.clone();
+        nsh_base::button()
+            .on_press(move || {
+                ui.terminal.set(true);
+                ui.run.set(Some(run.clone()));
+            })
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(fill_bg())
+            .hover(|s| s.bg(hover_bg()))
+            .child(icon(Icon::Terminal, 15.0))
+            .child(text(command).font_family(MONO).text_size(px(12.0)).flex_1())
+            .child(text(about).text_size(small()).text_color(secondary_text()))
+    };
     let example = move |command: &'static str, about: fn() -> String| {
         nsh_base::button()
             .on_press(move || {
@@ -55,7 +78,7 @@ fn welcome_steps(ui: Ui) -> impl IntoElement {
                     text(move || {
                         format!(
                             "{} {} {}",
-                            t("S3, DynamoDB, SQS, Lambda and ten more services, on", "S3、DynamoDB、SQS、Lambda 等 14 个服务，运行在"),
+                            t("S3, DynamoDB, SQS, Lambda and fourteen more services, on", "S3、DynamoDB、SQS、Lambda 等 18 个服务，运行在"),
                             engine().endpoint(),
                             t("— in memory, in this app.", "——在内存里，就在这个应用中。"),
                         )
@@ -107,6 +130,19 @@ fn welcome_steps(ui: Ui) -> impl IntoElement {
             .text_size(small())
             .text_color(secondary_text())
         }))
+        // The project's own tests, as it says to run them: the first run.
+        .child(when(
+            has_project,
+            move || {
+                let mut row = view()
+                    .gap(px(8.0))
+                    .child(section(|| ts("Run this project's tests", "运行这个项目的测试")));
+                for command in project.iter().cloned() {
+                    row = row.child(example_owned(command, || ts("in the terminal below", "在下方终端里")));
+                }
+                row
+            },
+        ))
         .child(
             view()
                 .gap(px(8.0))

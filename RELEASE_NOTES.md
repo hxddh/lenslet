@@ -1,3 +1,63 @@
+# Lenslet 19.0.0
+
+From showing what happened to saying why, and fixing it: a failed run opens
+on the chain down to what started it, what that failure says, and the fix,
+which stays through Rewind and Run Again. A timeline of every run. And four
+more services, already inside Lenslet, now served.
+
+## Why it failed
+- **The chain.** A failed run's summary starts from the call your code made
+  and follows what it set off down to the failure at the bottom: `S3
+  PutObject → Lambda Invoke resize · ValueError → DynamoDB PutItem images ·
+  AccessDeniedException`. Each step opens its call.
+- **What the failure says**, by rules over what Lenslet recorded, never a
+  guess:
+  - a role with no policy that allows the call, or a Deny, a boundary or a
+    session policy in the way, or the resource's own policy;
+  - something that is not there: which command deleted it, whether it was in
+    the account before a rewind, which resources have a name like it;
+  - a function that ran out of time, and its timeout;
+  - a table that spent its provisioned capacity;
+  - a queue whose visibility timeout is shorter than its function's timeout;
+  - an operation AWS Emulator does not serve, or is known to answer
+    differently from AWS.
+
+## The fix, in one click, that stays
+- Beside Allow for role, Lenslet now makes three more fixes: **raise a
+  function's timeout**, **bill a table per request**, **lengthen a queue's
+  visibility timeout**. In the run's summary and in the inspector.
+- **A fix stands through Rewind and Run Again**, as an allowed role does: it
+  is kept in the account's history, saved with it, and made again when its
+  function, table or queue is created again (what your code changes after
+  that wins). Fix, Rewind and Run Again, and the run says it is fixed.
+
+## A timeline
+- **List or Timeline** above the calls: each call a bar from when it arrived
+  to when it was answered, under what caused it, on one time scale. Click a
+  bar to open its call.
+
+## Four more services
+- **CloudWatch** (metrics and alarms), **DynamoDB Streams**, **Cognito user
+  pools** and **Firehose**. AWS Emulator's code for them was already inside
+  Lenslet; now they answer. Your own metrics, alarms, user pools (with their
+  users) and delivery streams are in the sidebar, and a table's page shows
+  the capacity it consumed in the last hour, from CloudWatch.
+
+## Easier
+- Opened in a project, the welcome page offers its test command, from the
+  files that declare it (`pytest`, `npm test`/`yarn test`/`pnpm test`,
+  `make test`, `go test ./...`, `cargo test`, `mvn test`, Gradle).
+
+## Under the hood
+- **AWS Emulator** is at its latest, with fixes in Lambda, DynamoDB
+  (PartiQL), Secrets Manager (resource policies) and SSM.
+- A Cognito user pool's made-up id is followed through rebuilds.
+- Every Rust dependency is at its latest release.
+
+## Known limits
+- On macOS a function's memory is not measured, so its memory size is not
+  enforced or shown; its timeout is.
+
 # Lenslet 18.3.0
 
 Open a resource and see how it is doing; a failure that comes after its run

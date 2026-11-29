@@ -8,6 +8,9 @@ python rewind.py crash  -> a function that fails, invoked and by a notification
 python rewind.py observe -> a function that times out, an execution that fails
 python rewind.py throttle -> writes past a table's provisioned capacity, retried
 python rewind.py deadletter -> a message a failing function sends to a dead-letter queue
+python rewind.py slowrun -> invoke the function that runs past its timeout
+python rewind.py missing -> make a table, delete it, then read from it
+python rewind.py services -> CloudWatch, DynamoDB Streams, Cognito and Firehose
 python rewind.py policy -> print its role's inline policies
 python rewind.py dump  -> print the account's contents as JSON
 """
@@ -182,7 +185,7 @@ def crash():
 SLOW = '''
 import time
 def handler(event, context):
-    time.sleep(3)
+    time.sleep(2)
 '''
 
 def observe():
@@ -247,6 +250,49 @@ def deadletter():
     sqs.tag_queue(QueueUrl=dlq, Tags={"seen": "yes"})
     print(n, end="")
 
+def slowrun():
+    print(lam.invoke(FunctionName="slow").get("FunctionError", "none"), end="")
+
+def missing():
+    ddb.create_table(TableName="gone", KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+                     AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}], BillingMode="PAY_PER_REQUEST")
+    ddb.get_waiter("table_exists").wait(TableName="gone", WaiterConfig={"Delay": 1})
+    ddb.delete_table(TableName="gone")
+    ddb.get_waiter("table_not_exists").wait(TableName="gone", WaiterConfig={"Delay": 1})
+    try:
+        ddb.get_item(TableName="gone", Key={"id": {"S": "1"}})
+        print("found", end="")
+    except ddb.exceptions.ResourceNotFoundException:
+        print("missing", end="")
+
+def services():
+    """The services Lenslet serves beyond the first fourteen."""
+    cw, streams, idp, fh = (boto3.client(n, **c) for n in ("cloudwatch", "dynamodbstreams", "cognito-idp", "firehose"))
+    cw.put_metric_data(Namespace="Shop", MetricData=[{"MetricName": "Orders", "Value": 3, "Unit": "Count"}])
+    ddb.create_table(TableName="feed-table", KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+                     AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}], BillingMode="PAY_PER_REQUEST",
+                     StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"})
+    ddb.get_waiter("table_exists").wait(TableName="feed-table", WaiterConfig={"Delay": 1})
+    arn = streams.list_streams(TableName="feed-table")["Streams"][0]["StreamArn"]
+    streams.describe_stream(StreamArn=arn)
+    pool = idp.create_user_pool(PoolName="shoppers")["UserPool"]["Id"]
+    idp.admin_create_user(UserPoolId=pool, Username="ada")
+    # A role Firehose may assume, to write to the bucket.
+    delivery = iam.create_role(RoleName="firehose-role", AssumeRolePolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "firehose.amazonaws.com"}, "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+    iam.put_role_policy(RoleName="firehose-role", PolicyName="s3", PolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": ["s3:PutObject", "s3:AbortMultipartUpload", "s3:GetBucketLocation", "s3:ListBucket"],
+         "Resource": "*"}]}))
+    fh.create_delivery_stream(DeliveryStreamName="clicks", DeliveryStreamType="DirectPut",
+                              ExtendedS3DestinationConfiguration={
+                                  "BucketARN": "arn:aws:s3:::assets", "RoleARN": delivery})
+    for _ in range(40):
+        if fh.describe_delivery_stream(DeliveryStreamName="clicks")["DeliveryStreamDescription"]["DeliveryStreamStatus"] == "ACTIVE":
+            break
+        time.sleep(0.25)
+    fh.put_record(DeliveryStreamName="clicks", Record={"Data": b"click"})
+    print("ok", end="")
+
 def policy():
     names = iam.list_role_policies(RoleName="writer-role")["PolicyNames"]
     print(json.dumps({n: iam.get_role_policy(RoleName="writer-role", PolicyName=n)["PolicyDocument"] for n in names}))
@@ -282,4 +328,4 @@ def dump():
         out["roles"][r["RoleName"]] = sorted(iam.list_role_policies(RoleName=r["RoleName"])["PolicyNames"])
     print(json.dumps(out, sort_keys=True))
 
-{"one": one, "two": two, "deny": deny, "invoke": invoke, "crash": crash, "observe": observe, "throttle": throttle, "deadletter": deadletter, "policy": policy, "dump": dump}[sys.argv[1]]()
+{"one": one, "two": two, "deny": deny, "invoke": invoke, "crash": crash, "observe": observe, "throttle": throttle, "deadletter": deadletter, "slowrun": slowrun, "missing": missing, "services": services, "policy": policy, "dump": dump}[sys.argv[1]]()

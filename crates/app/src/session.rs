@@ -67,6 +67,26 @@ impl Call {
         self.status >= 400 || self.failure.is_some()
     }
 
+    /// An answer that said the caller was going too fast.
+    pub fn throttled(&self) -> bool {
+        self.status == 429
+            || self.failure.as_ref().is_some_and(|f| {
+                matches!(
+                    f.code.as_str(),
+                    "Throttling"
+                        | "ThrottlingException"
+                        | "ThrottledException"
+                        | "TooManyRequestsException"
+                        | "ProvisionedThroughputExceededException"
+                        | "RequestLimitExceeded"
+                        | "RequestThrottled"
+                        | "RequestThrottledException"
+                        | "SlowDown"
+                        | "LimitExceededException"
+                )
+            })
+    }
+
     /// A retry of an earlier attempt of the same SDK call.
     pub fn is_retry(&self) -> bool {
         self.attempt.is_some_and(|a| a > 1)
@@ -198,6 +218,11 @@ pub struct Sent {
     /// Lenslet allowed this role what a denied call needed: the change stands
     /// through rewinds, and comes back when the role is created again.
     pub grant: Option<String>,
+    /// A fix Lenslet made to a resource (a function's timeout, a table's
+    /// billing, a queue's visibility timeout), named as `service:name`: like
+    /// a grant, it stands through rewinds and comes back when the resource is
+    /// created again; what your code changes after that wins.
+    pub fix: Option<String>,
 }
 
 impl Sent {
@@ -211,7 +236,38 @@ impl Sent {
             body: request.body().clone(),
             issued: Vec::new(),
             grant: None,
+            fix: None,
         }
+    }
+
+    /// The resource this call created, as `service:name`: a function, a
+    /// table, a queue (what a fix can be made to).
+    pub fn created(&self) -> Option<String> {
+        let (service, operation) =
+            crate::server::operation(&self.method, &self.uri, &self.headers, &self.body);
+        let field = match (service.as_str(), operation.as_str()) {
+            ("lambda", "CreateFunction") => "FunctionName",
+            ("dynamodb", "CreateTable") => "TableName",
+            ("sqs", "CreateQueue") => "QueueName",
+            _ => return None,
+        };
+        let body = lenslet_core::body::decode(&self.headers, &self.body).bytes;
+        let name = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v[field].as_str().map(str::to_string))
+            .or_else(|| lenslet_core::wire::form_field(std::str::from_utf8(&body).ok()?, field))?;
+        // A function named by its ARN is the function its last part names.
+        let name = name.rsplit(':').next().unwrap_or(&name).to_string();
+        (!name.is_empty()).then(|| format!("{service}:{name}"))
+    }
+
+    /// What a fix sets: its resource and the call that sets it (a later fix
+    /// of the same kind to the same resource replaces it).
+    fn fix_key(&self) -> Option<(String, String)> {
+        let target = self.fix.clone()?;
+        let (_, operation) =
+            crate::server::operation(&self.method, &self.uri, &self.headers, &self.body);
+        Some((target, operation))
     }
 
     /// The request, to send again.
@@ -276,6 +332,19 @@ const MAX_LOG_CALLS: usize = 200_000;
 /// The access key the built-in terminal's programs sign with: their calls,
 /// and only theirs, make up a run.
 pub const TERMINAL_KEY: &str = "lenslet-terminal";
+
+/// The fixes that stand at the end of `log`, in order: the latest of each
+/// kind for each resource.
+pub fn standing_fixes(log: &[Sent]) -> Vec<&Sent> {
+    let mut standing: Vec<((String, String), &Sent)> = Vec::new();
+    for sent in log {
+        if let Some(key) = sent.fix_key() {
+            standing.retain(|(k, _)| *k != key);
+            standing.push((key, sent));
+        }
+    }
+    standing.into_iter().map(|(_, sent)| sent).collect()
+}
 
 /// The grants that stand at the end of `log`, in order: the latest for each
 /// role's policy, unless the policy was deleted after it.
@@ -773,7 +842,7 @@ impl Session {
         Ok(inner
             .log
             .iter()
-            .filter(|s| s.at_ms < at_ms || s.grant.is_some())
+            .filter(|s| s.at_ms < at_ms || s.grant.is_some() || s.fix.is_some())
             .cloned()
             .collect())
     }
@@ -799,6 +868,16 @@ impl Session {
 
     /// What Lenslet allowed the role `role` that stands (not since deleted),
     /// in order: sent again when the role is created again.
+    /// The fixes that stand for the resource `target` (`service:name`), to
+    /// make again when it is created again.
+    pub fn fixes_for(&self, target: &str) -> Vec<Sent> {
+        standing_fixes(&self.lock().log)
+            .into_iter()
+            .filter(|s| s.fix.as_deref() == Some(target))
+            .cloned()
+            .collect()
+    }
+
     pub fn grants_for(&self, role: &str) -> Vec<Sent> {
         standing_grants(&self.lock().log)
             .into_iter()
@@ -1051,6 +1130,7 @@ mod tests {
             body: bytes::Bytes::from_static(b"x"),
             issued: Vec::new(),
             grant: None,
+            fix: None,
         };
         let rewind = |id| {
             let log = session.rewind_log(id)?;
@@ -1097,6 +1177,7 @@ mod tests {
             body: bytes::Bytes::from(form.to_string()),
             issued: Vec::new(),
             grant: grant.then(|| "fn-role".into()),
+            fix: None,
         }
     }
 

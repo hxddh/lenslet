@@ -19,6 +19,20 @@ fn cli_service(service: &str) -> &str {
     }
 }
 
+/// The AWS CLI's name for a call's service: DynamoDB Streams signs as
+/// DynamoDB, and is told by its operations.
+fn cli_service_of(call: &Call) -> &str {
+    if call.service == "dynamodb"
+        && matches!(
+            call.operation.as_str(),
+            "ListStreams" | "DescribeStream" | "GetShardIterator" | "GetRecords"
+        )
+    {
+        return "dynamodbstreams";
+    }
+    cli_service(&call.service)
+}
+
 /// The request's header `name`.
 fn header<'a>(call: &'a Call, name: &str) -> Option<&'a str> {
     call.request
@@ -391,11 +405,7 @@ fn quote(s: &str) -> String {
 
 /// The call as an AWS CLI command.
 pub fn aws_cli(call: &Call) -> Option<String> {
-    let mut command = format!(
-        "aws {} {}",
-        cli_service(&call.service),
-        kebab(&call.operation)
-    );
+    let mut command = format!("aws {} {}", cli_service_of(call), kebab(&call.operation));
     if json_protocol(call) {
         if !call.request.complete {
             return None;
@@ -458,7 +468,7 @@ pub fn boto3(call: &Call) -> Option<String> {
     let method = snake(&call.operation);
     let client = format!(
         "boto3.client({:?})",
-        cli_service(&call.service).replace("s3api", "s3")
+        cli_service_of(call).replace("s3api", "s3")
     );
     if params.is_empty() {
         return Some(format!("{client}.{method}()"));

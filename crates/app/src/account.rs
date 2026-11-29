@@ -42,6 +42,9 @@ pub fn to_json(log: &[Sent]) -> String {
             if let Some(role) = &s.grant {
                 call["grant"] = role.as_str().into();
             }
+            if let Some(target) = &s.fix {
+                call["fix"] = target.as_str().into();
+            }
             call
         })
         .collect();
@@ -112,6 +115,7 @@ pub fn from_json(text: &str) -> Result<Vec<Sent>, String> {
                     .filter_map(|id| id.as_str().map(str::to_string))
                     .collect(),
                 grant: text("grant"),
+                fix: text("fix"),
             })
         })
         .collect()
@@ -250,6 +254,7 @@ mod tests {
                 body: bytes::Bytes::from_static(b"{\"TableName\":\"orders\"}"),
                 issued: Vec::new(),
                 grant: Some("fn-role".into()),
+                fix: None,
             },
             Sent {
                 at_ms: 2,
@@ -259,6 +264,7 @@ mod tests {
                 body: bytes::Bytes::from_static(&[0x89, 0x50, 0xff, 0x00]),
                 issued: vec!["upload-1234".into()],
                 grant: None,
+                fix: None,
             },
         ];
         let back = from_json(&to_json(&log)).expect("reads back");

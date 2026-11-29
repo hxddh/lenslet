@@ -357,7 +357,26 @@ pub fn calls(ui: Ui) -> AnyElement {
         .child(hairline())
         .child(scope_bar(ui))
         .child(hairline())
-        .child(table)
+        .child(
+            view()
+                .flex_1()
+                .relative()
+                .child(table)
+                // The same calls, as a timeline, over the list.
+                .child(when(
+                    move || ui.timeline.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .bg(content_bg())
+                            .child(super::timeline::timeline(ui))
+                    },
+                )),
+        )
         .into_element()
 }
 
@@ -368,6 +387,39 @@ fn selected_row_class() -> &'static str {
         nsh_core::platform::Os::Windows => "bg-[#e6f0fa] dark:bg-[#2d3d4f]",
         _ => "bg-[#dbe7f7] dark:bg-[#2a3f5a]",
     }
+}
+
+/// List or timeline.
+fn view_switch(ui: Ui) -> impl IntoElement {
+    let choice = move |timeline: bool, label: fn() -> String| {
+        nsh_base::button()
+            .on_press(move || ui.timeline.set(timeline))
+            .px(px(8.0))
+            .h(px(22.0))
+            .rounded(radius())
+            .bg(move || {
+                if ui.timeline.get() == timeline {
+                    fill_bg()
+                } else {
+                    AdaptiveColor::rgb(0, 0).opacity(0.0)
+                }
+            })
+            .hover(|s| s.bg(hover_bg()))
+            .child(text(label).text_size(small()).text_color(move || {
+                if ui.timeline.get() == timeline {
+                    label_text()
+                } else {
+                    secondary_text()
+                }
+            }))
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .mr(px(8.0))
+        .child(choice(false, || ts("List", "列表")))
+        .child(choice(true, || ts("Timeline", "时间线")))
 }
 
 /// The actions on one call.
@@ -512,6 +564,7 @@ fn scope_bar(ui: Ui) -> impl IntoElement {
             move || segment(Filter::Retried, || ts("Retried", "重试"), Box::new(move || tally().retried)),
         ))
         .child(view().flex_1())
+        .child(view_switch(ui))
         .child(
             nsh_base::select()
                 .items(services)
