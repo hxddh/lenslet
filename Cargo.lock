@@ -5050,7 +5050,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lenslet"
-version = "18.2.0"
+version = "18.3.0"
 dependencies = [
  "aws-emulator-engine",
  "aws-emulator-server",
@@ -5088,7 +5088,7 @@ dependencies = [
 
 [[package]]
 name = "lenslet-core"
-version = "18.2.0"
+version = "18.3.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5157,6 +5157,26 @@ dependencies = [
  "hashbrown 0.16.1",
  "no_std_io2",
  "rle-decode-fast",
+]
+
+[[package]]
+name = "liblzma"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa980ea6744074a5b5e0ac6b164aca94fc970121869b3e78ae12a2b0097dbea7"
+dependencies = [
+ "liblzma-sys",
+]
+
+[[package]]
+name = "liblzma-sys"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c7e3581f367a78d7b7e7ae948d023310556f0cfc13156c2e4e00e25616492b9"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
 ]
 
 [[package]]
@@ -9021,6 +9041,7 @@ dependencies = [
  "aws-sdk-kms",
  "aws-sdk-resourcegroups",
  "aws-sdk-s3",
+ "aws-sdk-ssm",
  "aws-smithy-runtime-api",
  "aws-smithy-schema 0.2.1",
  "aws-smithy-types",
@@ -9225,6 +9246,7 @@ dependencies = [
  "aws-sdk-kms",
  "aws-sdk-lakeformation",
  "aws-sdk-s3",
+ "aws-sdk-sqs",
  "aws-smithy-runtime-api",
  "aws-smithy-schema 0.2.1",
  "aws-smithy-types",
@@ -9467,6 +9489,7 @@ dependencies = [
  "base64 0.22.1",
  "brotli",
  "bytes",
+ "bzip2",
  "cbc",
  "chrono",
  "chrono-tz",
@@ -9484,6 +9507,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "libc",
+ "liblzma",
  "md-5 0.10.6",
  "nix 0.31.4",
  "pbkdf2 0.12.2",

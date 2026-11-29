@@ -7,6 +7,7 @@
 //! context menu of what it acts on.
 
 mod calls;
+mod health;
 mod inspector;
 mod pages;
 mod sidebar;
@@ -134,6 +135,9 @@ pub struct Ui {
     pub terminal: Signal<bool>,
     pub tab: Signal<Tab>,
     pub toast: Signal<Option<String>>,
+    /// A call found failed after its run ended, and what to say of it.
+    pub late: Signal<Option<(usize, String)>>,
+    lates: Signal<u64>,
     /// Bumped to ask the search field for the focus.
     pub focus_search: Signal<u64>,
     /// A command for the terminal to run.
@@ -147,13 +151,21 @@ pub struct Ui {
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
-/// The account Lenslet kept as it last ran, if any: its file, and when.
-static LAST_ACCOUNT: OnceLock<Option<(std::path::PathBuf, std::time::SystemTime)>> =
-    OnceLock::new();
+/// Whether this window keeps the account, and the one kept as Lenslet last
+/// ran.
+static KEEPING: OnceLock<crate::engine::Keeping> = OnceLock::new();
 
 /// The account kept as Lenslet last ran, to offer back.
 pub fn last_account() -> Option<&'static (std::path::PathBuf, std::time::SystemTime)> {
-    LAST_ACCOUNT.get()?.as_ref()
+    match KEEPING.get()? {
+        crate::engine::Keeping::Here(last) => last.as_ref(),
+        _ => None,
+    }
+}
+
+/// Another Lenslet window keeps the account: this one does not.
+pub fn kept_elsewhere() -> bool {
+    KEEPING.get() == Some(&crate::engine::Keeping::Elsewhere)
 }
 
 /// `5 minutes ago`, `3 days ago`.
@@ -192,6 +204,8 @@ impl Ui {
             terminal: signal(true),
             tab: signal(Tab::Summary),
             toast: signal(None),
+            late: signal(None),
+            lates: signal(0),
             focus_search: signal(0),
             run: signal(None),
             toasts: signal(0),
@@ -210,6 +224,48 @@ impl Ui {
         self.toasts.set(n);
         self.toast.set(Some(message.into()));
         n
+    }
+
+    /// Say that the call `seq` failed after its run ended, for a while.
+    fn tell_late(&self, seq: usize) {
+        let said = self.snap.with_untracked(|s| {
+            let call = s.calls.iter().rev().find(|c| c.seq == seq)?;
+            let mut command = s
+                .runs
+                .iter()
+                .find(|r| Some(r.id) == call.run)?
+                .command
+                .clone();
+            // A long command line is named by its start.
+            if command.chars().count() > 40 {
+                command = command.chars().take(39).collect::<String>() + "…";
+            }
+            let code = call
+                .failure
+                .as_ref()
+                .map_or_else(|| call.status.to_string(), |f| f.code.clone());
+            let what = format!(
+                "{} {} · {code}",
+                sidebar::service_title(&call.service),
+                call.operation
+            );
+            Some(match lang().get_untracked() {
+                Lang::Zh => format!("“{command}”结束后：{what}"),
+                Lang::En => format!("After “{command}” ended: {what}"),
+            })
+        });
+        let Some(said) = said else { return };
+        let n = self.lates.get_untracked() + 1;
+        self.lates.set(n);
+        self.late.set(Some((seq, said)));
+        let (late, lates) = (self.late, self.lates);
+        self.owner.run(|| {
+            set_timeout(Duration::from_secs(10), move || {
+                if lates.get_untracked() == n {
+                    late.set(None);
+                }
+            })
+        });
     }
 
     /// The selected call.
@@ -654,7 +710,7 @@ pub fn App() -> impl IntoElement {
     let started = Engine::start(Engine::port_from_env());
     if let Ok(engine) = &started {
         let _ = ENGINE.set(engine.clone());
-        let _ = LAST_ACCOUNT.set(engine.keep_account());
+        let _ = KEEPING.set(engine.keep_account());
     }
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
@@ -751,6 +807,10 @@ fn workbench() -> AnyElement {
                 version.set(Some(next.version));
                 taken.set(std::time::Instant::now());
                 ui.snap.set(Rc::new(next));
+            }
+            // A failure that came after its run ended: told, not only counted.
+            if let Some(&seq) = engine().late_failures().last() {
+                ui.tell_late(seq);
             }
         });
     }
@@ -902,6 +962,7 @@ fn workbench() -> AnyElement {
                 .child(nsh_base::resizable_panel().child(content_column)),
         )
         .child(toast(ui))
+        .child(late(ui))
         .into_element()
 }
 
@@ -1093,6 +1154,45 @@ fn search_field(ui: Ui) -> impl IntoElement {
                 .placeholder(move || ts("Search calls", "搜索调用"))
                 .return_key_type(ReturnKeyType::Search),
         )
+}
+
+/// A failure that came after its run ended, with a way to it.
+fn late(ui: Ui) -> impl IntoElement {
+    view()
+        .absolute()
+        .bottom(px(28.0))
+        .right(px(20.0))
+        .child(when(
+            move || ui.late.with(|l| l.is_some()),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(red().opacity(0.12))
+                    .child(icon_colored(Icon::Warning, 14.0, red()))
+                    .child(
+                        text(move || {
+                            ui.late
+                                .with(|l| l.as_ref().map(|l| l.1.clone()).unwrap_or_default())
+                        })
+                        .text_size(body())
+                        .text_color(red()),
+                    )
+                    .child(push_button(
+                        || ts("Show", "查看"),
+                        move || {
+                            if let Some((seq, _)) = ui.late.get_untracked() {
+                                ui.late.set(None);
+                                ui.show_call(seq);
+                            }
+                        },
+                    ))
+            },
+        ))
 }
 
 fn toast(ui: Ui) -> impl IntoElement {

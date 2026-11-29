@@ -97,6 +97,16 @@ fn welcome_steps(ui: Ui) -> impl IntoElement {
                     )
             },
         ))
+        .child(when(super::kept_elsewhere, move || {
+            text(move || {
+                ts(
+                    "Another Lenslet window keeps its account for next time; this one does not. Save it to keep it (File → Save Account).",
+                    "另一个 Lenslet 窗口会保留它的账户供下次打开；这个窗口不会。要保留这个账户，请保存它（文件 → 保存账户）。",
+                )
+            })
+            .text_size(small())
+            .text_color(secondary_text())
+        }))
         .child(
             view()
                 .gap(px(8.0))
@@ -254,6 +264,180 @@ pub fn resource(ui: Ui) -> AnyElement {
         })
     });
 
+    // How it is doing, from the calls that touched it.
+    let health = computed(move || {
+        let Some((service, name)) = which.get() else {
+            return super::health::Health::default();
+        };
+        ui.snap
+            .with(|s| super::health::of(&s.calls, &s.resources, service, &name))
+    });
+    let link = move |label: Box<dyn Fn(&super::health::Health) -> String>,
+                     on_press: Box<dyn Fn(&super::health::Health)>| {
+        nsh_base::button()
+            .on_press(move || health.with_untracked(|h| on_press(h)))
+            .rounded(radius())
+            .hover(|s| s.bg(hover_bg()))
+            .child(
+                text(move || health.with(|h| label(h)))
+                    .text_size(small())
+                    .text_color(accent()),
+            )
+    };
+    let plain = move |label: Box<dyn Fn(&super::health::Health) -> String>| {
+        text(move || health.with(|h| label(h)))
+            .text_size(small())
+            .text_color(secondary_text())
+    };
+    // The `i`th queue or function `pick` names, opening its page in
+    // `service`; the first one led by `lead`.
+    let queue_link = move |pick: fn(&super::health::Queue) -> Vec<String>,
+                           i: usize,
+                           lead: fn() -> String,
+                           service: &'static str| {
+        when(
+            move || health.with(|h| h.queue.as_ref().is_some_and(|q| pick(q).len() > i)),
+            move || {
+                link(
+                    Box::new(move |h| {
+                        let name = h
+                            .queue
+                            .as_ref()
+                            .and_then(|q| pick(q).get(i).cloned())
+                            .unwrap_or_default();
+                        if i == 0 {
+                            format!("{} {name}", lead())
+                        } else {
+                            name
+                        }
+                    }),
+                    Box::new(move |h| {
+                        if let Some(name) = h.queue.as_ref().and_then(|q| pick(q).get(i).cloned()) {
+                            ui.page.set(Page::Resource(service, name));
+                        }
+                    }),
+                )
+            },
+        )
+    };
+    let overview = when(
+        move || health.with(|h| h.calls > 0 || h.queue.is_some()),
+        move || {
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(plain(Box::new(|h| {
+                    let mut parts = Vec::new();
+                    if h.calls > 0 {
+                        parts.push(match super::lang().get() {
+                            super::Lang::Zh => format!("{} 次调用", h.calls),
+                            super::Lang::En => {
+                                format!("{} call{}", h.calls, if h.calls == 1 { "" } else { "s" })
+                            }
+                        });
+                    }
+                    if h.failed > 0 {
+                        parts.push(format!("{} {}", h.failed, t("failed", "次失败")));
+                    }
+                    if h.throttled > 0 {
+                        parts.push(format!("{} {}", h.throttled, t("throttled", "次被限流")));
+                    }
+                    if let Some(r) = &h.runs {
+                        let mut run = match super::lang().get() {
+                            super::Lang::Zh => format!("运行 {} 次", r.count),
+                            super::Lang::En => {
+                                format!("{} run{}", r.count, if r.count == 1 { "" } else { "s" })
+                            }
+                        };
+                        if r.p95_ms > 0.0 {
+                            run.push_str(&format!(
+                                " · p95 {}",
+                                crate::functions::ms_label(r.p95_ms)
+                            ));
+                        }
+                        if r.cold > 0 {
+                            run.push_str(&match super::lang().get() {
+                                super::Lang::Zh => format!(" · 冷启动 {} 次", r.cold),
+                                super::Lang::En => format!(
+                                    " · {} cold start{}",
+                                    r.cold,
+                                    if r.cold == 1 { "" } else { "s" }
+                                ),
+                            });
+                        }
+                        if let Some((used, of)) = r.memory {
+                            run.push_str(&format!(" · {used} / {of} MB"));
+                        }
+                        parts.push(run);
+                    }
+                    parts.join(" · ")
+                })))
+                .child(when(
+                    move || health.with(|h| h.last_failure.is_some()),
+                    move || {
+                        link(
+                            Box::new(|h| {
+                                h.last_failure
+                                    .as_ref()
+                                    .map(|(_, what)| {
+                                        format!("{} {what}", t("Last failure:", "最近一次失败："))
+                                    })
+                                    .unwrap_or_default()
+                            }),
+                            Box::new(move |h| {
+                                if let Some((seq, _)) = h.last_failure {
+                                    ui.show_call(seq);
+                                }
+                            }),
+                        )
+                    },
+                ))
+                .child(queue_link(
+                    |q| q.redrive.iter().cloned().collect(),
+                    0,
+                    || ts("Failed messages go to", "失败的消息进入"),
+                    "sqs",
+                ))
+                .child(queue_link(
+                    |q| q.dead_letter_of.clone(),
+                    0,
+                    || ts("Dead-letter queue of", "是以下队列的死信队列："),
+                    "sqs",
+                ))
+                .child(queue_link(
+                    |q| q.dead_letter_of.clone(),
+                    1,
+                    String::new,
+                    "sqs",
+                ))
+                .child(queue_link(
+                    |q| q.dead_letter_of.clone(),
+                    2,
+                    String::new,
+                    "sqs",
+                ))
+                .child(queue_link(
+                    |q| q.consumers.clone(),
+                    0,
+                    || ts("Taken by", "消费者："),
+                    "lambda",
+                ))
+                .child(queue_link(
+                    |q| q.consumers.clone(),
+                    1,
+                    String::new,
+                    "lambda",
+                ))
+                .child(queue_link(
+                    |q| q.consumers.clone(),
+                    2,
+                    String::new,
+                    "lambda",
+                ))
+        },
+    );
     let header = view()
         .flex_row()
         .items_center()
@@ -502,6 +686,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                 .p(px(24.0))
                 .gap(px(18.0))
                 .child(header)
+                .child(overview)
                 .child(when(
                     move || {
                         let exists = holder.with(|h| h.is_some());

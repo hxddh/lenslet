@@ -137,6 +137,11 @@ pub struct Resource {
     pub count: Option<u64>,
     /// A queue that is another queue's dead-letter queue.
     pub dead_letter: bool,
+    /// The queue a queue's failed messages go to.
+    pub redrive: Option<String>,
+    /// The functions that take a queue's messages (its event source
+    /// mappings).
+    pub consumers: Vec<String>,
 }
 
 /// The resources one service holds.
@@ -346,6 +351,9 @@ struct Inner {
     /// How many times the log changed: whether the account kept on disk
     /// is behind.
     log_changes: u64,
+    /// Calls found failed after their run ended (a function a notification
+    /// invoked, an execution), not yet told.
+    late: Vec<usize>,
     /// The calls, in order of `seq`.
     calls: Vec<Arc<Call>>,
     next_seq: usize,
@@ -881,11 +889,28 @@ impl Session {
         let failed = call.failed();
         change(&mut call);
         let refailed = call.failed() != failed;
+        // Failed after its run ended: worth telling.
+        if !failed
+            && call.failed()
+            && let Some(run) = call.run
+            && inner
+                .runs
+                .iter()
+                .any(|r| r.id == run && r.ended_ms.is_some())
+        {
+            inner.late.push(call.seq);
+        }
         inner.calls[at] = Arc::new(call);
         if refailed {
             inner.stats = Arc::new(Stats::of(&inner.calls));
         }
         inner.version += 1;
+    }
+
+    /// The calls found failed after their run ended since this was last
+    /// asked, oldest first.
+    pub fn take_late(&self) -> Vec<usize> {
+        std::mem::take(&mut self.lock().late)
     }
 
     /// One call by its sequence number.
@@ -1243,5 +1268,30 @@ mod tests {
             response: Exchange::default(),
             function: None,
         }
+    }
+
+    #[test]
+    fn a_failure_found_after_its_run_ended_is_told_once() {
+        let session = Session::default();
+        session.start_run("pytest".into());
+        let mut invoke = call("lambda", None);
+        invoke.key = Some(TERMINAL_KEY.into());
+        session.record(invoke.clone());
+        session.record(invoke);
+        let failure = || Failure {
+            code: "ValueError".into(),
+            message: None,
+            hint: None,
+        };
+        // While the run goes on, its own summary says so.
+        session.fail(0, failure());
+        session.end_run(0);
+        // After it ended: told.
+        session.fail(1, failure());
+        assert_eq!(session.take_late(), vec![1]);
+        assert!(session.take_late().is_empty());
+        // Failed already: not again.
+        session.fail(1, failure());
+        assert!(session.take_late().is_empty());
     }
 }

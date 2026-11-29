@@ -33,6 +33,27 @@ pub struct Engine {
     progress: crate::replay::Progress,
 }
 
+/// Whether this window keeps the account in Lenslet's own file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Keeping {
+    /// It does; the account kept as Lenslet last ran, if any, and when.
+    Here(Option<(std::path::PathBuf, std::time::SystemTime)>),
+    /// Another Lenslet window does.
+    Elsewhere,
+    /// There is nowhere to keep it.
+    Off,
+}
+
+/// How soon after a change the account is kept, at the soonest.
+const KEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long to rest before keeping the account again, after keeping it took
+/// `took`: ten times that, so a large account is written seldom while calls
+/// keep changing it; never sooner than [`KEEP_EVERY`].
+pub fn keep_rest(took: std::time::Duration) -> std::time::Duration {
+    (took * 10).max(KEEP_EVERY)
+}
+
 impl Engine {
     /// Start the emulator and the endpoint on `port`; on the default port,
     /// a free one when it is taken.
@@ -160,6 +181,11 @@ impl Engine {
 
     /// How far the account being rebuilt (a rewind, an opened account) is:
     /// the calls sent again so far, of how many.
+    /// The calls found failed after their run ended, since last asked.
+    pub fn late_failures(&self) -> Vec<usize> {
+        self.session.take_late()
+    }
+
     pub fn rebuild_progress(&self) -> Option<(usize, usize)> {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -288,33 +314,43 @@ impl Engine {
         }
     }
 
-    /// Keep the account in Lenslet's own file as it changes (a few seconds
-    /// after each change), and give back the one kept as Lenslet last ran:
-    /// its file and when it was saved. For the window: an engine in a test
-    /// keeps nothing.
-    pub fn keep_account(&self) -> Option<(std::path::PathBuf, std::time::SystemTime)> {
-        let dir = crate::account::kept_dir()?;
+    /// Keep the account in Lenslet's own file as it changes, and give back
+    /// the one kept as Lenslet last ran (its file and when it was saved).
+    /// One window keeps it at a time: another one keeps nothing, and is told
+    /// so. For the window: an engine in a test keeps nothing.
+    pub fn keep_account(&self) -> Keeping {
+        let Some(dir) = crate::account::kept_dir() else {
+            return Keeping::Off;
+        };
+        let Some(lock) = crate::account::claim(&dir) else {
+            return Keeping::Elsewhere;
+        };
         let last = crate::account::set_aside_last(&dir);
         let session = self.session.clone();
         self.runtime.spawn(async move {
+            // Held as long as this window keeps the account.
+            let _lock = lock;
             let mut kept = session.log_changes();
+            let mut rest = KEEP_EVERY;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(rest).await;
                 let changes = session.log_changes();
                 if changes == kept {
                     continue;
                 }
                 kept = changes;
                 let (session, dir) = (session.clone(), dir.clone());
+                let started = std::time::Instant::now();
                 let _ = tokio::task::spawn_blocking(move || {
                     // An account too large to keep whole is not kept.
                     let log = session.log().unwrap_or_default();
                     crate::account::keep(&dir, &log)
                 })
                 .await;
+                rest = keep_rest(started.elapsed());
             }
         });
-        last
+        Keeping::Here(last)
     }
 
     /// The account as a file's text, to save it: made on the engine's
@@ -470,3 +506,21 @@ impl Engine {
 
 /// Why the account cannot be rebuilt now.
 const BUSY: &str = "Lenslet is rebuilding the account; try again when it is done.";
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn a_large_account_is_kept_seldom() {
+        assert_eq!(
+            super::keep_rest(Duration::from_millis(20)),
+            super::KEEP_EVERY
+        );
+        // Keeping took two seconds: twenty before the next.
+        assert_eq!(
+            super::keep_rest(Duration::from_secs(2)),
+            Duration::from_secs(20)
+        );
+    }
+}
