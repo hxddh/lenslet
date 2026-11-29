@@ -466,6 +466,31 @@ impl Engine {
         }
     }
 
+    /// Make `fix` to the account. Like a grant it is part of the account:
+    /// saved with it, standing through a rewind, made again when its
+    /// resource is created again.
+    pub fn fix(&self, fix: crate::fixes::Fix) -> impl Future<Output = Result<(), String>> + use<> {
+        let (emulator, session, busy) = (
+            self.emulator.clone(),
+            self.session.clone(),
+            self.rewinding.clone(),
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            if busy.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = tx.send(Err(BUSY.to_string()));
+                return;
+            }
+            let generation = session.generation();
+            let result = crate::fixes::make(&emulator, &fix).await;
+            let _ = tx.send(result.map(|sent| session.keep(sent, generation)));
+        });
+        async move {
+            rx.await
+                .unwrap_or_else(|_| Err("the engine stopped".into()))
+        }
+    }
+
     /// What the function a call invoked did in that invocation (what it
     /// printed, how it ended), read on the engine's threads; `None` for a call
     /// that invoked none, or a run not logged yet.

@@ -221,11 +221,28 @@ async fn handle(
                 body: body.clone(),
                 issued,
                 grant: None,
+                fix: None,
             };
             // A role created again gets what Lenslet allowed it before.
             if let Some(role) = sent.created_role() {
                 for grant in session.grants_for(&role) {
                     emulator.handle(grant.request()).await;
+                }
+            }
+            // A function, table or queue created again gets Lenslet's fixes
+            // to it back (what your code changes after this wins).
+            // Made beside the answer, which is not held up for it.
+            if call.status < 300
+                && let Some(target) = sent.created()
+            {
+                let fixes = session.fixes_for(&target);
+                if !fixes.is_empty() {
+                    let emulator = emulator.clone();
+                    tokio::spawn(async move {
+                        for fix in fixes {
+                            crate::replay::when_ready(&emulator, &fix).await;
+                        }
+                    });
                 }
             }
             session.keep(sent, generation);

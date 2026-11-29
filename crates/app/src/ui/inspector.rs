@@ -482,6 +482,45 @@ fn summary(ui: Ui, call: Held) -> impl IntoElement {
             ))
         },
     );
+    // A failure that asks for a fix Lenslet can make (a timeout, a table's
+    // billing, a queue's visibility timeout): the fix, which stays through
+    // a rewind.
+    let fix_for = move || {
+        call.with(|c| {
+            let c = c.as_ref()?;
+            c.0.failure.as_ref()?;
+            let cause = ui
+                .snap
+                .with(|s| crate::diagnosis::cause(&c.0, &s.calls, &s.runs, &s.resources));
+            match cause {
+                crate::diagnosis::Cause::TimedOut { fix, .. }
+                | crate::diagnosis::Cause::Throttled { fix, .. } => Some(fix),
+                crate::diagnosis::Cause::Visibility { fix } => fix,
+                _ => None,
+            }
+        })
+    };
+    let fix = when(
+        move || fix_for().is_some(),
+        move || {
+            view().flex_row().child(push_button(
+                move || fix_for().map(|f| f.label()).unwrap_or_default(),
+                move || {
+                    let Some(fix) = fix_for() else { return };
+                    let done = super::engine().fix(fix);
+                    ui.spawn(async move {
+                        match done.await {
+                            Ok(()) => ui.say(t(
+                                "Fixed: it stays through Rewind. Rewind and Run Again to try it.",
+                                "已修复：倒回后依然保留。点“回到之前并再运行”试试。",
+                            )),
+                            Err(e) => ui.say(e),
+                        }
+                    });
+                },
+            ))
+        },
+    );
     // A call a role's own policies keep from it (a Deny, its boundary, the
     // session's policy): the fix is on the role, so open it.
     let blocking_role = move || {
@@ -613,6 +652,7 @@ fn summary(ui: Ui, call: Held) -> impl IntoElement {
         .pt(px(12.0))
         .child(failure)
         .child(grant)
+        .child(fix)
         .child(show_role)
         .child(statement)
         .child(printed)

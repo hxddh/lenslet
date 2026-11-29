@@ -68,6 +68,9 @@ pub const LISTED: &[&str] = &[
     "kinesis",
     "kms",
     "iam",
+    "cognito-idp",
+    "firehose",
+    "monitoring",
 ];
 
 pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
@@ -281,6 +284,100 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
             })
             .unwrap_or_default(),
     );
+    // Cognito: user pools and their users.
+    let mut pools = Vec::new();
+    if let Some(v) = ask
+        .json(
+            "cognito-idp",
+            "AWSCognitoIdentityProviderService.ListUserPools",
+            "1.1",
+            json!({"MaxResults": 60}),
+        )
+        .await
+    {
+        for pool in v["UserPools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MAX_ITEMS)
+        {
+            let (Some(name), Some(id)) = (pool["Name"].as_str(), pool["Id"].as_str()) else {
+                continue;
+            };
+            let count = ask
+                .json(
+                    "cognito-idp",
+                    "AWSCognitoIdentityProviderService.DescribeUserPool",
+                    "1.1",
+                    json!({"UserPoolId": id}),
+                )
+                .await
+                .and_then(|d| d["UserPool"]["EstimatedNumberOfUsers"].as_u64());
+            pools.push(Resource {
+                name: name.to_string(),
+                id: id.to_string(),
+                count,
+                ..Default::default()
+            });
+        }
+    }
+    add("cognito-idp", pools);
+    // Firehose: delivery streams.
+    add(
+        "firehose",
+        ask.json(
+            "firehose",
+            "Firehose_20150804.ListDeliveryStreams",
+            "1.1",
+            json!({"Limit": 100}),
+        )
+        .await
+        .map(|v| {
+            strings(&v["DeliveryStreamNames"])
+                .into_iter()
+                .map(|n| Resource {
+                    id: n.clone(),
+                    name: n,
+                    ..Default::default()
+                })
+                .collect()
+        })
+        .unwrap_or_default(),
+    );
+    // CloudWatch: your own metrics (not AWS's), and alarms.
+    let mut watched = Vec::new();
+    if let Some(xml) = ask
+        .query("monitoring", "Action=ListMetrics&Version=2010-08-01")
+        .await
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for metric in blocks(&xml, "member") {
+            let namespace = first_tag(&metric, "Namespace");
+            let name = first_tag(&metric, "MetricName");
+            if namespace.is_empty() || name.is_empty() || namespace.starts_with("AWS/") {
+                continue;
+            }
+            seen.insert(format!("{namespace}/{name}"));
+        }
+        watched.extend(seen.into_iter().take(MAX_ITEMS).map(|n| Resource {
+            id: format!("metric:{n}"),
+            name: n,
+            ..Default::default()
+        }));
+    }
+    if let Some(xml) = ask
+        .query("monitoring", "Action=DescribeAlarms&Version=2010-08-01")
+        .await
+    {
+        for name in tags(&xml, "AlarmName").into_iter().take(MAX_ITEMS) {
+            watched.push(Resource {
+                id: format!("alarm:{name}"),
+                name,
+                ..Default::default()
+            });
+        }
+    }
+    add("monitoring", watched);
     add(
         "kms",
         ask.json("kms", "TrentService.ListAliases", "1.1", json!({}))
@@ -405,6 +502,23 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                     &table["BillingModeSummary"]["BillingMode"],
                 );
                 push_str(&mut out.fields, "ARN", &table["TableArn"]);
+                // Its stream, which DynamoDB Streams serves.
+                if table["StreamSpecification"]["StreamEnabled"].as_bool() == Some(true) {
+                    push_str(
+                        &mut out.fields,
+                        "Stream",
+                        &table["StreamSpecification"]["StreamViewType"],
+                    );
+                }
+                // What it consumed in the last hour, as CloudWatch has it.
+                for (label, metric) in [
+                    ("Reads (last hour)", "ConsumedReadCapacityUnits"),
+                    ("Writes (last hour)", "ConsumedWriteCapacityUnits"),
+                ] {
+                    if let Some(units) = consumed(&ask, id, metric).await {
+                        out.fields.push((label.into(), format!("{units} units")));
+                    }
+                }
                 let key_names: Vec<String> = table["KeySchema"]
                     .as_array()
                     .into_iter()
@@ -749,6 +863,140 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
             }
             out.columns = vec!["Policy".into(), "Type".into(), "ARN or document".into()];
         }
+        "cognito-idp" => {
+            if let Some(v) = ask
+                .json(
+                    "cognito-idp",
+                    "AWSCognitoIdentityProviderService.DescribeUserPool",
+                    "1.1",
+                    json!({"UserPoolId": id}),
+                )
+                .await
+            {
+                let pool = &v["UserPool"];
+                push_str(&mut out.fields, "Pool", &pool["Id"]);
+                push_str(&mut out.fields, "Users", &pool["EstimatedNumberOfUsers"]);
+                push_str(&mut out.fields, "MFA", &pool["MfaConfiguration"]);
+                push_str(&mut out.fields, "ARN", &pool["Arn"]);
+            }
+            if let Some(v) = ask
+                .json(
+                    "cognito-idp",
+                    "AWSCognitoIdentityProviderService.ListUsers",
+                    "1.1",
+                    json!({"UserPoolId": id, "Limit": 60}),
+                )
+                .await
+            {
+                out.columns = vec!["User".into(), "Status".into(), "Enabled".into()];
+                for user in v["Users"].as_array().into_iter().flatten() {
+                    out.rows.push(vec![
+                        user["Username"].as_str().unwrap_or_default().to_string(),
+                        user["UserStatus"].as_str().unwrap_or_default().to_string(),
+                        user["Enabled"]
+                            .as_bool()
+                            .map(|b| b.to_string())
+                            .unwrap_or_default(),
+                    ]);
+                }
+                out.truncated = v["PaginationToken"].is_string();
+            }
+        }
+        "firehose" => {
+            if let Some(v) = ask
+                .json(
+                    "firehose",
+                    "Firehose_20150804.DescribeDeliveryStream",
+                    "1.1",
+                    json!({"DeliveryStreamName": id}),
+                )
+                .await
+            {
+                let d = &v["DeliveryStreamDescription"];
+                push_str(&mut out.fields, "Status", &d["DeliveryStreamStatus"]);
+                push_str(&mut out.fields, "Type", &d["DeliveryStreamType"]);
+                let destinations: Vec<String> = d["Destinations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|dest| {
+                        dest.as_object()?.iter().find_map(|(k, v)| {
+                            let arn = v["BucketARN"].as_str()?;
+                            Some(format!(
+                                "{} → {arn}",
+                                k.trim_end_matches("DestinationDescription")
+                            ))
+                        })
+                    })
+                    .collect();
+                if !destinations.is_empty() {
+                    out.fields
+                        .push(("Destination".into(), destinations.join(", ")));
+                }
+                push_str(&mut out.fields, "ARN", &d["DeliveryStreamARN"]);
+            }
+        }
+        "monitoring" => {
+            if let Some(metric) = id.strip_prefix("metric:") {
+                // The last hour, minute by minute.
+                let (namespace, name) = metric.rsplit_once('/').unwrap_or(("", metric));
+                let now = crate::session::now_ms() / 1000;
+                let form = format!(
+                    "Action=GetMetricStatistics&Version=2010-08-01&Namespace={}&MetricName={}&StartTime={}&EndTime={}&Period=60&Statistics.member.1=Sum&Statistics.member.2=Average&Statistics.member.3=Maximum&Statistics.member.4=SampleCount",
+                    encode(namespace),
+                    encode(name),
+                    epoch_iso(now.saturating_sub(3600)),
+                    epoch_iso(now + 60)
+                );
+                if let Some(xml) = ask.query("monitoring", &form).await {
+                    out.columns = vec![
+                        "Minute".into(),
+                        "Samples".into(),
+                        "Sum".into(),
+                        "Average".into(),
+                        "Maximum".into(),
+                    ];
+                    let mut points: Vec<Vec<String>> = blocks(&xml, "member")
+                        .iter()
+                        .filter(|p| !first_tag(p, "Timestamp").is_empty())
+                        .map(|p| {
+                            vec![
+                                first_tag(p, "Timestamp"),
+                                first_tag(p, "SampleCount"),
+                                first_tag(p, "Sum"),
+                                first_tag(p, "Average"),
+                                first_tag(p, "Maximum"),
+                            ]
+                        })
+                        .collect();
+                    points.sort();
+                    points.reverse();
+                    out.rows = points;
+                }
+            } else if let Some(alarm) = id.strip_prefix("alarm:") {
+                let form = format!(
+                    "Action=DescribeAlarms&Version=2010-08-01&AlarmNames.member.1={}",
+                    encode(alarm)
+                );
+                if let Some(xml) = ask.query("monitoring", &form).await {
+                    for (label, tag) in [
+                        ("State", "StateValue"),
+                        ("Why", "StateReason"),
+                        ("Metric", "MetricName"),
+                        ("Namespace", "Namespace"),
+                        ("Statistic", "Statistic"),
+                        ("Comparison", "ComparisonOperator"),
+                        ("Threshold", "Threshold"),
+                        ("Period (s)", "Period"),
+                    ] {
+                        let value = first_tag(&xml, tag);
+                        if !value.is_empty() {
+                            out.fields.push((label.into(), value));
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
     out.fields.retain(|(_, v)| !v.is_empty());
@@ -835,7 +1083,7 @@ impl<'a> Ask<'a> {
         Ask { emulator }
     }
 
-    fn request(
+    pub(crate) fn request(
         service: &str,
         request: http::request::Builder,
         body: String,
@@ -1107,6 +1355,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn writes_cloudwatchs_times() {
+        assert_eq!(epoch_iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(epoch_iso(1_795_933_618), "2026-11-29T06:26:58Z");
+    }
+
+    #[test]
     fn labels_dynamodb_attributes_on_one_line() {
         assert_eq!(attribute_label(&json!({"S": "o-1"})), "o-1");
         assert_eq!(attribute_label(&json!({"N": "30"})), "30");
@@ -1142,4 +1396,50 @@ mod tests {
         );
         assert_eq!(clock(3_723_000), "01:02:03");
     }
+}
+
+/// The capacity units a table consumed in the last hour, as the emulator
+/// publishes them to CloudWatch.
+async fn consumed(ask: &Ask<'_>, table: &str, metric: &str) -> Option<String> {
+    let now = crate::session::now_ms() / 1000;
+    let form = format!(
+        "Action=GetMetricStatistics&Version=2010-08-01&Namespace=AWS%2FDynamoDB&MetricName={metric}&Dimensions.member.1.Name=TableName&Dimensions.member.1.Value={}&StartTime={}&EndTime={}&Period=3600&Statistics.member.1=Sum",
+        encode(table),
+        epoch_iso(now.saturating_sub(3600)),
+        epoch_iso(now + 60)
+    );
+    let xml = ask.query("monitoring", &form).await?;
+    let sum: f64 = blocks(&xml, "member")
+        .iter()
+        .filter_map(|p| first_tag(p, "Sum").parse::<f64>().ok())
+        .sum();
+    (sum > 0.0).then(|| {
+        if sum.fract() == 0.0 {
+            format!("{sum:.0}")
+        } else {
+            format!("{sum:.1}")
+        }
+    })
+}
+
+/// `2026-11-29T10:00:00Z` from seconds since the epoch: days to a civil date
+/// by Howard Hinnant's algorithm.
+fn epoch_iso(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60
+    )
 }

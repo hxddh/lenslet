@@ -4,7 +4,7 @@
 
 Lenslet is a desktop app with AWS inside it. Open it and you have an empty
 AWS account on `http://127.0.0.1:4510`: S3, DynamoDB, SQS, SNS, Lambda, IAM
-and eight more services, emulated in-process by
+and twelve more services, emulated in-process by
 [AWS Emulator](https://github.com/aws/aws-emulator), and a terminal already
 pointed at it. Run your code there, and Lenslet shows what happened, including
 inside AWS:
@@ -25,6 +25,16 @@ inside AWS:
   failed, with the state it failed in, and so is a message that ended in a
   dead-letter queue. On AWS this takes CloudTrail, X-Ray and CloudWatch
   together.
+- **Why it failed, and the fix.** A failed run opens on the chain from what
+  your code did to the failure at the bottom of it (an upload, the function
+  it set off, the table write that function was denied) and what that
+  failure says: the role is missing a permission, the table was deleted by
+  an earlier command, the function ran out of time. Where Lenslet can make
+  the fix (allow the role, raise the timeout, bill the table per request,
+  lengthen a queue's visibility timeout), it is one click, and it stays
+  through Rewind and Run Again.
+- **A timeline.** The calls of a run as bars on one time scale, under what
+  caused them: what ran side by side and what waited on what.
 - **Your code or the emulator?** When a call fails, Lenslet says whether
   AWS Emulator is known to differ from AWS there, from the emulator's own
   list of what it does not do yet, with a link to the issue.
@@ -52,7 +62,8 @@ inside AWS:
 ## Use it
 
 Open Lenslet and run your code in its terminal (`` Ctrl+` `` shows and hides
-it). The terminal is your own shell, started in the folder you opened
+it). Opened in a project, the welcome page offers the project's own test
+command (`pytest`, `npm test`, `make test`, `go test ./...`). The terminal is your own shell, started in the folder you opened
 Lenslet from, with these already set:
 
 ```bash
@@ -93,8 +104,9 @@ and the rest still reach your shell.
 
 ## Services
 
-S3, DynamoDB, SQS, SNS, STS, IAM, KMS, Lambda, Secrets Manager, SSM
-Parameter Store, EventBridge, CloudWatch Logs, Step Functions and Kinesis.
+S3, DynamoDB, DynamoDB Streams, SQS, SNS, STS, IAM, KMS, Lambda, Secrets
+Manager, SSM Parameter Store, EventBridge, CloudWatch (metrics and alarms),
+CloudWatch Logs, Step Functions, Kinesis, Firehose and Cognito user pools.
 
 The account is `000000000000` in `us-east-1`. It lives in memory; Lenslet
 also keeps it in a file of its own as it changes (readable by you only),

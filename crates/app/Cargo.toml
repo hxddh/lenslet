@@ -44,6 +44,10 @@ service-com-amazonaws-eventbridge-awsevents = { path = "../../third_party/aws-em
 service-com-amazonaws-cloudwatchlogs-logs-20140328 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-cloudwatchlogs-logs-20140328" }
 service-com-amazonaws-sfn-awsstepfunctions = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-sfn-awsstepfunctions" }
 service-com-amazonaws-kinesis-kinesis-20131202 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-kinesis-kinesis-20131202" }
+service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-cloudwatch-graniteserviceversion20100801" }
+service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810" }
+service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice" }
+service-com-amazonaws-firehose-firehose-20150804 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-firehose-firehose-20150804" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "=0.7.2", default-features = false, features = ["highlight", "svg"] }

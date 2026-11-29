@@ -223,6 +223,132 @@ fn rewinding_a_run_puts_the_account_back() {
     // The crasher's runs are read too.
     assert!(crasher(false).and_then(|c| c.function.clone()).is_some());
 
+    // Why it failed, and its fix: the function past its timeout says so,
+    // Lenslet raises the timeout, and the fix stands through Rewind and Run
+    // Again, which now passes.
+    mark(Mark::Start("slowrun".into()));
+    assert_eq!(py(&engine, "slowrun"), "Unhandled");
+    mark(Mark::End(0));
+    let run_slow = engine.snapshot().runs.last().unwrap().id;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let fix = loop {
+        let snap = engine.snapshot();
+        let slow = snap
+            .calls
+            .iter()
+            .rev()
+            .find(|c| c.operation == "Invoke" && c.target.as_deref() == Some("fn/slow"))
+            .cloned();
+        if let Some(slow) = slow.filter(|c| c.function.is_some()) {
+            match lenslet::diagnosis::cause(&slow, &snap.calls, &snap.runs, &snap.resources) {
+                lenslet::diagnosis::Cause::TimedOut { fix, timeout_s, .. } => {
+                    assert_eq!(timeout_s, 1);
+                    break fix;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slow run was never read"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    assert_eq!(
+        fix,
+        lenslet::fixes::Fix::Timeout {
+            function: "slow".into(),
+            seconds: 3
+        }
+    );
+    runtime.block_on(engine.fix(fix)).expect("fix");
+    let replayed = runtime.block_on(engine.rewind(run_slow)).expect("rewind");
+    assert_eq!(replayed.failed, 0, "{replayed:?}");
+    mark(Mark::Start("slowrun".into()));
+    assert_eq!(
+        py(&engine, "slowrun"),
+        "none",
+        "the fix stood through the rewind"
+    );
+    mark(Mark::End(0));
+
+    // What a call named is not there: Lenslet says which call deleted it.
+    mark(Mark::Start("missing".into()));
+    assert_eq!(py(&engine, "missing"), "missing");
+    mark(Mark::End(0));
+    let snap = engine.snapshot();
+    let read = snap
+        .calls
+        .iter()
+        .rev()
+        .find(|c| c.operation == "GetItem" && c.failed())
+        .cloned()
+        .expect("the read failed");
+    match lenslet::diagnosis::cause(&read, &snap.calls, &snap.runs, &snap.resources) {
+        lenslet::diagnosis::Cause::Missing(m) => {
+            assert_eq!(m.name, "gone");
+            let (seq, _) = m.deleted_by.expect("the delete is named");
+            assert_eq!(
+                snap.calls.iter().find(|c| c.seq == seq).unwrap().operation,
+                "DeleteTable"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The services served beyond the first fourteen: their calls answered
+    // and recorded, what they hold listed.
+    mark(Mark::Start("services".into()));
+    assert_eq!(py(&engine, "services"), "ok");
+    mark(Mark::End(0));
+    let snap = engine.snapshot();
+    // DynamoDB Streams signs as DynamoDB: its calls are told by operation.
+    let streams = |c: &&std::sync::Arc<lenslet::session::Call>| {
+        c.service == "dynamodb" && matches!(c.operation.as_str(), "ListStreams" | "DescribeStream")
+    };
+    for service in ["monitoring", "dynamodb-streams", "cognito-idp", "firehose"] {
+        let calls: Vec<_> = snap
+            .calls
+            .iter()
+            .filter(|c| {
+                if service == "dynamodb-streams" {
+                    streams(c)
+                } else {
+                    c.service == service
+                }
+            })
+            .collect();
+        assert!(!calls.is_empty(), "{service}: no calls recorded");
+        assert!(
+            calls.iter().all(|c| !c.unsupported),
+            "{service}: not served"
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let resources = engine.snapshot().resources;
+        let listed = |service: &str, name: &str| {
+            resources
+                .iter()
+                .any(|g| g.service == service && g.items.iter().any(|r| r.name == name))
+        };
+        if listed("monitoring", "Shop/Orders")
+            && listed("cognito-idp", "shoppers")
+            && listed("firehose", "clicks")
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not listed: {:?}",
+            resources
+                .iter()
+                .map(|g| (g.service, g.items.len()))
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
     // Saved and opened again: the same account, the grants with it.
     let saved = py(&engine, "dump");
     let text = runtime.block_on(engine.save_account()).expect("save");

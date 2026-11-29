@@ -30,6 +30,9 @@ pub const SERVICES: &[&str] = &[
     "logs",
     "states",
     "kinesis",
+    "monitoring",
+    "cognito-idp",
+    "firehose",
 ];
 
 #[derive(Clone)]
@@ -318,6 +321,10 @@ fn build() -> MultiServiceRouter {
                 service_com_amazonaws_cloudwatchlogs_logs_20140328,
                 service_com_amazonaws_sfn_awsstepfunctions,
                 service_com_amazonaws_kinesis_kinesis_20131202,
+                service_com_amazonaws_cloudwatch_graniteserviceversion20100801,
+                service_com_amazonaws_dynamodbstreams_dynamodbstreams_20120810,
+                service_com_amazonaws_cognitoidentityprovider_awscognitoidentityproviderservice,
+                service_com_amazonaws_firehose_firehose_20150804,
             );
             // Any credentials work: Lenslet is local, and keys that change on
             // every fresh start would break the code pointed at it.

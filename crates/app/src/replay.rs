@@ -79,7 +79,10 @@ pub(crate) async fn rebuild(
         .map_err(|_| "could not start a new engine".to_string())?;
     let built = emulator.offline(router);
     let rebuild = crate::observe::Rebuild::start(built.identity());
-    let total = log.iter().filter(|s| s.granted().is_none()).count();
+    let total = log
+        .iter()
+        .filter(|s| s.granted().is_none() && s.fix.is_none())
+        .count();
     set(progress, Some((0, total)));
     let replayed = send_again(&built, &rebuild, log, progress).await;
     set(progress, None);
@@ -297,6 +300,11 @@ pub fn issued_ids(operation: &str, request: &[u8], response: &[u8]) -> Vec<Strin
     let json = || serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
     let mut ids = match operation {
         "CreateMultipartUpload" => tags("UploadId"),
+        // A Cognito user pool's id is no UUID: `us-east-1_AbC123xyz`.
+        "CreateUserPool" => json()["UserPool"]["Id"]
+            .as_str()
+            .map(|id| vec![id.to_string()])
+            .unwrap_or_default(),
         "ReceiveMessage" if text.starts_with('<') => tags("ReceiptHandle"),
         "ReceiveMessage" => json()["Messages"]
             .as_array()
@@ -371,8 +379,22 @@ async fn send_again(
     // is sent once its role exists, and once more each time it is created.
     let mut standing: Vec<((String, String), &Sent)> = Vec::new();
     let mut roles = std::collections::HashSet::new();
+    // The same for Lenslet's fixes and the resources they are to.
+    let mut fixes: Vec<((String, String), &Sent)> = Vec::new();
+    let mut made = std::collections::HashSet::new();
     let mut previous = None;
     for sent in log {
+        if let Some(target) = sent.fix.clone() {
+            let (_, operation) =
+                crate::server::operation(&sent.method, &sent.uri, &sent.headers, &sent.body);
+            let key = (target.clone(), operation);
+            fixes.retain(|(k, _)| *k != key);
+            if made.contains(&target) {
+                when_ready(emulator, sent).await;
+            }
+            fixes.push((key, sent));
+            continue;
+        }
         if let Some(key) = sent.granted() {
             standing.retain(|(k, _)| *k != key);
             if roles.contains(&key.0) {
@@ -405,6 +427,12 @@ async fn send_again(
             let new = issued_ids(&operation, &sent.body, response.body());
             issued.0.extend(sent.issued.iter().cloned().zip(new));
         }
+        if let Some(target) = sent.created() {
+            for (_, fix) in fixes.iter().filter(|((t, _), _)| *t == target) {
+                when_ready(emulator, fix).await;
+            }
+            made.insert(target);
+        }
         if let Some(role) = sent.created_role() {
             for (_, grant) in standing.iter().filter(|((r, _), _)| *r == role) {
                 let _ = send_one(emulator, rebuild, grant).await;
@@ -424,6 +452,28 @@ async fn send_again(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     replayed
+}
+
+/// Make a fix to a resource just created: it can be busy a moment (a table
+/// being created, a function pending), so the fix waits for it, a while.
+pub async fn when_ready(emulator: &Emulator, fix: &Sent) {
+    let started = std::time::Instant::now();
+    loop {
+        let response = emulator.handle(fix.request()).await;
+        let status = response.status().as_u16();
+        if status < 400 || started.elapsed() > READY_WAIT {
+            return;
+        }
+        let headers = lenslet_core::trace::headers(response.headers());
+        let text = String::from_utf8_lossy(&response.body()[..response.body().len().min(4096)]);
+        let code = lenslet_core::problem::from_response(status, &headers, Some(&text))
+            .map(|p| p.code)
+            .unwrap_or_default();
+        if retry(status, &code) == Retry::Never {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 /// Send one call again: its answer when it succeeds. Each call succeeded the
@@ -498,6 +548,7 @@ mod tests {
             body: bytes::Bytes::from_static(body.as_bytes()),
             issued: Vec::new(),
             grant: None,
+            fix: None,
         };
         assert_eq!(
             issued_ids(
@@ -565,6 +616,7 @@ mod tests {
             body: bytes::Bytes::from(body),
             issued: Vec::new(),
             grant: None,
+            fix: None,
         }
     }
 

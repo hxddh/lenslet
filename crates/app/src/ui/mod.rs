@@ -14,6 +14,7 @@ mod sidebar;
 pub mod style;
 mod summary;
 mod terminal;
+mod timeline;
 
 use std::{
     rc::Rc,
@@ -126,6 +127,8 @@ pub struct Ui {
     pub selected: Signal<Option<usize>>,
     pub query: Signal<String>,
     pub filter: Signal<Filter>,
+    /// The calls as a timeline rather than a list.
+    pub timeline: Signal<bool>,
     pub service: Signal<Option<String>>,
     pub sort: Signal<Option<DataTableSort>>,
     /// The calls the list shows, filtered and sorted.
@@ -196,6 +199,7 @@ impl Ui {
             selected: signal(None),
             query: signal(String::new()),
             filter: signal(Filter::All),
+            timeline: signal(false),
             service: signal(None),
             sort: signal(None),
             visible: signal_with(Rc::new(Vec::new()), SignalEquals::Never),
