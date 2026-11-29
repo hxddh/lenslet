@@ -1452,6 +1452,7 @@ mod tests {
             id: name.into(),
             count: Some(count),
             dead_letter,
+            ..Default::default()
         };
         let resources = vec![crate::session::Group {
             service: "sqs",

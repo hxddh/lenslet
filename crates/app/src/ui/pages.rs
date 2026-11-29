@@ -284,7 +284,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                     .text_color(accent()),
             )
     };
-    let plain = |label: Box<dyn Fn(&super::health::Health) -> String>| {
+    let plain = move |label: Box<dyn Fn(&super::health::Health) -> String>| {
         text(move || health.with(|h| label(h)))
             .text_size(small())
             .text_color(secondary_text())
@@ -358,7 +358,14 @@ pub fn resource(ui: Ui) -> AnyElement {
                             ));
                         }
                         if r.cold > 0 {
-                            run.push_str(&format!(" · {} {}", r.cold, t("cold", "次冷启动")));
+                            run.push_str(&match super::lang().get() {
+                                super::Lang::Zh => format!(" · 冷启动 {} 次", r.cold),
+                                super::Lang::En => format!(
+                                    " · {} cold start{}",
+                                    r.cold,
+                                    if r.cold == 1 { "" } else { "s" }
+                                ),
+                            });
                         }
                         if let Some((used, of)) = r.memory {
                             run.push_str(&format!(" · {used} / {of} MB"));

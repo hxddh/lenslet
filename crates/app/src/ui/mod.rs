@@ -230,12 +230,16 @@ impl Ui {
     fn tell_late(&self, seq: usize) {
         let said = self.snap.with_untracked(|s| {
             let call = s.calls.iter().rev().find(|c| c.seq == seq)?;
-            let command = s
+            let mut command = s
                 .runs
                 .iter()
                 .find(|r| Some(r.id) == call.run)?
                 .command
                 .clone();
+            // A long command line is named by its start.
+            if command.chars().count() > 40 {
+                command = command.chars().take(39).collect::<String>() + "…";
+            }
             let code = call
                 .failure
                 .as_ref()
