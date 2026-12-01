@@ -350,23 +350,40 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
         .query("monitoring", "Action=ListMetrics&Version=2010-08-01")
         .await
     {
-        let mut seen = std::collections::BTreeSet::new();
-        for metric in blocks(&xml, "member") {
-            let namespace = first_tag(&metric, "Namespace");
-            let name = first_tag(&metric, "MetricName");
+        // Each set of dimensions a metric was put with is a metric of its own.
+        let mut seen = std::collections::BTreeMap::new();
+        for metric in outer_blocks(&first_tag_raw(&xml, "Metrics"), "member") {
+            let dimensions = first_tag_raw(&metric, "Dimensions");
+            let own = metric.replacen(&dimensions, "", 1);
+            let namespace = first_tag(&own, "Namespace");
+            let name = first_tag(&own, "MetricName");
             if namespace.is_empty() || name.is_empty() || namespace.starts_with("AWS/") {
                 continue;
             }
-            seen.insert(format!("{namespace}/{name}"));
+            let mut dimensions: Vec<(String, String)> = blocks(&dimensions, "member")
+                .iter()
+                .map(|d| (first_tag(d, "Name"), first_tag(d, "Value")))
+                .collect();
+            dimensions.sort();
+            let mut id = format!("{namespace}/{name}");
+            let mut shown = id.clone();
+            for (k, v) in &dimensions {
+                id.push_str(&format!("\n{k}={v}"));
+                shown.push_str(&format!(" · {k}={v}"));
+            }
+            seen.insert(shown, id);
         }
-        watched.extend(seen.into_iter().take(MAX_ITEMS).map(|n| Resource {
-            id: format!("metric:{n}"),
-            name: n,
+        watched.extend(seen.into_iter().take(MAX_ITEMS).map(|(name, id)| Resource {
+            id: format!("metric:{id}"),
+            name,
             ..Default::default()
         }));
     }
     if let Some(xml) = ask
-        .query("monitoring", "Action=DescribeAlarms&Version=2010-08-01")
+        .query(
+            "monitoring",
+            &format!("Action=DescribeAlarms&Version=2010-08-01{ALARM_TYPES}"),
+        )
         .await
     {
         for name in tags(&xml, "AlarmName").into_iter().take(MAX_ITEMS) {
@@ -440,6 +457,48 @@ pub struct Contents {
     pub truncated: bool,
     /// A value: a secret's, a parameter's, an object's.
     pub text: Option<String>,
+    /// Its numbers drawn small, above its fields: none, where it has none.
+    pub charts: Vec<Chart>,
+    /// Rows of something else it holds (a table's stream records), under
+    /// their title.
+    pub more: Option<(String, Vec<String>, Vec<Vec<String>>)>,
+}
+
+/// A small picture of a resource's numbers. Labels are in English, put in
+/// the window's language as they are drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Chart {
+    /// Values over time, oldest first, and the line an alarm fires at.
+    Spark {
+        label: String,
+        points: Vec<f64>,
+        threshold: Option<f64>,
+    },
+    /// One column per run, oldest first: a lead part (a cold start) and the
+    /// rest, against a limit (the timeout), in milliseconds.
+    Columns {
+        label: String,
+        columns: Vec<(f64, f64)>,
+        limit: Option<f64>,
+    },
+    /// Named amounts, each a bar against the largest.
+    Rows {
+        label: String,
+        rows: Vec<(String, f64)>,
+    },
+    /// What is used of a whole.
+    Meter {
+        label: String,
+        used: f64,
+        total: f64,
+        note: Option<String>,
+    },
+    /// Counts side by side, as parts of one strip: where a queue's messages
+    /// are.
+    Flow {
+        label: String,
+        parts: Vec<(String, u64)>,
+    },
 }
 
 /// What `resource` of `service` holds.
@@ -511,12 +570,32 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                     );
                 }
                 // What it consumed in the last hour, as CloudWatch has it.
+                let mut used = Vec::new();
                 for (label, metric) in [
                     ("Reads (last hour)", "ConsumedReadCapacityUnits"),
                     ("Writes (last hour)", "ConsumedWriteCapacityUnits"),
                 ] {
                     if let Some(units) = consumed(&ask, id, metric).await {
-                        out.fields.push((label.into(), format!("{units} units")));
+                        out.fields
+                            .push((label.into(), format!("{} units", amount(units))));
+                        used.push((label.to_string(), units));
+                    }
+                }
+                if !used.is_empty() {
+                    out.charts.push(Chart::Rows {
+                        label: "Capacity used (last hour)".into(),
+                        rows: used,
+                    });
+                }
+                // What its stream holds lately: each change, newest first.
+                if let Some(stream) = table["LatestStreamArn"].as_str() {
+                    let records = stream_records(&ask, stream).await;
+                    if !records.is_empty() {
+                        out.more = Some((
+                            "Stream records".into(),
+                            vec!["Time".into(), "Event".into(), "Keys".into()],
+                            records,
+                        ));
                     }
                 }
                 let key_names: Vec<String> = table["KeySchema"]
@@ -579,6 +658,57 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                         out.fields
                             .push((name.clone(), value.as_str().unwrap_or_default().to_string()));
                     }
+                    let count = |name: &str| {
+                        attributes
+                            .get(name)
+                            .and_then(Value::as_str)
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .unwrap_or(0)
+                    };
+                    let parts: Vec<(String, u64)> = [
+                        ("Visible", "ApproximateNumberOfMessages"),
+                        ("In flight", "ApproximateNumberOfMessagesNotVisible"),
+                        ("Delayed", "ApproximateNumberOfMessagesDelayed"),
+                    ]
+                    .into_iter()
+                    .map(|(label, name)| (label.to_string(), count(name)))
+                    .collect();
+                    if parts.iter().any(|p| p.1 > 0) {
+                        out.charts.push(Chart::Flow {
+                            label: "Messages".into(),
+                            parts,
+                        });
+                    }
+                }
+                // What it holds, looked at where the engine keeps it: a
+                // peek receives nothing.
+                let name = id.rsplit('/').next().unwrap_or(id);
+                let held = emulator.peek(name, MAX_ROWS);
+                if !held.is_empty() {
+                    out.columns = vec![
+                        "Body".into(),
+                        "State".into(),
+                        "Received".into(),
+                        "Age".into(),
+                        "Message ID".into(),
+                    ];
+                    out.rows = held
+                        .into_iter()
+                        .map(|m| {
+                            vec![
+                                m.body,
+                                match m.state {
+                                    crate::emulator::MessageState::Visible => "visible",
+                                    crate::emulator::MessageState::InFlight => "in flight",
+                                    crate::emulator::MessageState::Delayed => "delayed",
+                                }
+                                .into(),
+                                m.received.to_string(),
+                                crate::functions::ms_label(m.age_ms as f64),
+                                m.id,
+                            ]
+                        })
+                        .collect();
                 }
             }
         }
@@ -628,6 +758,36 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                             format!("${name}"),
                             value.as_str().unwrap_or_default().to_string(),
                         ));
+                    }
+                }
+                // Its runs lately, from their REPORTs: how long each took
+                // against its timeout, and the most memory any used.
+                let reports = reports(&ask, id).await;
+                if !reports.is_empty() {
+                    let timeout = c["Timeout"].as_f64().map(|s| s * 1000.0);
+                    out.charts.push(Chart::Columns {
+                        label: "Recent runs".into(),
+                        columns: reports
+                            .iter()
+                            .map(|r| {
+                                let init = r.init_ms.unwrap_or(0.0);
+                                (init, r.duration_ms)
+                            })
+                            .collect(),
+                        limit: timeout,
+                    });
+                    let total = c["MemorySize"].as_f64().unwrap_or(0.0);
+                    let used = reports.iter().map(|r| r.max_memory_mb).max().unwrap_or(0) as f64;
+                    if total > 0.0 {
+                        out.charts.push(Chart::Meter {
+                            label: "Memory".into(),
+                            used,
+                            total,
+                            // macOS gives no way to measure a process's peak
+                            // memory from outside it.
+                            note: (used == 0.0 && cfg!(target_os = "macos"))
+                                .then(|| "Not measured on macOS".to_string()),
+                        });
                     }
                 }
             }
@@ -938,13 +1098,20 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
         }
         "monitoring" => {
             if let Some(metric) = id.strip_prefix("metric:") {
-                // The last hour, minute by minute.
+                // The last hour, minute by minute, of this metric with its
+                // own dimensions: each set of dimensions is a metric of its
+                // own, as CloudWatch keeps them.
+                let (metric, dimensions) = split_dimensions(metric);
                 let (namespace, name) = metric.rsplit_once('/').unwrap_or(("", metric));
+                for (k, v) in &dimensions {
+                    out.fields.push((k.clone(), v.clone()));
+                }
                 let now = crate::session::now_ms() / 1000;
                 let form = format!(
-                    "Action=GetMetricStatistics&Version=2010-08-01&Namespace={}&MetricName={}&StartTime={}&EndTime={}&Period=60&Statistics.member.1=Sum&Statistics.member.2=Average&Statistics.member.3=Maximum&Statistics.member.4=SampleCount",
+                    "Action=GetMetricStatistics&Version=2010-08-01&Namespace={}&MetricName={}{}&StartTime={}&EndTime={}&Period=60&Statistics.member.1=Sum&Statistics.member.2=Average&Statistics.member.3=Maximum&Statistics.member.4=SampleCount",
                     encode(namespace),
                     encode(name),
+                    dimensions_form(&dimensions),
                     epoch_iso(now.saturating_sub(3600)),
                     epoch_iso(now + 60)
                 );
@@ -970,18 +1137,31 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                         })
                         .collect();
                     points.sort();
+                    let values: Vec<f64> = points
+                        .iter()
+                        .filter_map(|p| p[2].parse::<f64>().ok())
+                        .collect();
+                    if !values.is_empty() {
+                        out.charts.push(Chart::Spark {
+                            label: "Sum per minute".into(),
+                            points: values,
+                            threshold: None,
+                        });
+                    }
                     points.reverse();
                     out.rows = points;
                 }
             } else if let Some(alarm) = id.strip_prefix("alarm:") {
                 let form = format!(
-                    "Action=DescribeAlarms&Version=2010-08-01&AlarmNames.member.1={}",
+                    "Action=DescribeAlarms&Version=2010-08-01&AlarmNames.member.1={}{ALARM_TYPES}",
                     encode(alarm)
                 );
                 if let Some(xml) = ask.query("monitoring", &form).await {
                     for (label, tag) in [
                         ("State", "StateValue"),
                         ("Why", "StateReason"),
+                        // A composite alarm watches other alarms, not a metric.
+                        ("Rule", "AlarmRule"),
                         ("Metric", "MetricName"),
                         ("Namespace", "Namespace"),
                         ("Statistic", "Statistic"),
@@ -992,6 +1172,43 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                         let value = first_tag(&xml, tag);
                         if !value.is_empty() {
                             out.fields.push((label.into(), value));
+                        }
+                    }
+                    // The metric it watches, as it watches it: its own
+                    // dimensions, statistic and period, with the line it
+                    // fires at.
+                    let name = first_tag(&xml, "MetricName");
+                    if !name.is_empty() {
+                        let dimensions: Vec<(String, String)> =
+                            blocks(&first_tag_raw(&xml, "Dimensions"), "member")
+                                .iter()
+                                .map(|d| (first_tag(d, "Name"), first_tag(d, "Value")))
+                                .collect();
+                        for (k, v) in &dimensions {
+                            out.fields.push((k.clone(), v.clone()));
+                        }
+                        let statistic = Some(first_tag(&xml, "Statistic"))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Average".into());
+                        let period = first_tag(&xml, "Period")
+                            .parse::<u64>()
+                            .unwrap_or(60)
+                            .max(1);
+                        let points = series(
+                            &ask,
+                            &first_tag(&xml, "Namespace"),
+                            &name,
+                            &dimensions,
+                            &statistic,
+                            period,
+                        )
+                        .await;
+                        if !points.is_empty() {
+                            out.charts.push(Chart::Spark {
+                                label: statistic,
+                                points,
+                                threshold: first_tag(&xml, "Threshold").parse().ok(),
+                            });
                         }
                     }
                 }
@@ -1049,6 +1266,136 @@ pub async fn grant(
     } else {
         Err(format!("could not change the role {role}"))
     }
+}
+
+/// Whether the role's own policies allow everything in `accesses`: its
+/// inline policies but Lenslet's, and the customer managed ones attached to
+/// it. AWS's managed policies are not counted: they are not your code's.
+pub async fn own_policies_allow(
+    emulator: &Emulator,
+    role: &str,
+    accesses: &[lenslet_core::access::Access],
+) -> bool {
+    if accesses.is_empty() {
+        return false;
+    }
+    let ask = Ask { emulator };
+    let q = |action: &str, rest: String| format!("Action={action}&Version=2010-05-08&{rest}");
+    let mut documents = Vec::new();
+    if let Some(xml) = ask
+        .query(
+            "iam",
+            &q("ListRolePolicies", format!("RoleName={}", encode(role))),
+        )
+        .await
+    {
+        for name in tags(&first_tag_raw(&xml, "PolicyNames"), "member") {
+            if name.starts_with("lenslet-") {
+                continue;
+            }
+            if let Some(xml) = ask
+                .query(
+                    "iam",
+                    &q(
+                        "GetRolePolicy",
+                        format!("RoleName={}&PolicyName={}", encode(role), encode(&name)),
+                    ),
+                )
+                .await
+            {
+                documents.push(percent_decode(&first_tag(&xml, "PolicyDocument")));
+            }
+        }
+    }
+    if let Some(xml) = ask
+        .query(
+            "iam",
+            &q(
+                "ListAttachedRolePolicies",
+                format!("RoleName={}", encode(role)),
+            ),
+        )
+        .await
+    {
+        for arn in tags(&xml, "PolicyArn") {
+            if arn.starts_with("arn:aws:iam::aws:policy/") {
+                continue;
+            }
+            let Some(policy) = ask
+                .query(
+                    "iam",
+                    &q("GetPolicy", format!("PolicyArn={}", encode(&arn))),
+                )
+                .await
+            else {
+                continue;
+            };
+            let version = first_tag(&policy, "DefaultVersionId");
+            if let Some(xml) = ask
+                .query(
+                    "iam",
+                    &q(
+                        "GetPolicyVersion",
+                        format!("PolicyArn={}&VersionId={}", encode(&arn), encode(&version)),
+                    ),
+                )
+                .await
+            {
+                documents.push(percent_decode(&first_tag(&xml, "Document")));
+            }
+        }
+    }
+    let own: Vec<lenslet_core::access::Access> = documents
+        .iter()
+        .flat_map(|d| lenslet_core::policy::allowed(d))
+        .collect();
+    accesses.iter().all(|need| {
+        own.iter().any(|has| {
+            glob(
+                &has.action.to_ascii_lowercase(),
+                &need.action.to_ascii_lowercase(),
+            ) && glob(&has.resource, &need.resource)
+        })
+    })
+}
+
+/// Whether `pattern` (IAM's `*` and `?`) matches `text`.
+fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+/// Take Lenslet's inline policy `policy` off the role: your code allows it
+/// all now.
+pub async fn take_back(emulator: &Emulator, role: &str, policy: &str) {
+    let ask = Ask { emulator };
+    let _ = ask
+        .query(
+            "iam",
+            &format!(
+                "Action=DeleteRolePolicy&Version=2010-05-08&RoleName={}&PolicyName={}",
+                encode(role),
+                encode(policy)
+            ),
+        )
+        .await;
 }
 
 /// The role a call denied to an assumed role ran as: `assumed-role/<role>/...`.
@@ -1290,6 +1637,42 @@ fn compact_json(text: &str) -> String {
         .unwrap_or_else(|| text.to_string())
 }
 
+/// The raw XML of each outermost `<tag>…</tag>` block: one that holds blocks
+/// of the same tag (a metric's dimensions, each a `member` in a `member`)
+/// is whole.
+fn outer_blocks(xml: &str, tag: &str) -> Vec<String> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find(&open) {
+        rest = &rest[i + open.len()..];
+        let (mut depth, mut at) = (1usize, 0usize);
+        let end = loop {
+            let next_open = rest[at..].find(&open).map(|p| p + at);
+            let Some(next_close) = rest[at..].find(&close).map(|p| p + at) else {
+                break None;
+            };
+            match next_open {
+                Some(o) if o < next_close => {
+                    depth += 1;
+                    at = o + open.len();
+                }
+                _ => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break Some(next_close);
+                    }
+                    at = next_close + close.len();
+                }
+            }
+        };
+        let Some(end) = end else { break };
+        out.push(rest[..end].to_string());
+        rest = &rest[end + close.len()..];
+    }
+    out
+}
+
 /// The raw XML of each `<tag>…</tag>` block.
 fn blocks(xml: &str, tag: &str) -> Vec<String> {
     let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
@@ -1355,6 +1738,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn iam_patterns_match_as_iam_does() {
+        assert!(glob("sqs:*", "sqs:sendmessage"));
+        assert!(glob("*", "arn:aws:sqs:us-east-1:000000000000:jobs"));
+        assert!(glob(
+            "arn:aws:sqs:*:*:job?",
+            "arn:aws:sqs:us-east-1:000000000000:jobs"
+        ));
+        assert!(!glob(
+            "arn:aws:sqs:*:*:orders",
+            "arn:aws:sqs:us-east-1:000000000000:jobs"
+        ));
+        assert!(glob("s3:get*", "s3:getobject"));
+    }
+
+    #[test]
+    fn a_metric_with_dimensions_is_a_metric_of_its_own() {
+        let xml = "<ListMetricsResult><Metrics><member><Dimensions><member><Name>Queue</Name><Value>jobs</Value></member></Dimensions><MetricName>Depth</MetricName><Namespace>Shop</Namespace></member><member><MetricName>Orders</MetricName><Namespace>Shop</Namespace></member></Metrics></ListMetricsResult>";
+        let metrics = outer_blocks(&first_tag_raw(xml, "Metrics"), "member");
+        assert_eq!(metrics.len(), 2);
+        assert!(metrics[0].contains("<Name>Queue</Name>") && metrics[0].contains("Depth"));
+        let (head, dims) = split_dimensions("Shop/Depth\nQueue=jobs");
+        assert_eq!(head, "Shop/Depth");
+        assert_eq!(dims, vec![("Queue".to_string(), "jobs".to_string())]);
+        assert_eq!(
+            dimensions_form(&dims),
+            "&Dimensions.member.1.Name=Queue&Dimensions.member.1.Value=jobs"
+        );
+    }
+
+    #[test]
     fn writes_cloudwatchs_times() {
         assert_eq!(epoch_iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(epoch_iso(1_795_933_618), "2026-11-29T06:26:58Z");
@@ -1400,7 +1813,7 @@ mod tests {
 
 /// The capacity units a table consumed in the last hour, as the emulator
 /// publishes them to CloudWatch.
-async fn consumed(ask: &Ask<'_>, table: &str, metric: &str) -> Option<String> {
+async fn consumed(ask: &Ask<'_>, table: &str, metric: &str) -> Option<f64> {
     let now = crate::session::now_ms() / 1000;
     let form = format!(
         "Action=GetMetricStatistics&Version=2010-08-01&Namespace=AWS%2FDynamoDB&MetricName={metric}&Dimensions.member.1.Name=TableName&Dimensions.member.1.Value={}&StartTime={}&EndTime={}&Period=3600&Statistics.member.1=Sum",
@@ -1413,13 +1826,187 @@ async fn consumed(ask: &Ask<'_>, table: &str, metric: &str) -> Option<String> {
         .iter()
         .filter_map(|p| first_tag(p, "Sum").parse::<f64>().ok())
         .sum();
-    (sum > 0.0).then(|| {
-        if sum.fract() == 0.0 {
-            format!("{sum:.0}")
-        } else {
-            format!("{sum:.1}")
+    (sum > 0.0).then_some(sum)
+}
+
+/// A number as few digits as it needs.
+fn amount(n: f64) -> String {
+    if n.fract() == 0.0 {
+        format!("{n:.0}")
+    } else {
+        format!("{n:.1}")
+    }
+}
+
+/// Both kinds of alarm: `DescribeAlarms` answers metric alarms only unless
+/// asked for composite ones too.
+const ALARM_TYPES: &str = "&AlarmTypes.member.1=MetricAlarm&AlarmTypes.member.2=CompositeAlarm";
+
+/// A listed metric's id past `metric:`: its namespace and name, then each
+/// dimension on a line of its own.
+fn split_dimensions(metric: &str) -> (&str, Vec<(String, String)>) {
+    let mut lines = metric.split('\n');
+    let head = lines.next().unwrap_or_default();
+    let dimensions = lines
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    (head, dimensions)
+}
+
+fn dimensions_form(dimensions: &[(String, String)]) -> String {
+    dimensions
+        .iter()
+        .enumerate()
+        .map(|(i, (k, v))| {
+            format!(
+                "&Dimensions.member.{n}.Name={}&Dimensions.member.{n}.Value={}",
+                encode(k),
+                encode(v),
+                n = i + 1
+            )
+        })
+        .collect()
+}
+
+/// The last hour of a metric with `dimensions`, by `statistic` every
+/// `period` seconds, oldest first.
+async fn series(
+    ask: &Ask<'_>,
+    namespace: &str,
+    name: &str,
+    dimensions: &[(String, String)],
+    statistic: &str,
+    period: u64,
+) -> Vec<f64> {
+    let now = crate::session::now_ms() / 1000;
+    let form = format!(
+        "Action=GetMetricStatistics&Version=2010-08-01&Namespace={}&MetricName={}{}&StartTime={}&EndTime={}&Period={period}&Statistics.member.1={}",
+        encode(namespace),
+        encode(name),
+        dimensions_form(dimensions),
+        epoch_iso(now.saturating_sub(3600)),
+        epoch_iso(now + 60),
+        encode(statistic)
+    );
+    let Some(xml) = ask.query("monitoring", &form).await else {
+        return Vec::new();
+    };
+    let mut points: Vec<(String, f64)> = blocks(&xml, "member")
+        .iter()
+        .filter_map(|p| {
+            let at = first_tag(p, "Timestamp");
+            (!at.is_empty()).then_some(())?;
+            Some((at, first_tag(p, statistic).parse::<f64>().ok()?))
+        })
+        .collect();
+    points.sort_by(|a, b| a.0.cmp(&b.0));
+    points.into_iter().map(|p| p.1).collect()
+}
+
+/// The last REPORTs of the function `name`, oldest first: at most 30.
+async fn reports(ask: &Ask<'_>, name: &str) -> Vec<crate::functions::Report> {
+    let since = crate::session::now_ms().saturating_sub(3_600_000);
+    let Some(v) = ask
+        .json(
+            "logs",
+            "Logs_20140328.FilterLogEvents",
+            "1.1",
+            json!({"logGroupName": format!("/aws/lambda/{name}"), "startTime": since, "limit": 10_000}),
+        )
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut reports: Vec<crate::functions::Report> = v["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| crate::functions::report_of(e["message"].as_str()?))
+        .collect();
+    let past = reports.len().saturating_sub(30);
+    reports.drain(..past);
+    reports
+}
+
+/// The latest changes a table's stream holds, newest first: when, what
+/// happened, and to which item. Reading a stream takes nothing from it.
+async fn stream_records(ask: &Ask<'_>, stream: &str) -> Vec<Vec<String>> {
+    let target = |op: &str| format!("DynamoDBStreams_20120810.{op}");
+    let Some(described) = ask
+        .json(
+            "dynamodb",
+            &target("DescribeStream"),
+            "1.0",
+            json!({"StreamArn": stream}),
+        )
+        .await
+    else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for shard in described["StreamDescription"]["Shards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = shard["ShardId"].as_str() else {
+            continue;
+        };
+        let Some(iterator) = ask
+            .json(
+                "dynamodb",
+                &target("GetShardIterator"),
+                "1.0",
+                json!({"StreamArn": stream, "ShardId": id, "ShardIteratorType": "TRIM_HORIZON"}),
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(iterator) = iterator["ShardIterator"].as_str() else {
+            continue;
+        };
+        if let Some(got) = ask
+            .json(
+                "dynamodb",
+                &target("GetRecords"),
+                "1.0",
+                json!({"ShardIterator": iterator, "Limit": 1000}),
+            )
+            .await
+        {
+            records.extend(got["Records"].as_array().into_iter().flatten().cloned());
         }
-    })
+    }
+    let mut rows: Vec<(f64, Vec<String>)> = records
+        .iter()
+        .map(|r| {
+            let at = r["dynamodb"]["ApproximateCreationDateTime"]
+                .as_f64()
+                .unwrap_or(0.0);
+            let keys = r["dynamodb"]["Keys"]
+                .as_object()
+                .map(|k| {
+                    k.iter()
+                        .map(|(name, v)| format!("{name}={}", attribute_label(v)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            (
+                at,
+                vec![
+                    // Seconds, as DynamoDB Streams gives them.
+                    clock((at * 1000.0) as u64),
+                    r["eventName"].as_str().unwrap_or_default().to_string(),
+                    keys,
+                ],
+            )
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    rows.into_iter().take(50).map(|r| r.1).collect()
 }
 
 /// `2026-11-29T10:00:00Z` from seconds since the epoch: days to a civil date

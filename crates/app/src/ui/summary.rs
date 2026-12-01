@@ -137,12 +137,35 @@ struct Timing {
     in_aws_ms: u64,
     /// The slowest calls: each one's `seq`, what it was, and how long.
     slowest: Vec<(usize, String, u64)>,
-    /// Each service: calls, failed, p95.
-    services: Vec<(String, usize, usize, u64)>,
+    /// Each service, most called first.
+    services: Vec<ServiceTime>,
+    /// AWS still at work after the run's own last call was answered (a
+    /// trigger, a delivery, a state machine): until its last call ended.
+    tail_ms: u64,
     /// The longest AWS took to act on a call (a delivery, a trigger; not a
     /// function's own calls): the call it made, from what to what, and how
     /// long after.
     lag: Option<(usize, String, u64)>,
+}
+
+/// How long one service's calls took.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ServiceTime {
+    name: String,
+    calls: usize,
+    failed: usize,
+    p50: u64,
+    p95: u64,
+    max: u64,
+}
+
+/// The run's time in three: in the command itself (its own code, between
+/// calls), in the calls it made, and AWS at work after them.
+fn segments(run: Option<&Run>, timing: &Timing) -> Option<(u64, u64, u64)> {
+    let run = run?;
+    let all = run.ended_ms?.saturating_sub(run.started_ms);
+    let aws = timing.in_aws_ms.min(all);
+    Some((all - aws, aws, timing.tail_ms))
 }
 
 /// An answer that says the caller is going too fast.
@@ -150,9 +173,13 @@ pub fn throttled(call: &Call) -> bool {
     call.throttled()
 }
 
-fn p95(mut ms: Vec<u64>) -> u64 {
+fn p95(ms: Vec<u64>) -> u64 {
+    percentile(ms, 0.95)
+}
+
+fn percentile(mut ms: Vec<u64>, at: f64) -> u64 {
     ms.sort_unstable();
-    ms.get(((ms.len() as f64 - 1.0) * 0.95).round().max(0.0) as usize)
+    ms.get(((ms.len() as f64 - 1.0) * at).round().max(0.0) as usize)
         .copied()
         .unwrap_or(0)
 }
@@ -241,9 +268,26 @@ fn timing(scope: &[&Arc<Call>]) -> Timing {
     }
     let mut services: Vec<_> = by_service
         .into_iter()
-        .map(|(s, (calls, failed, ms))| (s.to_string(), calls, failed, p95(ms)))
+        .map(|(s, (calls, failed, ms))| ServiceTime {
+            name: s.to_string(),
+            calls,
+            failed,
+            p50: percentile(ms.clone(), 0.5),
+            p95: p95(ms.clone()),
+            max: ms.into_iter().max().unwrap_or(0),
+        })
         .collect();
-    services.sort_by_key(|s| std::cmp::Reverse(s.1));
+    services.sort_by_key(|s| std::cmp::Reverse(s.calls));
+    let own_end = scope
+        .iter()
+        .filter(|c| !c.internal)
+        .map(|c| c.at_ms + c.ms)
+        .max();
+    let all_end = scope.iter().map(|c| c.at_ms + c.ms).max();
+    let tail_ms = match (own_end, all_end) {
+        (Some(own), Some(all)) => all.saturating_sub(own),
+        _ => 0,
+    };
     let at: std::collections::HashMap<u64, &Arc<Call>> = scope
         .iter()
         .filter(|c| c.id != 0)
@@ -266,6 +310,7 @@ fn timing(scope: &[&Arc<Call>]) -> Timing {
         in_aws_ms,
         slowest,
         services,
+        tail_ms,
         lag,
     }
 }
@@ -999,7 +1044,9 @@ pub fn summary(ui: Ui) -> impl IntoElement {
             )
         },
     );
-    // Each service the run called: click one to list its calls.
+    // Each service the run called, as a strip: its calls, its median as a
+    // bar, the p95 and the slowest as the line past it, all on one scale.
+    // Click one to list its calls.
     let services = when(
         move || summary.with(|s| s.timing.services.len() > 1),
         move || {
@@ -1007,38 +1054,196 @@ pub fn summary(ui: Ui) -> impl IntoElement {
                 when(
                     move || summary.with(|s| s.timing.services.len() > i),
                     move || {
-                        link(
-                            Box::new(move |s| {
-                                s.timing
-                                    .services
-                                    .get(i)
-                                    .map(|(name, calls, failed, p95)| {
-                                        let mut part = format!("{} {calls}", service_title(name));
-                                        if *failed > 0 {
-                                            part.push_str(&format!(
-                                                " ({failed} {})",
-                                                t("failed", "失败")
-                                            ));
-                                        }
-                                        part.push_str(&format!(" · p95 {}", took(*p95)));
-                                        part
+                        let get = move |f: fn(&ServiceTime, u64) -> f32| {
+                            move || {
+                                summary.with(|s| {
+                                    let most = s
+                                        .timing
+                                        .services
+                                        .iter()
+                                        .map(|x| x.max)
+                                        .max()
+                                        .unwrap_or(1)
+                                        .max(1);
+                                    s.timing.services.get(i).map(|x| f(x, most)).unwrap_or(0.0)
+                                })
+                            }
+                        };
+                        nsh_base::button()
+                            .on_press(move || {
+                                summary.with_untracked(|s| {
+                                    if let Some(service) = s.timing.services.get(i) {
+                                        ui.service.set(Some(service.name.clone()));
+                                    }
+                                })
+                            })
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .h(px(18.0))
+                            .px(px(4.0))
+                            .rounded(radius())
+                            .hover(|s| s.bg(hover_bg()))
+                            .child(
+                                text(move || {
+                                    summary.with(|s| {
+                                        s.timing
+                                            .services
+                                            .get(i)
+                                            .map(|x| {
+                                                format!("{} {}", service_title(&x.name), x.calls)
+                                            })
+                                            .unwrap_or_default()
                                     })
-                                    .unwrap_or_default()
-                            }),
-                            Box::new(move |s| {
-                                if let Some((name, ..)) = s.timing.services.get(i) {
-                                    ui.service.set(Some(name.clone()));
-                                }
-                            }),
-                        )
+                                })
+                                .w(px(120.0))
+                                .text_size(small())
+                                .text_color(move || {
+                                    if summary.with(|s| {
+                                        s.timing.services.get(i).is_some_and(|x| x.failed > 0)
+                                    }) {
+                                        red()
+                                    } else {
+                                        label_text()
+                                    }
+                                }),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .w(px(220.0))
+                                    .h(px(10.0))
+                                    .child(
+                                        view()
+                                            .flex_grow(get(|x, m| {
+                                                (x.p50 as f32 / m as f32).max(0.01)
+                                            }))
+                                            .h(px(8.0))
+                                            .rounded(px(2.0))
+                                            .bg(accent()),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_grow(get(|x, m| {
+                                                (x.p95.saturating_sub(x.p50) as f32 / m as f32)
+                                                    .max(0.0)
+                                            }))
+                                            .h(px(3.0))
+                                            .bg(accent().opacity(0.6)),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_grow(get(|x, m| {
+                                                (x.max.saturating_sub(x.p95) as f32 / m as f32)
+                                                    .max(0.0)
+                                            }))
+                                            .h(px(1.0))
+                                            .bg(accent().opacity(0.4)),
+                                    )
+                                    .child(view().flex_grow(get(|x, m| {
+                                        (m.saturating_sub(x.max) as f32 / m as f32).max(0.0)
+                                    }))),
+                            )
+                            .child(
+                                text(move || {
+                                    summary.with(|s| {
+                                        s.timing
+                                            .services
+                                            .get(i)
+                                            .map(|x| {
+                                                let mut part = format!(
+                                                    "p50 {} · p95 {} · max {}",
+                                                    took(x.p50),
+                                                    took(x.p95),
+                                                    took(x.max)
+                                                );
+                                                if x.failed > 0 {
+                                                    part.push_str(&format!(
+                                                        " · {} {}",
+                                                        x.failed,
+                                                        t("failed", "失败")
+                                                    ));
+                                                }
+                                                part
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                })
+                                .text_size(small())
+                                .text_color(secondary_text()),
+                            )
                     },
                 )
             };
-            let mut parts = view().flex_row().flex_wrap().gap(px(6.0)).flex_1();
+            let mut rows = view().gap(px(1.0)).flex_1();
             for i in 0..8 {
-                parts = parts.child(service(i));
+                rows = rows.child(service(i));
             }
-            line(|| ts("Services", "服务"), parts.into_element())
+            line(|| ts("Services", "服务"), rows.into_element())
+        },
+    );
+    // The run's time in three, as one bar: the command itself, the AWS
+    // calls it waited on, and AWS still at work after them.
+    let run_time = when(
+        move || {
+            summary.with(|s| {
+                segments(s.run.as_ref(), &s.timing).is_some_and(|(l, a, t)| l + a + t > 0)
+            })
+        },
+        move || {
+            let share = move |pick: fn((u64, u64, u64)) -> u64| {
+                move || {
+                    summary.with(|s| {
+                        segments(s.run.as_ref(), &s.timing)
+                            .map(|seg| pick(seg) as f32)
+                            .unwrap_or(0.0)
+                    })
+                }
+            };
+            let piece = move |pick: fn((u64, u64, u64)) -> u64, color: AdaptiveColor| {
+                view().flex_grow(share(pick)).h(px(8.0)).bg(color)
+            };
+            line(
+                || ts("Run time", "运行时间"),
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_1()
+                    .child(
+                        view()
+                            .flex_row()
+                            .w(px(220.0))
+                            .h(px(8.0))
+                            .rounded(px(3.0))
+                            .overflow_hidden()
+                            .child(piece(|s| s.0, tertiary_text().opacity(0.5)))
+                            .child(piece(|s| s.1, accent()))
+                            .child(piece(|s| s.2, orange().opacity(0.7))),
+                    )
+                    .child(
+                        text(move || {
+                            summary.with(|s| {
+                                let Some((local, aws, tail)) = segments(s.run.as_ref(), &s.timing)
+                                else {
+                                    return String::new();
+                                };
+                                let mut parts = vec![
+                                    format!("{} {}", t("local", "本地"), took(local)),
+                                    format!("{} {}", t("AWS", "AWS"), took(aws)),
+                                ];
+                                if tail > 0 {
+                                    parts.push(format!("{} {}", t("after", "之后"), took(tail)));
+                                }
+                                parts.join(" · ")
+                            })
+                        })
+                        .text_size(small())
+                        .text_color(secondary_text()),
+                    )
+                    .into_element(),
+            )
         },
     );
     // What the run's functions spent, from their REPORTs.
@@ -1222,13 +1427,101 @@ pub fn summary(ui: Ui) -> impl IntoElement {
         .child(since)
         .child(compared_calls)
         .child(why(ui, summary))
+        .child(local_fixes(ui))
         .child(failure_groups)
         .child(dead_letters)
         .child(time)
+        .child(run_time)
         .child(functions)
         .child(services)
         .child(changed)
         .child(permissions)
+}
+
+/// What Lenslet changed in the account that stands, each with the code that
+/// makes it yours and a way to take it back; and, briefly, the ones your
+/// code took over. Not there while there are none.
+fn local_fixes(ui: Ui) -> impl IntoElement {
+    let overrides = computed(move || ui.snap.with(|s| (s.overrides.clone(), s.retired.clone())));
+    let what = |o: &crate::session::Override| match &o.what {
+        crate::session::OverrideKind::Grant { role, allowed } => {
+            let mut actions: Vec<&str> = allowed.iter().map(|a| a.action.as_str()).collect();
+            actions.sort_unstable();
+            actions.dedup();
+            format!("{role}: {} {}", t("allowed", "允许"), actions.join(", "))
+        }
+        crate::session::OverrideKind::Fix {
+            target,
+            setting,
+            value,
+        } => format!("{target}: {setting} = {value}"),
+    };
+    when(
+        move || overrides.with(|(o, r)| !o.is_empty() || !r.is_empty()),
+        move || {
+            let item = move |o: crate::session::Override| {
+                let (snippet, key) = (o.snippet(), o.key.clone());
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(orange()))
+                    .child(
+                        text(what(&o))
+                            .flex_1()
+                            .text_size(small())
+                            .font_family(MONO)
+                            .truncate(),
+                    )
+                    .child(push_button(
+                        || ts("Copy Code", "复制代码"),
+                        move || ui.copy(snippet.clone(), "Copied", "已复制"),
+                    ))
+                    .child(push_button(
+                        || ts("Take Back", "撤回"),
+                        move || ui.revert(key.clone()),
+                    ))
+            };
+            let retired = move |o: crate::session::Override| {
+                text(format!(
+                    "{} {}",
+                    what(&o),
+                    t(
+                        "— your code sets it now: Lenslet's change retired",
+                        "—— 代码已自己设置：Lenslet 的改动已退役"
+                    )
+                ))
+                .text_size(small())
+                .text_color(tertiary_text())
+            };
+            view()
+                .gap(px(4.0))
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(orange().opacity(0.5))
+                .child(
+                    text(move || {
+                        ts(
+                            "Active local fixes: Lenslet changed these, not your code. Copy the code to make one yours.",
+                            "生效中的本地修复：这些是 Lenslet 改的，不是代码改的。复制代码即可变成代码自己的。",
+                        )
+                    })
+                    .text_size(small())
+                    .text_color(secondary_text()),
+                )
+                .child(each(
+                    move || overrides.with(|(o, _)| o.as_ref().clone()),
+                    |o: &crate::session::Override| o.key.clone(),
+                    move |o, _| item(o.get_untracked()),
+                ))
+                .child(each(
+                    move || overrides.with(|(_, r)| r.as_ref().clone()),
+                    |o: &crate::session::Override| o.key.clone(),
+                    move |o, _| retired(o.get_untracked()),
+                ))
+        },
+    )
 }
 
 /// Why the run failed: the chain from what it did to the failure at the
@@ -1664,7 +1957,21 @@ mod tests {
         let t = timing(&scope);
         assert_eq!(t.in_aws_ms, 70 + 10);
         assert_eq!(t.slowest[0].0, 2);
-        assert_eq!(t.services[0], ("s3".to_string(), 3, 0, 60));
+        let s3 = &t.services[0];
+        assert_eq!((s3.name.as_str(), s3.calls, s3.failed), ("s3", 3, 0));
+        assert_eq!((s3.p50, s3.p95, s3.max), (50, 60, 60));
+        // The function ended 10 ms after the run's own last call.
+        assert_eq!(t.tail_ms, 10);
+        let (local, aws, tail) = segments(
+            Some(&Run {
+                started_ms: 0,
+                ended_ms: Some(1200),
+                ..Default::default()
+            }),
+            &t,
+        )
+        .unwrap();
+        assert_eq!((local, aws, tail), (1120, 80, 10));
         // The function began 20 ms after the call that caused it.
         assert_eq!(t.lag.as_ref().map(|l| l.2), Some(20));
         let f = functions(&scope);

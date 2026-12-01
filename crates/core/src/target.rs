@@ -111,6 +111,11 @@ pub fn summary(trace: &Trace) -> Option<String> {
                 return Some(format!("sm/{short}"));
             }
         }
+        "monitoring" => {
+            if let Some(summary) = cloudwatch_target(json.as_ref(), body_text) {
+                return Some(summary);
+            }
+        }
         "logs" => {
             if let Some(j) = json.as_ref()
                 && let Some(lg) = j.get("logGroupName").and_then(Value::as_str)
@@ -286,6 +291,32 @@ fn s3_target_summary(trace: &Trace) -> String {
     out
 }
 
+/// A CloudWatch call's alarm (`alarm/high-orders`), alarms, or metric
+/// (`metric/Shop/Orders`), from JSON or a Query form.
+fn cloudwatch_target(json: Option<&Value>, form: &str) -> Option<String> {
+    let field = |name: &str| -> Option<String> {
+        json.and_then(|j| j.get(name)?.as_str().map(str::to_string))
+            .or_else(|| wire::form_field(form, name))
+    };
+    let mut alarms: Vec<String> = json
+        .and_then(|j| j.get("AlarmNames")?.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    alarms
+        .extend((1..=20).map_while(|i| wire::form_field(form, &format!("AlarmNames.member.{i}"))));
+    alarms.extend(field("AlarmName"));
+    if !alarms.is_empty() {
+        return Some(format!("alarm/{}", alarms.join(", ")));
+    }
+    let namespace = field("Namespace")?;
+    Some(match field("MetricName") {
+        Some(metric) => format!("metric/{namespace}/{metric}"),
+        None => format!("metric/{namespace}"),
+    })
+}
+
 fn dynamodb_target_summary(operation: &str, json: &Value) -> Option<String> {
     if let Some(table) = json.get("TableName").and_then(Value::as_str) {
         let mut out = format!("table/{table}");
@@ -302,6 +333,15 @@ fn dynamodb_target_summary(operation: &str, json: &Value) -> Option<String> {
             out.push_str(&format!(" · {k}={scalar}"));
         }
         return Some(out);
+    }
+    // DynamoDB Streams: the table a stream is of, or that a shard iterator
+    // reads.
+    if let Some(stream) = json.get("StreamArn").and_then(Value::as_str) {
+        let table = stream.split(":table/").nth(1)?.split('/').next()?;
+        return Some(format!("stream/{table}"));
+    }
+    if json.get("ShardIterator").is_some() {
+        return Some("stream · shard iterator".to_string());
     }
     if let Some(req_items) = json.get("RequestItems").and_then(Value::as_object) {
         let tables: Vec<&str> = req_items.keys().map(String::as_str).collect();

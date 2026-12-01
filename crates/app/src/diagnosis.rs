@@ -210,7 +210,7 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
     }
     if code == "InvalidParameterValueException" && message.contains("visibility timeout") {
         return Cause::Visibility {
-            fix: visibility(call, message, resources),
+            fix: visibility(call, message, calls, resources),
         };
     }
     if let Some(known) = crate::gaps::known(&call.service, &call.operation, Some(code))
@@ -339,7 +339,7 @@ fn timed_out(call: &Call) -> Option<Cause> {
 
 /// The queue an event source mapping was refused for, and the visibility
 /// timeout AWS asks of it: six times the function's timeout.
-fn visibility(call: &Call, message: &str, resources: &[Group]) -> Option<Fix> {
+fn visibility(call: &Call, message: &str, calls: &[Arc<Call>], resources: &[Group]) -> Option<Fix> {
     let function_timeout: u64 = message
         .split("Function timeout:")
         .nth(1)?
@@ -353,13 +353,24 @@ fn visibility(call: &Call, message: &str, resources: &[Group]) -> Option<Fix> {
         .rsplit(':')
         .next()?
         .to_string();
+    // The queue's URL as the inventory has it; before it has looked again (a
+    // queue made a moment ago), as the call that made or named it was told.
     let url = resources
         .iter()
         .filter(|g| g.service == "sqs")
         .flat_map(|g| g.items.iter())
-        .find(|q| q.name == queue)?
-        .id
-        .clone();
+        .find(|q| q.name == queue)
+        .map(|q| q.id.clone())
+        .or_else(|| {
+            calls.iter().rev().find_map(|c| {
+                if c.service != "sqs" {
+                    return None;
+                }
+                let answer: serde_json::Value = serde_json::from_str(&c.response.body).ok()?;
+                let url = answer["QueueUrl"].as_str()?;
+                url.ends_with(&format!("/{queue}")).then(|| url.to_string())
+            })
+        })?;
     Some(Fix::Visibility {
         queue,
         url,

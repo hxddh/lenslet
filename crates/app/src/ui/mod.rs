@@ -7,6 +7,7 @@
 //! context menu of what it acts on.
 
 mod calls;
+mod charts;
 mod health;
 mod inspector;
 mod pages;
@@ -60,6 +61,103 @@ pub fn t(en: &'static str, zh: &'static str) -> &'static str {
 /// `t` for a string to own.
 pub fn ts(en: &'static str, zh: &'static str) -> String {
     t(en, zh).to_string()
+}
+
+/// A resource page's label (a field's, a column's) in the window's
+/// language. The names AWS gives its own fields stay as AWS spells them.
+pub fn label(en: &str) -> String {
+    if lang().get() != Lang::Zh {
+        return en.to_string();
+    }
+    let zh = match en {
+        "State" => "状态",
+        "Status" => "状态",
+        "Key" => "键",
+        "Type" => "类型",
+        "Size" => "大小",
+        "Last modified" => "修改时间",
+        "Name" => "名称",
+        "Value" => "值",
+        "Version" => "版本",
+        "Runtime" => "运行时",
+        "Handler" => "处理程序",
+        "Role" => "角色",
+        "Timeout (s)" => "超时（秒）",
+        "Memory (MB)" => "内存（MB）",
+        "Environment" => "环境变量",
+        "Description" => "描述",
+        "Users" => "用户数",
+        "User" => "用户",
+        "Pool" => "用户池",
+        "Stream" => "流",
+        "Open shards" => "开放分片",
+        "Retention (hours)" => "保留（小时）",
+        "Reads (last hour)" => "读取（近一小时）",
+        "Writes (last hour)" => "写入（近一小时）",
+        "Billing" => "计费",
+        "KMS key" => "KMS 密钥",
+        "Usage" => "用途",
+        "Enabled" => "已启用",
+        "Metric" => "指标",
+        "Namespace" => "命名空间",
+        "Statistic" => "统计",
+        "Period (s)" => "周期（秒）",
+        "Threshold" => "阈值",
+        "Comparison" => "比较",
+        "Why" => "原因",
+        "Schedule" => "计划",
+        "Event bus" => "事件总线",
+        "Targets" => "目标",
+        "Target" => "目标",
+        "Rule" => "规则",
+        "Subscription" => "订阅",
+        "Protocol" => "协议",
+        "Endpoint" => "终端节点",
+        "Destination" => "目标位置",
+        "Destinations" => "目标位置",
+        "Time" => "时间",
+        "Message" => "消息",
+        "Started" => "开始时间",
+        "Execution" => "执行",
+        "Created" => "创建时间",
+        "Policy" => "策略",
+        "Inline" => "内联",
+        "Managed" => "托管",
+        "Samples" => "样本数",
+        "Sum" => "总和",
+        "Average" => "平均",
+        "Maximum" => "最大",
+        "Minimum" => "最小",
+        "Minute" => "分钟",
+        "Table" => "表",
+        "Items" => "项目",
+        "Attributes" => "属性",
+        "Contents" => "内容",
+        "Configuration" => "配置",
+        "Limit" => "上限",
+        "Timestamp" => "时间戳",
+        "All" => "全部",
+        "Parameter" => "参数",
+        "Body" => "正文",
+        "Received" => "接收次数",
+        "Visible" => "可见",
+        "Duration" => "耗时",
+        "Event" => "事件",
+        "Keys" => "键",
+        "Age" => "存在时长",
+        "Message ID" => "消息 ID",
+        "In flight" => "处理中",
+        "Delayed" => "延迟",
+        "Messages" => "消息",
+        "Memory" => "内存",
+        "Recent runs" => "最近运行",
+        "Sum per minute" => "每分钟总和",
+        "Capacity used (last hour)" => "已用容量（近一小时）",
+        "Stream records" => "流记录",
+        "Not measured on macOS" => "macOS 上不测量内存",
+        _ => return en.to_string(),
+    };
+    zh.to_string()
 }
 
 /// Show the window in `lang`, the system's own menu items (Undo, Copy,
@@ -334,12 +432,23 @@ impl Ui {
     /// Select the next failed call in the list after the one selected (the
     /// one before it, `back`), around from the end.
     pub fn next_failure(&self, back: bool) {
-        let failed: Vec<usize> = self.visible.with_untracked(|rows| {
-            rows.iter()
-                .filter(|r| r.call.failed() && !r.call.unsupported)
-                .map(|r| r.call.seq)
-                .collect()
-        });
+        // On a resource's page, the failed calls that touched it; else the
+        // failed calls the list shows.
+        let failed: Vec<usize> = match self.page.get_untracked() {
+            Page::Resource(service, name) => self.snap.with_untracked(|s| {
+                s.calls
+                    .iter()
+                    .filter(|c| c.failed() && !c.unsupported && c.touches(service, &name))
+                    .map(|c| c.seq)
+                    .collect()
+            }),
+            _ => self.visible.with_untracked(|rows| {
+                rows.iter()
+                    .filter(|r| r.call.failed() && !r.call.unsupported)
+                    .map(|r| r.call.seq)
+                    .collect()
+            }),
+        };
         if failed.is_empty() {
             self.say(t("No failed calls here", "这里没有失败的调用"));
             return;
@@ -480,6 +589,23 @@ impl Ui {
         });
     }
 
+    /// Take back one of Lenslet's changes: the account is built again
+    /// without it (no question asked: what it changed is the code's again,
+    /// and the change can be made again from the same place).
+    pub fn revert(&self, key: String) {
+        let ui = *self;
+        ui.spawn(async move {
+            ui.hold(ts("Taking it back…", "正在撤回…"));
+            match engine().revert(key).await {
+                Ok(_) => ui.say(t(
+                    "Taken back: the account is as your code makes it",
+                    "已撤回：账户回到代码所设的样子",
+                )),
+                Err(e) => ui.say(engine_error(e)),
+            }
+        });
+    }
+
     /// The IAM policy for the calls on show: the run's, else everything's.
     pub fn policy(&self) -> String {
         let run = match self.page.get_untracked() {
@@ -607,7 +733,8 @@ impl Ui {
                 .button_label(t("Export", "导出"));
             if let Ok(Some(path)) = pick_save_path(dialog).await {
                 let json = session_json(&calls);
-                match std::fs::write(&path, json) {
+                // What the calls sent is in it: its owner's alone.
+                match crate::account::write_private(&path, json.as_bytes()) {
                     Ok(()) => ui.say(t("Exported the session", "已导出会话")),
                     Err(e) => ui.say(e.to_string()),
                 }
@@ -715,6 +842,13 @@ pub fn App() -> impl IntoElement {
     if let Ok(engine) = &started {
         let _ = ENGINE.set(engine.clone());
         let _ = KEEPING.set(engine.keep_account());
+        // The last changes, kept as the window goes rather than seconds
+        // after: quitting never loses what was just done.
+        let engine = engine.clone();
+        nsh_core::element::desktop::on_app_quit(move || {
+            engine.flush_account();
+            async {}
+        });
     }
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
@@ -740,6 +874,11 @@ pub fn App() -> impl IntoElement {
         // opens at its default size.
         .restore_bounds(os() != Os::Linux)
         .attributes(attributes)
+        .on_close_press(|_| {
+            if let Some(engine) = ENGINE.get() {
+                engine.flush_account();
+            }
+        })
         .content(move || match &started {
             Ok(_) => workbench(),
             Err(error) => cannot_start(error.clone()),
@@ -832,8 +971,11 @@ fn workbench() -> AnyElement {
         let service = ui.service.get();
         let sort = ui.sort.get();
         let run = ui.run();
+        // The session's version too: a call found failed later (a function
+        // a notification invoked) changes in place, and the list shows it.
         let key = ui.snap.with(|s| {
             (
+                s.version,
                 s.calls.len(),
                 s.calls.first().map(|c| c.seq),
                 s.calls.last().map(|c| c.seq),

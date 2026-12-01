@@ -1,3 +1,82 @@
+# Lenslet 20.0.0
+
+The same lens, sharper: what Lenslet rebuilds is the account your code
+made, every service it serves is read end to end, its own changes say
+they are its own and step aside when your code takes over, and where a run
+spent its time is drawn, not tallied.
+
+## Rebuilds that hold
+- **Ids two hops on.** A rewind or an opened account carries every id the
+  engine made up again through what named it later: a KMS key named in a
+  bucket's encryption and in an object's `x-amz-server-side-encryption`
+  headers, a user pool client's `ClientId` in a sign-up, a table's
+  `LatestStreamArn`. The history kept after a rebuild names the new ids, so
+  a second rewind holds as well as the first.
+- **Encodings.** Ids are found in the request as decoded (gzip, chunked,
+  CBOR), and a queue created over Smithy RPCv2 CBOR is known by its name.
+- A resource your code deleted is no longer one Lenslet's fixes wait for.
+
+## Every service, end to end
+- KMS `Sign` and `Verify` are reads, not changes. Cognito's own URLs (a
+  pool's `jwks_uri`, its endpoints) name Lenslet, and an unsigned sign-up is
+  known as Cognito's. CloudWatch alarms and DynamoDB Streams have their
+  targets and ARNs; Copy as boto3 writes CloudWatch's numbers as numbers.
+  The known differences index covers every service Lenslet serves.
+
+## Lenslet's fixes, in the open
+- **Active local fixes.** The run's summary lists what Lenslet changed that
+  stands (an allowed role, a timeout, a billing mode, a visibility timeout),
+  each with **Copy Code** (the policy, or the boto3 call, that makes it
+  yours) and **Take Back** (the account built again without it).
+- **Your code wins.** When your code sets the same setting itself, or gives
+  a role a policy of its own (inline or customer managed, never AWS's
+  managed ones) that allows what Lenslet's grant did, Lenslet's change
+  retires and says so. A fix made again after a resource is created again
+  never undoes what your code set meanwhile.
+- A fix shows at once, and the same fix made twice is kept once.
+
+## Where the time went
+- **Timeline**: the calls in the order they arrived, under a ruler, with
+  depth guides; a failed run's chain drawn over the rest; colors for ok,
+  AWS's own calls, failed and unsupported; a function's cold start ahead of
+  its run, and a tick where an SDK retried. It follows the list live.
+- **Run time** in three: the command itself, the AWS calls it waited on, and
+  AWS still at work after them. **Services** as a strip: each one's calls,
+  its median as a bar and its p95 and slowest past it; click to list them.
+- Each run in the sidebar has a bar of how long it took beside the others.
+
+## On a resource's page
+- **CloudWatch**: each set of dimensions is a metric of its own, read with
+  them; a minute-by-minute sparkline with min, average, max and latest;
+  an alarm's metric with the line it fires at; composite alarms listed.
+- **Lambda**: its recent runs against its timeout, cold starts lighter, and
+  its memory headroom (not measured on macOS, and said so).
+- **SQS**: where its messages are (visible, in flight, delayed), and the
+  messages themselves, read where the engine keeps them: looking receives
+  nothing, hides nothing and counts nothing.
+- **DynamoDB**: the capacity it used in the last hour, and its stream's
+  latest records.
+
+## Terminal and account safety
+- **fish** never erases a universal variable (`set -Ux`) any more: only
+  globals are cleared, a universal token is exported empty and a service's
+  own endpoint pointed at Lenslet, in that shell alone. With
+  `fish_private_mode` on, a command is kept out of history when run again.
+- **Run Again** types the line as it was: a leading space (kept out of
+  history) and several lines, pasted whole, once the shell shows its prompt
+  (a shell started again for it is waited for). bash weighs the line that
+  ended the shell on the way out.
+- **The kept account is per project**, by the folder Lenslet was started
+  in; from the home folder it is where it always was. It is written as the
+  window closes, never emptied when the history grew too large to keep, and
+  Save Account and Export Session write whole files only you can read.
+- Resource pages, columns and charts in Chinese too.
+
+## Engineering
+- macOS CI builds for one target. New end-to-end test (`lens`) for the
+  rebuilds, the unsigned sign-up, the peek, dimensioned metrics, alarms,
+  stream records and the kept account.
+
 # Lenslet 19.0.0
 
 From showing what happened to saying why, and fixing it: a failed run opens

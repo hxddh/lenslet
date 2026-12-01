@@ -58,4 +58,14 @@ mod tests {
         }
         assert_eq!(known("s3", "NoSuchOperationAnywhere", None), None);
     }
+
+    #[test]
+    fn indexes_every_service_lenslet_serves() {
+        for service in ["monitoring", "cognito-idp", "firehose", "dynamodb"] {
+            assert!(
+                GAPS.iter().any(|g| g.0 == service),
+                "no known gaps indexed for {service}"
+            );
+        }
+    }
 }

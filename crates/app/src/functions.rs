@@ -140,7 +140,15 @@ async fn configuration(ask: &Ask<'_>, function: &str) -> (String, Option<u64>) {
 }
 
 /// The events of a log group from about `since_ms` on, in order.
-async fn events(ask: &Ask<'_>, group: &str, since_ms: u64) -> Option<Vec<String>> {
+/// One line of a log group: the stream it is in (one per function
+/// instance), and what it says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub stream: String,
+    pub message: String,
+}
+
+async fn events(ask: &Ask<'_>, group: &str, since_ms: u64) -> Option<Vec<Event>> {
     let mut events = Vec::new();
     let mut token: Option<String> = None;
     // A few pages: an invocation's lines are near when it was made.
@@ -161,7 +169,12 @@ async fn events(ask: &Ask<'_>, group: &str, since_ms: u64) -> Option<Vec<String>
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|e| e["message"].as_str().map(str::to_string)),
+                .filter_map(|e| {
+                    Some(Event {
+                        stream: e["logStreamName"].as_str().unwrap_or_default().to_string(),
+                        message: e["message"].as_str()?.to_string(),
+                    })
+                }),
         );
         token = page["nextToken"].as_str().map(str::to_string);
         if token.is_none() {
@@ -178,11 +191,19 @@ fn with_timeout(mut run: Run, timeout_ms: Option<u64>) -> Run {
     run
 }
 
-/// The run of `request_id` in a log group's `events`, in order.
-pub fn read(events: &[String], request_id: &str) -> Option<Run> {
-    let start = events.iter().position(|e| e.contains(request_id))?;
+/// The run of `request_id` in a log group's `events`, in order: from its
+/// first line, in the stream that line is in. An instance runs one
+/// invocation at a time, so the lines of the others running beside it (in
+/// streams of their own) are never taken for this one's.
+pub fn read(events: &[Event], request_id: &str) -> Option<Run> {
+    let start = events.iter().position(|e| e.message.contains(request_id))?;
+    let stream = events[start].stream.as_str();
     let mut run = Run::default();
-    for event in &events[start..] {
+    for event in events[start..]
+        .iter()
+        .filter(|e| e.stream == stream)
+        .map(|e| e.message.as_str())
+    {
         let report = is_report(event, request_id);
         if report {
             run.failure = run.failure.or_else(|| report_failure(event));
@@ -202,6 +223,13 @@ pub fn read(events: &[String], request_id: &str) -> Option<Run> {
 fn is_report(event: &str, request_id: &str) -> bool {
     event.contains(&format!("REPORT RequestId: {request_id}"))
         || (event.contains("\"platform.report\"") && event.contains(request_id))
+}
+
+/// What a log event says a run spent, if it is a `REPORT`.
+pub fn report_of(event: &str) -> Option<Report> {
+    (event.starts_with("REPORT RequestId:") || event.contains("\"platform.report\""))
+        .then(|| spent(event))
+        .flatten()
 }
 
 /// What a `REPORT` line (plain, or the JSON `platform.report`) says the run
@@ -358,8 +386,38 @@ pub async fn watch(emulator: Emulator, session: Session) {
 mod tests {
     use super::*;
 
-    fn events(lines: &[&str]) -> Vec<String> {
-        lines.iter().map(|l| l.to_string()).collect()
+    fn events(lines: &[&str]) -> Vec<Event> {
+        lines
+            .iter()
+            .map(|l| Event {
+                stream: "one".into(),
+                message: l.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keeps_to_its_own_stream_beside_another_run() {
+        let line = |stream: &str, message: &str| Event {
+            stream: stream.into(),
+            message: message.into(),
+        };
+        // Two invocations at once, on two instances, their lines interleaved.
+        let log = vec![
+            line("a", "START RequestId: ok Version: $LATEST"),
+            line("b", "START RequestId: bad Version: $LATEST"),
+            line("b", "[ERROR] ValueError: boom"),
+            line("a", "all good"),
+            line("b", "REPORT RequestId: bad\tDuration: 2.00 ms"),
+            line("a", "REPORT RequestId: ok\tDuration: 3.00 ms"),
+        ];
+        let ok = read(&log, "ok").unwrap();
+        assert!(ok.ended && ok.failure.is_none(), "{ok:?}");
+        assert_eq!(ok.lines.len(), 3);
+        assert_eq!(
+            read(&log, "bad").unwrap().failure.unwrap().code,
+            "ValueError"
+        );
     }
 
     #[test]

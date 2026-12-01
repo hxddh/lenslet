@@ -67,13 +67,16 @@ const MAX_PACE: std::time::Duration = std::time::Duration::from_secs(3);
 const QUIET: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Build an account from `log` on a new engine of its own, not yet serving:
-/// the engine, and what sending the calls again did. `progress` says how far
-/// it is while it builds.
+/// the engine, what sending the calls again did, and the history as the new
+/// account has it. That history names the ids the new engine made up (its
+/// calls rewritten, each call's own made-up ids the new ones), so the calls
+/// made after it, which name those, rebuild again: a rewind after a rewind,
+/// a save after an open. `progress` says how far it is while it builds.
 pub(crate) async fn rebuild(
     emulator: &Emulator,
     log: &[Sent],
     progress: &Progress,
-) -> Result<(Emulator, Replayed), String> {
+) -> Result<(Emulator, Replayed, Vec<Sent>), String> {
     let router = tokio::task::spawn_blocking(Emulator::build)
         .await
         .map_err(|_| "could not start a new engine".to_string())?;
@@ -84,9 +87,9 @@ pub(crate) async fn rebuild(
         .filter(|s| s.granted().is_none() && s.fix.is_none())
         .count();
     set(progress, Some((0, total)));
-    let replayed = send_again(&built, &rebuild, log, progress).await;
+    let (replayed, history) = send_again(&built, &rebuild, log, progress).await;
     set(progress, None);
-    Ok((built, replayed))
+    Ok((built, replayed, history))
 }
 
 fn progress_total(progress: &Progress) -> usize {
@@ -125,10 +128,14 @@ impl Issued {
         }
         let uri = self.uri(&sent.uri);
         let body = self.body(sent);
-        if uri.is_none() && body.is_none() {
+        let headers = self.headers(&sent.headers);
+        if uri.is_none() && body.is_none() && headers.is_none() {
             return std::borrow::Cow::Borrowed(sent);
         }
         let mut sent = sent.clone();
+        if let Some(headers) = headers {
+            sent.headers = headers;
+        }
         if let Some(uri) = uri {
             sent.uri = uri;
         }
@@ -137,6 +144,30 @@ impl Issued {
             sent.body = bytes::Bytes::from(body);
         }
         std::borrow::Cow::Owned(sent)
+    }
+
+    /// The headers with the new ids: a KMS key named for S3's encryption
+    /// (`x-amz-server-side-encryption-aws-kms-key-id`) and the like. The
+    /// signature's own headers are left as they are.
+    fn headers(&self, headers: &http::HeaderMap) -> Option<http::HeaderMap> {
+        let mut changed = false;
+        let mut out = headers.clone();
+        for (name, value) in headers {
+            if matches!(
+                name.as_str(),
+                "authorization" | "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token"
+            ) {
+                continue;
+            }
+            let Some(text) = value.to_str().ok().and_then(|v| self.swap(v)) else {
+                continue;
+            };
+            if let Ok(value) = http::HeaderValue::from_str(&text) {
+                out.insert(name.clone(), value);
+                changed = true;
+            }
+        }
+        changed.then_some(out)
     }
 
     /// The address with the new ids, each part of it read percent-decoded
@@ -174,7 +205,11 @@ impl Issued {
             return None;
         }
         let path = sent.uri.path_and_query().map_or("/", |p| p.as_str());
-        if lenslet_core::wire::wire_info(&sent.headers, path).service == "s3" {
+        // An S3 object's data is the code's own. A bucket's configuration
+        // (its encryption naming a KMS key, its notifications) is not.
+        if lenslet_core::wire::wire_info(&sent.headers, path).service == "s3"
+            && !bucket_configuration(&sent.uri)
+        {
             return None;
         }
         let payload = lenslet_core::body::decode(&sent.headers, &sent.body).bytes;
@@ -305,6 +340,16 @@ pub fn issued_ids(operation: &str, request: &[u8], response: &[u8]) -> Vec<Strin
             .as_str()
             .map(|id| vec![id.to_string()])
             .unwrap_or_default(),
+        // An app client's id, which the calls that sign users in name.
+        "CreateUserPoolClient" => json()["UserPoolClient"]["ClientId"]
+            .as_str()
+            .map(|id| vec![id.to_string()])
+            .unwrap_or_default(),
+        // A table's stream: its ARN ends in the time it was made.
+        "CreateTable" | "UpdateTable" => json()["TableDescription"]["LatestStreamArn"]
+            .as_str()
+            .map(|arn| vec![arn.to_string()])
+            .unwrap_or_default(),
         "ReceiveMessage" if text.starts_with('<') => tags("ReceiptHandle"),
         "ReceiveMessage" => json()["Messages"]
             .as_array()
@@ -372,9 +417,11 @@ async fn send_again(
     rebuild: &crate::observe::Rebuild,
     log: &[Sent],
     progress: &Progress,
-) -> Replayed {
+) -> (Replayed, Vec<Sent>) {
     let mut replayed = Replayed::default();
     let mut issued = Issued::default();
+    // The history as the new account has it.
+    let mut history: Vec<Sent> = Vec::with_capacity(log.len());
     // What Lenslet allowed roles, and the roles the new account has: a grant
     // is sent once its role exists, and once more each time it is created.
     let mut standing: Vec<((String, String), &Sent)> = Vec::new();
@@ -390,9 +437,10 @@ async fn send_again(
             let key = (target.clone(), operation);
             fixes.retain(|(k, _)| *k != key);
             if made.contains(&target) {
-                when_ready(emulator, sent).await;
+                when_ready(emulator, &issued.apply(sent)).await;
             }
             fixes.push((key, sent));
+            history.push(issued.apply(sent).into_owned());
             continue;
         }
         if let Some(key) = sent.granted() {
@@ -401,6 +449,7 @@ async fn send_again(
                 let _ = send_one(emulator, rebuild, sent).await;
             }
             standing.push((key, sent));
+            history.push(sent.clone());
             continue;
         }
         // Not the session's pace (the time the code's author took between
@@ -419,19 +468,32 @@ async fn send_again(
         let sent = issued.apply(sent);
         let Some(response) = send_one(emulator, rebuild, &sent).await else {
             replayed.failed += 1;
+            // Kept as it was: what it would have made is not in the account.
+            history.push(sent.into_owned());
             continue;
         };
+        let mut kept = sent.clone().into_owned();
         if !sent.issued.is_empty() {
             let (_, operation) =
                 crate::server::operation(&sent.method, &sent.uri, &sent.headers, &sent.body);
-            let new = issued_ids(&operation, &sent.body, response.body());
-            issued.0.extend(sent.issued.iter().cloned().zip(new));
+            let request = lenslet_core::body::decode(&sent.headers, &sent.body).bytes;
+            let new = issued_ids(&operation, &request, response.body());
+            issued
+                .0
+                .extend(sent.issued.iter().cloned().zip(new.iter().cloned()));
+            // What this account made up, for the next rebuild to follow.
+            if !new.is_empty() {
+                kept.issued = new;
+            }
         }
+        history.push(kept);
         if let Some(target) = sent.created() {
             for (_, fix) in fixes.iter().filter(|((t, _), _)| *t == target) {
-                when_ready(emulator, fix).await;
+                when_ready(emulator, &issued.apply(fix)).await;
             }
             made.insert(target);
+        } else if let Some(target) = sent.deleted() {
+            made.remove(&target);
         }
         if let Some(role) = sent.created_role() {
             for (_, grant) in standing.iter().filter(|((r, _), _)| *r == role) {
@@ -451,7 +513,21 @@ async fn send_again(
     while !rebuild.settled(1500) && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    replayed
+    (replayed, history)
+}
+
+/// Whether an S3 call sets a bucket's configuration that can name a made-up
+/// id (`PUT /bucket?encryption` naming a KMS key, `?notification`,
+/// `?replication`), never an object or a part of one.
+fn bucket_configuration(uri: &http::Uri) -> bool {
+    uri.query().is_some_and(|q| {
+        q.split('&').any(|p| {
+            matches!(
+                p.split('=').next(),
+                Some("encryption" | "notification" | "replication")
+            )
+        })
+    })
 }
 
 /// Make a fix to a resource just created: it can be busy a moment (a table
@@ -525,6 +601,33 @@ async fn send_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_made_up_ids_into_headers_and_bucket_configuration() {
+        let issued = Issued(vec![("key-old".into(), "key-new".into())]);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-amz-server-side-encryption-aws-kms-key-id",
+            "arn:aws:kms:us-east-1:000000000000:key/key-old"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("authorization", "Credential=key-old".parse().unwrap());
+        let swapped = issued.headers(&headers).unwrap();
+        assert!(
+            swapped["x-amz-server-side-encryption-aws-kms-key-id"]
+                .to_str()
+                .unwrap()
+                .ends_with("key/key-new")
+        );
+        // The signature's own are not touched.
+        assert_eq!(swapped["authorization"], "Credential=key-old");
+        assert!(bucket_configuration(&"/assets?encryption".parse().unwrap()));
+        assert!(!bucket_configuration(
+            &"/k?partNumber=1&uploadId=x".parse().unwrap()
+        ));
+        assert!(!bucket_configuration(&"/assets/a.txt".parse().unwrap()));
+    }
 
     #[test]
     fn waits_only_for_what_can_become_ready() {

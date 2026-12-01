@@ -62,7 +62,10 @@ pub fn wire_info(headers: &HeaderMap, path: &str) -> Wire {
         || (query_param(path, "AWSAccessKeyId").is_some()
             && query_param(path, "Signature").is_some());
     let (rpc_service, rpc_operation) = rpcv2_target(headers, path);
-    let service = service.or(sigv2.then_some("s3")).or(rpc_service.as_deref());
+    let service = service
+        .or(sigv2.then_some("s3"))
+        .or(rpc_service.as_deref())
+        .or_else(|| unsigned_service(headers, path));
     let invocation_id = headers
         .get("amz-sdk-invocation-id")
         .and_then(|value| value.to_str().ok())
@@ -83,6 +86,22 @@ pub fn wire_info(headers: &HeaderMap, path: &str) -> Wire {
         attempt,
         max_attempts,
     }
+}
+
+/// The service of a call made with no signature at all, as some are by
+/// design: Cognito's sign-up and sign-in (`X-Amz-Target:
+/// AWSCognitoIdentityProviderService.SignUp`), and its hosted OAuth and OpenID
+/// endpoints (`/oauth2/token`, `/.well-known/jwks.json`).
+fn unsigned_service(headers: &HeaderMap, path: &str) -> Option<&'static str> {
+    let target = headers
+        .get("x-amz-target")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let path = path.split('?').next().unwrap_or(path);
+    let cognito = target.starts_with("AWSCognitoIdentityProviderService.")
+        || path.starts_with("/oauth2/")
+        || path.contains("/.well-known/");
+    cognito.then_some("cognito-idp")
 }
 
 /// Parse `attempt=2; max=3` from `amz-sdk-request`.
@@ -806,5 +825,24 @@ mod tests {
             strip_port("s3.us-east-1.amazonaws.com"),
             "s3.us-east-1.amazonaws.com"
         );
+    }
+
+    #[test]
+    fn names_cognitos_unsigned_calls() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-amz-target",
+            "AWSCognitoIdentityProviderService.SignUp".parse().unwrap(),
+        );
+        let wire = wire_info(&headers, "/");
+        assert_eq!(wire.service, "cognito-idp");
+        assert_eq!(wire.operation.as_deref(), Some("SignUp"));
+        let none = HeaderMap::new();
+        assert_eq!(wire_info(&none, "/oauth2/token").service, "cognito-idp");
+        assert_eq!(
+            wire_info(&none, "/us-east-1_abc/.well-known/jwks.json").service,
+            "cognito-idp"
+        );
+        assert_eq!(wire_info(&none, "/").service, "aws");
     }
 }

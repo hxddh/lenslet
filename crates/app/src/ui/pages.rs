@@ -529,6 +529,7 @@ pub fn resource(ui: Ui) -> AnyElement {
         |f: &(String, String)| f.0.clone(),
         move |field, _| {
             let (label, _) = field.get_untracked();
+            let label = move || super::label(&label);
             view()
                 .flex_row()
                 .gap(px(10.0))
@@ -585,6 +586,10 @@ pub fn resource(ui: Ui) -> AnyElement {
                             Some("states") => ts("Executions", "执行"),
                             Some("events") => ts("Targets", "目标"),
                             Some("iam") => ts("Attached policies", "附加的策略"),
+                            Some("sqs") => {
+                                ts("Messages (peeked, none received)", "消息（仅查看，未接收）")
+                            }
+                            Some("monitoring") => ts("Datapoints", "数据点"),
                             _ => ts("Contents", "内容"),
                         }))
                         .child(view().flex_1())
@@ -614,7 +619,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                                             } else {
                                                 160.0
                                             };
-                                            col(&format!("c{i}"), name.clone(), width)
+                                            col(&format!("c{i}"), super::label(name), width)
                                         })
                                         .collect()
                                 })
@@ -745,9 +750,15 @@ pub fn resource(ui: Ui) -> AnyElement {
                         .text_color(tertiary_text())
                     },
                 ))
+                .child(super::charts::charts(move || {
+                    contents.with(|c| c.as_ref().map(|c| c.charts.clone()).unwrap_or_default())
+                }))
                 .child(view().gap(px(2.0)).child(fields))
                 .child(value)
                 .child(rows_table)
+                .child(super::charts::more(move || {
+                    contents.with(|c| c.as_ref().and_then(|c| c.more.clone()))
+                }))
                 .child(object)
                 .child(
                     view()
@@ -785,7 +796,15 @@ fn state(exists: bool, contents: Option<&Contents>) -> State {
     match contents {
         _ if !exists => State::Gone,
         None => State::Loading,
-        Some(c) if c.fields.is_empty() && c.rows.is_empty() && c.text.is_none() => State::Empty,
+        Some(c)
+            if c.fields.is_empty()
+                && c.rows.is_empty()
+                && c.text.is_none()
+                && c.charts.is_empty()
+                && c.more.is_none() =>
+        {
+            State::Empty
+        }
         Some(_) => State::Shown,
     }
 }

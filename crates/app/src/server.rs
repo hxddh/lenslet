@@ -206,7 +206,13 @@ async fn handle(
         started.elapsed().as_millis() as u64,
     );
     call.id = id;
-    let issued = crate::replay::issued_ids(&call.operation, &body, &rbody);
+    // Read under its encodings: an id the request carried, gzip'd or framed,
+    // is the code's own, not one the emulator made up.
+    let issued = crate::replay::issued_ids(
+        &call.operation,
+        &lenslet_core::body::decode(&parts.headers, &body).bytes,
+        &rbody,
+    );
     // A receive that took messages changed the queue, and the handles it got
     // are what the deletes after it name.
     let received = call.operation == "ReceiveMessage" && !issued.is_empty();
@@ -231,22 +237,65 @@ async fn handle(
             }
             // A function, table or queue created again gets Lenslet's fixes
             // to it back (what your code changes after this wins).
-            // Made beside the answer, which is not held up for it.
+            // Made beside the answer, which is not held up for it, and never
+            // over what your code changes on it meanwhile.
             if call.status < 300
                 && let Some(target) = sent.created()
             {
                 let fixes = session.fixes_for(&target);
                 if !fixes.is_empty() {
-                    let emulator = emulator.clone();
+                    let (emulator, session) = (emulator.clone(), session.clone());
                     tokio::spawn(async move {
                         for fix in fixes {
+                            if session.code_changed_since(&target, at_ms) {
+                                break;
+                            }
                             crate::replay::when_ready(&emulator, &fix).await;
                         }
                     });
                 }
             }
+            if let Some(target) = sent.changed() {
+                session.code_changed(target);
+                // What your code sets itself, Lenslet stops setting for it.
+                session.retire_fixes(&sent);
+            }
             session.keep(sent, generation);
+            // Your code gave a role a policy of its own: Lenslet's grants it
+            // now covers are retired (and their policies taken away), so the
+            // account is what your code makes it. AWS's own managed policies
+            // never count: they are not your code's to keep.
+            if matches!(
+                call.operation.as_str(),
+                "PutRolePolicy"
+                    | "AttachRolePolicy"
+                    | "CreatePolicyVersion"
+                    | "SetDefaultPolicyVersion"
+            ) && call.service == "iam"
+            {
+                let grants = session.grant_overrides();
+                if !grants.is_empty() {
+                    let (emulator, session) = (emulator.clone(), session.clone());
+                    tokio::spawn(async move {
+                        for grant in grants {
+                            let crate::session::OverrideKind::Grant { role, allowed } = &grant.what
+                            else {
+                                continue;
+                            };
+                            if crate::resources::own_policies_allow(&emulator, role, allowed).await
+                            {
+                                let policy = grant.key.rsplit(':').next().unwrap_or_default();
+                                crate::resources::take_back(&emulator, role, policy).await;
+                                session.retire(&grant.key);
+                            }
+                        }
+                    });
+                }
+            }
         }
+    }
+    if let Some(failure) = crate::executions::sync_failure(&call) {
+        call.failure = Some(failure);
     }
     session.record(call);
     Ok(Response::from_parts(rparts, Full::new(rbody)))
@@ -549,8 +598,6 @@ pub fn changes_resources(call: &Call) -> bool {
             "GenerateRandom",
             "GenerateMac",
             "VerifyMac",
-            "Sign",
-            "Verify",
             "Simulate",
             "Test",
             "Validate",
@@ -565,6 +612,9 @@ pub fn changes_resources(call: &Call) -> bool {
                 rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_uppercase())
             })
         });
+    // KMS's `Sign` and `Verify` read a key; Cognito's `SignUp` and
+    // `VerifyUserAttribute` change the account, as their words say.
+    let read = read || matches!(op, "Sign" | "Verify");
     !read && call.status < 400
 }
 
@@ -820,5 +870,20 @@ mod tests {
         assert!(!ok("192.168.1.5:4510"));
         assert!(!ok("localhost.evil.example"));
         assert!(loopback_host(None));
+    }
+
+    #[test]
+    fn cognitos_sign_up_changes_the_account_and_kms_sign_does_not() {
+        let call = |operation: &str| Call {
+            operation: operation.into(),
+            status: 200,
+            ..Default::default()
+        };
+        assert!(changes_resources(&call("SignUp")));
+        assert!(changes_resources(&call("VerifyUserAttribute")));
+        assert!(changes_resources(&call("VerifySoftwareToken")));
+        assert!(!changes_resources(&call("Sign")));
+        assert!(!changes_resources(&call("Verify")));
+        assert!(!changes_resources(&call("VerifyMac")));
     }
 }

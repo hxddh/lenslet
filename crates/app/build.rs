@@ -25,6 +25,14 @@ const SERVICES: &[(&str, &str)] = &[
     ("sfn", "states"),
     ("stepfunctions", "states"),
     ("kinesis", "kinesis"),
+    ("monitoring", "monitoring"),
+    ("cloudwatch", "monitoring"),
+    // DynamoDB Streams signs as DynamoDB: its calls are DynamoDB's here.
+    ("dynamodbstreams", "dynamodb"),
+    ("dynamodb-streams", "dynamodb"),
+    ("cognito-idp", "cognito-idp"),
+    ("cognito-identity-provider", "cognito-idp"),
+    ("firehose", "firehose"),
 ];
 
 fn main() {

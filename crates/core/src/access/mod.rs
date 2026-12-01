@@ -977,6 +977,33 @@ impl Body {
     }
 }
 
+/// The alarms a CloudWatch call names (`AlarmName`, or each of
+/// `AlarmNames`, in JSON or a Query form's `AlarmNames.member.N`); none for
+/// a metric's calls, which act on `*`.
+fn cloudwatch_alarms(mode: Mode, trace: &Trace, body: &Body) -> Vec<String> {
+    let mut names = body.string_list("AlarmNames");
+    if let Body::Form(fields) = body {
+        names.extend(
+            fields
+                .iter()
+                .filter(|(k, _)| k.starts_with("AlarmNames.member."))
+                .map(|(_, v)| v.clone()),
+        );
+    }
+    names.extend(body.field("AlarmName"));
+    names
+        .iter()
+        .map(|name| {
+            arn_for(
+                mode,
+                trace,
+                "cloudwatch",
+                &format!("alarm:{}", norm(mode, name)),
+            )
+        })
+        .collect()
+}
+
 fn arn_for(mode: Mode, trace: &Trace, service: &str, rest: &str) -> String {
     match mode {
         Mode::Footprint => format!("arn:aws:{service}:*:*:{rest}"),
@@ -1110,6 +1137,7 @@ fn resources(mode: Mode, prefix: &str, operation: &str, trace: &Trace, body: &Bo
         "ssm" => ssm_resources(mode, trace, body),
         "events" => events_resources(mode, operation, trace, body),
         "kms" => kms_resources(mode, operation, trace, body),
+        "cloudwatch" => cloudwatch_alarms(mode, trace, body),
         "bedrock" => bedrock_model(&trace.path)
             .or_else(|| body.field("modelId"))
             .map(|model| bedrock_resources(mode, operation, trace, &model))
@@ -1231,6 +1259,17 @@ fn dynamodb_resources(mode: Mode, trace: &Trace, body: &Body) -> Vec<String> {
         [] => {
             if let Some(stream) = body.field("StreamArn") {
                 return vec![dynamodb_stream_arn(mode, trace, &stream)];
+            }
+            // `GetRecords` names only its shard iterator, which carries the
+            // stream it reads.
+            if let Some(iterator) = body.field("ShardIterator")
+                && let Some(at) = iterator.find("arn:aws:dynamodb:")
+            {
+                let arn: String = iterator[at..]
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '|' && *c != '"')
+                    .collect();
+                return vec![dynamodb_stream_arn(mode, trace, &arn)];
             }
             if let Some(arn) = body.field("ResourceArn") {
                 if mode == Mode::Concrete && arn.starts_with("arn:") {
@@ -2615,6 +2654,19 @@ mod tests {
                 Some(r#"{"Namespace":"x"}"#)
             )),
             ("cloudwatch:PutMetricData".into(), "*".into())
+        );
+        assert_eq!(
+            access(&call(
+                "monitoring",
+                "PutMetricAlarm",
+                "POST",
+                "/",
+                Some(r#"{"AlarmName":"high-orders","Namespace":"Shop"}"#)
+            )),
+            (
+                "cloudwatch:PutMetricAlarm".into(),
+                "arn:aws:cloudwatch:*:*:alarm:high-orders".into()
+            )
         );
     }
 

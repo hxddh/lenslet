@@ -94,6 +94,24 @@ the terminal's calls, told by the access key they are signed with (and the
 keys AWS hands the terminal's programs, as an assumed role's). Calls from
 other shells and programs appear under All Activity.
 
+Lenslet keeps the account on disk as it changes, and as the window closes,
+so the next launch can open it again (never unasked): the calls that made
+it, request bodies included, in a file only you can read. Each project
+keeps its own, by the folder Lenslet was started in:
+`<data>/projects/<folder>-<hash>/account.json`, where `<data>` is
+`~/Library/Application Support/Lenslet` on macOS, `$XDG_DATA_HOME/lenslet`
+(or `~/.local/share/lenslet`) on Linux, and `%APPDATA%\Lenslet` on Windows.
+Started from the home folder or a launcher, it keeps `<data>/account.json`,
+where every account was kept before 20.0. Save Account and Export Session
+write their files the same way: whole or not at all, readable by you alone.
+
+Lenslet's own changes (Allow for a role, a raised timeout, a table billed
+per request, a longer visibility timeout) are listed in the run's summary as
+**active local fixes**, each with the code that makes it yours and **Take
+Back**. When your code sets the same thing itself, or gives the role a
+policy of its own that allows the same, Lenslet's change retires and says
+so.
+
 Every command is in the menu bar (macOS) or the main menu (☰), with its
 shortcut, and on the context menu of what it acts on: Find (⌘F), Clear Calls
 (⌘K), New Empty Account (⇧⌘N), Open Account (⌘O), Save Account (⌘S), Copy as
