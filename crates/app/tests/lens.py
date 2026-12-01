@@ -37,6 +37,7 @@ def build():
                      AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
                      BillingMode="PAY_PER_REQUEST",
                      StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"})
+    ddb.get_waiter("table_exists").wait(TableName="carts", WaiterConfig={"Delay": 1})
     ddb.put_item(TableName="carts", Item={"id": {"S": "c1"}})
     url = sqs.create_queue(QueueName="jobs")["QueueUrl"]
     sqs.send_message(QueueUrl=url, MessageBody="peek at me")

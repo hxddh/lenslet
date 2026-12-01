@@ -1607,12 +1607,35 @@ fn epoch_label(value: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// Where the next `<tag>` (or `<tag attributes…>`) in `xml` starts, and
+/// where its content does.
+fn open_tag(xml: &str, tag: &str) -> Option<(usize, usize)> {
+    let open = format!("<{tag}");
+    let mut from = 0;
+    while let Some(i) = xml[from..].find(&open).map(|i| i + from) {
+        let after = i + open.len();
+        match xml.as_bytes().get(after) {
+            Some(b'>') => return Some((i, after + 1)),
+            Some(b' ' | b'\t' | b'\n') => {
+                let end = xml[after..].find('>')? + after;
+                // `<tag/>`: empty, nothing inside.
+                if xml.as_bytes()[end - 1] != b'/' {
+                    return Some((i, end + 1));
+                }
+                from = end;
+            }
+            _ => from = after,
+        }
+    }
+    None
+}
+
 fn tags(xml: &str, tag: &str) -> Vec<String> {
-    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let close = format!("</{tag}>");
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some(i) = rest.find(&open) {
-        rest = &rest[i + open.len()..];
+    while let Some((_, content)) = open_tag(rest, tag) {
+        rest = &rest[content..];
         let Some(j) = rest.find(&close) else { break };
         out.push(xml_unescape(&rest[..j]));
         rest = &rest[j + close.len()..];
@@ -1641,21 +1664,21 @@ fn compact_json(text: &str) -> String {
 /// of the same tag (a metric's dimensions, each a `member` in a `member`)
 /// is whole.
 fn outer_blocks(xml: &str, tag: &str) -> Vec<String> {
-    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let close = format!("</{tag}>");
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some(i) = rest.find(&open) {
-        rest = &rest[i + open.len()..];
+    while let Some((_, content)) = open_tag(rest, tag) {
+        rest = &rest[content..];
         let (mut depth, mut at) = (1usize, 0usize);
         let end = loop {
-            let next_open = rest[at..].find(&open).map(|p| p + at);
+            let next_open = open_tag(&rest[at..], tag).map(|(o, c)| (o + at, c + at));
             let Some(next_close) = rest[at..].find(&close).map(|p| p + at) else {
                 break None;
             };
             match next_open {
-                Some(o) if o < next_close => {
+                Some((o, c)) if o < next_close => {
                     depth += 1;
-                    at = o + open.len();
+                    at = c;
                 }
                 _ => {
                     depth -= 1;
@@ -1675,11 +1698,11 @@ fn outer_blocks(xml: &str, tag: &str) -> Vec<String> {
 
 /// The raw XML of each `<tag>…</tag>` block.
 fn blocks(xml: &str, tag: &str) -> Vec<String> {
-    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let close = format!("</{tag}>");
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some(i) = rest.find(&open) {
-        rest = &rest[i + open.len()..];
+    while let Some((_, content)) = open_tag(rest, tag) {
+        rest = &rest[content..];
         let Some(j) = rest.find(&close) else { break };
         out.push(rest[..j].to_string());
         rest = &rest[j + close.len()..];
@@ -1736,6 +1759,15 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_tag_with_attributes() {
+        let xml = r#"<Datapoints><member xmlns="x"><Sum>6.0</Sum></member><member><Sum>1</Sum></member><Sum/></Datapoints>"#;
+        assert_eq!(tags(xml, "Sum"), ["6.0", "1"]);
+        assert_eq!(blocks(xml, "member").len(), 2);
+        // A longer tag that starts the same is another tag.
+        assert!(tags("<Summary>no</Summary>", "Sum").is_empty());
+    }
 
     #[test]
     fn iam_patterns_match_as_iam_does() {
