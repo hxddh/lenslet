@@ -22,6 +22,15 @@ pub fn started(call: &Call) -> Option<String> {
     answer["executionArn"].as_str().map(str::to_string)
 }
 
+/// How `StartSyncExecution` ended, from its own answer: known as the call is
+/// recorded, so never told as a failure that came late.
+pub fn sync_failure(call: &Call) -> Option<Failure> {
+    if call.service != "states" || call.operation != "StartSyncExecution" || call.failed() {
+        return None;
+    }
+    failure(&serde_json::from_str(&call.response.body).ok()?, None)
+}
+
 /// How a finished execution failed, from its description (and, for the
 /// state, its history); `None` while it runs or when it succeeded.
 pub fn failure(description: &Value, history: Option<&Value>) -> Option<Failure> {
@@ -71,7 +80,7 @@ const WATCH_FOR: Duration = Duration::from_secs(60 * 60);
 const LOOK_AT_MOST_EVERY_MS: u64 = 5_000;
 
 /// Watch the executions calls started to their end, and mark a call failed
-/// when its execution failed; `StartSyncExecution`'s answer says so at once.
+/// when its execution failed.
 pub async fn watch(emulator: Emulator, session: Session) {
     struct Pending {
         seq: usize,
@@ -91,14 +100,8 @@ pub async fn watch(emulator: Emulator, session: Session) {
             if call.failure.is_some() {
                 continue;
             }
-            if call.service == "states" && call.operation == "StartSyncExecution" {
-                if let Some(failure) = serde_json::from_str::<Value>(&call.response.body)
-                    .ok()
-                    .and_then(|answer| failure(&answer, None))
-                {
-                    session.fail(call.seq, failure);
-                }
-            } else if let Some(execution) = started(&call) {
+            // (`StartSyncExecution` answers with its end: told as recorded.)
+            if let Some(execution) = started(&call) {
                 pending.push(Pending {
                     seq: call.seq,
                     execution,

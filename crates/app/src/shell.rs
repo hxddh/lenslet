@@ -60,8 +60,13 @@ const FOREIGN: &[&str] = &[
 
 pub struct Shell {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     output: Arc<Mutex<Vec<u8>>>,
+    /// The shell has shown a prompt (marked one, or turned bracketed paste
+    /// on): a line typed now reaches its line editor, not its startup.
+    ready: Arc<AtomicBool>,
+    /// The line editor takes a paste as one (`ESC [ ? 2004 h`).
+    bracketed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     /// The shell is being replaced: its reader no longer reports marks.
@@ -173,12 +178,16 @@ impl Shell {
         }
         let exited = Arc::new(AtomicBool::new(false));
         let gone = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let bracketed = Arc::new(AtomicBool::new(false));
         {
-            let (output, exited, gone, on_mark) = (
+            let (output, exited, gone, on_mark, ready, bracketed) = (
                 output.clone(),
                 exited.clone(),
                 gone.clone(),
                 on_mark.clone(),
+                ready.clone(),
+                bracketed.clone(),
             );
             // Only an integrated shell's marks: in another shell, text that
             // looks like one is the program's.
@@ -195,6 +204,13 @@ impl Shell {
                                     Some(marks) => marks.split(&buf[..n]),
                                     None => (buf[..n].to_vec(), Vec::new()),
                                 };
+                                if let Some(on) = paste_mode(&text) {
+                                    bracketed.store(on, Ordering::SeqCst);
+                                    ready.store(true, Ordering::SeqCst);
+                                }
+                                if !found.is_empty() {
+                                    ready.store(true, Ordering::SeqCst);
+                                }
                                 if !gone.load(Ordering::SeqCst) {
                                     for mark in found {
                                         on_mark(mark);
@@ -218,8 +234,10 @@ impl Shell {
         }
         Ok(Shell {
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            writer: Arc::new(Mutex::new(writer)),
             output,
+            ready,
+            bracketed,
             exited,
             child: Mutex::new(child),
             gone,
@@ -242,9 +260,33 @@ impl Shell {
         let _ = writer.flush();
     }
 
-    /// Run a command line, as if typed.
+    /// Run a command line, as if typed, once the shell shows its prompt
+    /// (one just started is still reading its startup files). A line editor
+    /// that takes pastes gets it as one: a space first, and every line of
+    /// several, arrive as they are, and only the last return runs it.
     pub fn run(&self, line: &str) {
-        self.write(format!("{line}\r").as_bytes());
+        let (writer, ready, bracketed) = (
+            self.writer.clone(),
+            self.ready.clone(),
+            self.bracketed.clone(),
+        );
+        let line = line.to_string();
+        let _ = std::thread::Builder::new()
+            .name("lenslet-run".into())
+            .spawn(move || {
+                // Waited for, at most a few seconds: a shell that never says
+                // still gets the line.
+                for _ in 0..250 {
+                    if ready.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let typed = typed(&line, bracketed.load(Ordering::SeqCst));
+                let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = writer.write_all(typed.as_bytes());
+                let _ = writer.flush();
+            });
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
@@ -461,6 +503,9 @@ __lenslet_forget() {{
 }}
 __lenslet_take
 __lenslet_seen=$(__lenslet_last)
+# `exit` writes history before any prompt comes back: the line that ended
+# the shell is weighed on the way out (a trap of the user's own is kept).
+if [ -z "$(trap -p EXIT)" ]; then trap '__lenslet_forget' EXIT; fi
 __lenslet_end() {{ local s=$?; __lenslet_armed=; __lenslet_take || :; __lenslet_forget || :; printf '{mark}E;%s\007' "$s"; return $s; }}
 # The line just entered, as history keeps it (none with history off).
 __lenslet_start() {{ shopt -oq history || return 0; HISTTIMEFORMAT= builtin history 1 | sed '1s/^ *[0-9]*[* ] //' | {HEX}; }}
@@ -472,11 +517,17 @@ else
   # DEBUG trap, armed as the prompt shows (after the user's own prompt
   # commands), once per command line.
   __lenslet_armed=
-  __lenslet_arm() {{ __lenslet_armed=1; }}
+  # The last line in history as the prompt shows: a command typed after it
+  # is a line past it.
+  __lenslet_arm() {{ __lenslet_armed=1; __lenslet_marked=$(__lenslet_last); }}
   __lenslet_debug() {{
     [ -n "${{__lenslet_armed-}}" ] || return 0
     [ -n "${{COMP_LINE-}}" ] && return 0
     case "$BASH_COMMAND" in __lenslet_*|:) return 0 ;; esac
+    # No line entered since the prompt: the shell is leaving (its EXIT trap
+    # runs under the last command's name), not running a command.
+    local n; n=$(__lenslet_last)
+    if [ -n "$n" ] && [ "$n" = "${{__lenslet_marked-}}" ]; then return 0; fi
     __lenslet_armed=
     printf '{mark}S;%s\007' "$(__lenslet_start)"
   }}
@@ -559,20 +610,49 @@ add-zsh-hook precmd __lenslet_first
             // Fish reads the user's own config as always, then this file
             // (`--init-command`): its events mark each command.
             let quote = |v: &str| format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'"));
+            // Only globals are erased (`set -eg`): a bare `set -e` reaches
+            // through to a universal variable (`set -Ux`) and erases it for
+            // every fish the user ever starts. A universal one is exported
+            // whatever global shadows it, unless that global is exported
+            // itself: see the masking below.
             let mut ours = String::new();
             for name in DROPPED {
-                ours.push_str(&format!("set -e {name}\n"));
+                ours.push_str(&format!("set -eg {name}\n"));
             }
             for (name, value) in env {
                 ours.push_str(&format!("set -gx {name} {}\n", quote(value)));
             }
             let mark = format!(r"\e]6973;L;{key};");
+            let masked = DROPPED
+                .iter()
+                .filter(|n| !n.ends_with("PROFILE"))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
             let script = format!(
                 r#"# Lenslet: after the user's config, marks around each command.
-{ours}for __lenslet_v in (set -n | string match 'AWS_ENDPOINT_URL_*'); set -e $__lenslet_v; end
-set -e __lenslet_v
+{ours}# What is still set is universal, and stays the user's: here it is
+# exported empty (a token, a role), or pointed at Lenslet (a service's own
+# endpoint). A profile is left as it is: an empty or made-up one stops
+# every SDK, and the keys above come before any profile's. The loop's
+# variable is the function's own.
+function __lenslet_mask
+    for v in {masked}
+        set -q $v; and set -gx $v
+    end
+    for v in (set -n | string match 'AWS_ENDPOINT_URL_*')
+        set -eg $v
+        set -q $v; and set -gx $v $AWS_ENDPOINT_URL
+    end
+end
+__lenslet_mask
+functions -e __lenslet_mask
+# In private mode a line is marked as one typed with a space first: kept
+# out of history when it is run again, too.
 function __lenslet_preexec --on-event fish_preexec
-    printf '{mark}S;%s\a' (printf '%s' $argv[1] | {HEX})
+    set -l line $argv[1]
+    set -q fish_private_mode; and set line " $line"
+    printf '{mark}S;%s\a' (printf '%s' $line | {HEX})
 end
 function __lenslet_postexec --on-event fish_postexec
     set -l s $status
@@ -667,6 +747,27 @@ impl Marks {
     }
 }
 
+/// What a line run again is typed as: pasted whole where the line editor
+/// takes pastes, then one return.
+fn typed(line: &str, bracketed: bool) -> String {
+    let line = line.replace("\r\n", "\n");
+    if bracketed {
+        format!("\x1b[200~{}\x1b[201~\r", line.replace('\n', "\r"))
+    } else {
+        format!("{}\r", line.replace('\n', "\r"))
+    }
+}
+
+/// Whether the shell's output last turned bracketed paste on or off.
+fn paste_mode(text: &[u8]) -> Option<bool> {
+    let on = text.windows(8).rposition(|w| w == b"\x1b[?2004h");
+    let off = text.windows(8).rposition(|w| w == b"\x1b[?2004l");
+    match (on, off) {
+        (None, None) => None,
+        (on, off) => Some(on > off),
+    }
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -683,7 +784,9 @@ fn parse(mark: &[u8]) -> Option<Mark> {
                 .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
                 .collect();
             Some(Mark::Start(
-                String::from_utf8_lossy(&bytes?).trim().to_string(),
+                // A space first is kept: the shell keeps such a line out of
+                // history, and so does running it again.
+                String::from_utf8_lossy(&bytes?).trim_end().to_string(),
             ))
         }
         b"E" => Some(Mark::End(
@@ -696,6 +799,18 @@ fn parse(mark: &[u8]) -> Option<Mark> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_again_types_a_line_as_it_was() {
+        assert_eq!(typed(" aws s3 ls", false), " aws s3 ls\r");
+        assert_eq!(
+            typed(" for i in 1 2\ndo echo $i; done", true),
+            "\x1b[200~ for i in 1 2\rdo echo $i; done\x1b[201~\r"
+        );
+        assert_eq!(paste_mode(b"x\x1b[?2004hy"), Some(true));
+        assert_eq!(paste_mode(b"\x1b[?2004h..\x1b[?2004l"), Some(false));
+        assert_eq!(paste_mode(b"plain"), None);
+    }
 
     #[test]
     fn takes_marks_out_of_the_output_across_reads() {
@@ -805,7 +920,7 @@ mod tests {
                 starts,
                 [
                     "echo one",
-                    "echo secret",
+                    " echo secret",
                     "echo one",
                     "ls -d /",
                     "history | grep -c 'sec[r]et\\|ls -[d]\\|echo [o]ne'"
@@ -842,7 +957,7 @@ mod tests {
         ) else {
             return;
         };
-        assert!(marks.contains(&Mark::Start("echo after".into())));
+        assert!(marks.contains(&Mark::Start(" echo after".into())));
         // `echo after` only: `echo before` was kept out as the user asked then.
         assert!(out.split(['\r', '\n']).any(|line| line == "1"), "{out:?}");
     }
@@ -944,6 +1059,66 @@ mod tests {
             "echo $AWS_ENDPOINT_URL '' && false",
             "http://127.0.0.1:4999 \r\n",
         );
+    }
+
+    /// Universal variables (`set -Ux`) stay the user's: inside Lenslet's
+    /// terminal a token is exported empty and a service's own endpoint
+    /// points at Lenslet, and afterwards every one is as it was.
+    #[test]
+    #[cfg(unix)]
+    fn fish_masks_universal_variables_without_erasing_them() {
+        let Some(fish) = [
+            "/usr/bin/fish",
+            "/opt/homebrew/bin/fish",
+            "/usr/local/bin/fish",
+        ]
+        .into_iter()
+        .find(|p| Path::new(p).exists()) else {
+            return;
+        };
+        let home = std::env::temp_dir().join(format!("lenslet-fish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // Universal variables live under the home's config: a home of its
+        // own keeps the user's untouched.
+        let fish_in_home = |script: &str| {
+            let out = std::process::Command::new(fish)
+                .args(["-c", script])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env_remove("AWS_PROFILE")
+                .env_remove("AWS_SESSION_TOKEN")
+                .env_remove("AWS_ENDPOINT_URL_S3")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        fish_in_home(
+            "set -Ux AWS_PROFILE keepme; set -Ux AWS_SESSION_TOKEN tok; set -Ux AWS_ENDPOINT_URL_S3 http://mine",
+        );
+        let Integration { command, dir, .. } = integrate(
+            fish,
+            &[("AWS_ENDPOINT_URL", "http://127.0.0.1:4999".into())],
+        )
+        .expect("fish integrates");
+        let init = command
+            .get_argv()
+            .last()
+            .and_then(|a| a.to_str())
+            .and_then(|a| a.strip_prefix("source "))
+            .map(|a| a.trim_matches('\'').to_string())
+            .unwrap();
+        let inside = fish_in_home(&format!(
+            "source {init}; echo \"[$(printenv AWS_SESSION_TOKEN)][$(printenv AWS_ENDPOINT_URL_S3)]\""
+        ));
+        assert_eq!(inside, "[][http://127.0.0.1:4999]");
+        assert_eq!(
+            fish_in_home("echo $AWS_PROFILE $AWS_SESSION_TOKEN $AWS_ENDPOINT_URL_S3"),
+            "keepme tok http://mine"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[cfg(unix)]

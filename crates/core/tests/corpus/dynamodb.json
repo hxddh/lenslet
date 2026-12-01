@@ -1550,11 +1550,11 @@
   },
   {
    "name": "dynamodbstreams.GetRecords",
-   "note": "the shard iterator is opaque",
+   "note": "the shard iterator names its stream: the table's, whatever its label",
    "access": [
     [
      "dynamodb:GetRecords",
-     "*"
+     "arn:aws:dynamodb:*:*:table/corpus-orders/stream/*"
     ]
    ],
    "implied": [],

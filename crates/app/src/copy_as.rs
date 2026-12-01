@@ -201,6 +201,25 @@ fn scalar(name: &str, text: String) -> Value {
         .any(|s| name.ends_with(s));
     match text.parse::<u64>() {
         Ok(n) if counted && (text == "0" || !text.starts_with('0')) => Value::from(n),
+        _ => measured(name, text),
+    }
+}
+
+/// CloudWatch's numbers: a period, a number of evaluation periods, a
+/// threshold or a metric's value (`Value=3.5`) is a number to boto3, not text.
+fn measured(name: &str, text: String) -> Value {
+    let numeric = matches!(
+        name,
+        "Period" | "EvaluationPeriods" | "DatapointsToAlarm" | "Threshold" | "Value"
+    );
+    match text.parse::<f64>() {
+        Ok(n) if numeric && n.is_finite() => {
+            if n.fract() == 0.0 && n.abs() < 1e15 {
+                Value::from(n as i64)
+            } else {
+                serde_json::Number::from_f64(n).map_or(Value::String(text), Value::Number)
+            }
+        }
         _ => Value::String(text),
     }
 }
@@ -856,5 +875,16 @@ mod tests {
             response: Exchange::default(),
             function: None,
         }
+    }
+
+    #[test]
+    fn cloudwatchs_numbers_are_numbers() {
+        assert_eq!(scalar("Period", "60".into()), Value::from(60));
+        assert_eq!(scalar("Threshold", "2.5".into()), serde_json::json!(2.5));
+        assert_eq!(scalar("Value", "3".into()), Value::from(3));
+        assert_eq!(
+            scalar("MetricName", "60".into()),
+            Value::String("60".into())
+        );
     }
 }

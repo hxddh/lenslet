@@ -49,6 +49,11 @@ impl Fix {
         }
     }
 
+    #[cfg(test)]
+    pub fn request_for_test(&self) -> http::Request<Bytes> {
+        self.request().unwrap()
+    }
+
     /// The call that makes it.
     fn request(&self) -> Option<http::Request<Bytes>> {
         let json_call = |target: &str| {

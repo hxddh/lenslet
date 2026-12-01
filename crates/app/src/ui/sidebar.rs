@@ -198,6 +198,19 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
         }),
         Page::Activity,
     );
+    // The longest of the runs listed: each run's bar is its share of it.
+    let longest = computed(move || {
+        ui.snap.with(|s| {
+            s.runs
+                .iter()
+                .rev()
+                .take(50)
+                .filter_map(|r| Some(r.ended_ms?.saturating_sub(r.started_ms)))
+                .max()
+                .unwrap_or(0)
+                .max(1)
+        })
+    });
     let runs = each(
         move || {
             ui.snap
@@ -275,7 +288,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                     RunState::Failed => icon_colored(Icon::Close, 14.0, red()).into_element(),
                 }))
                 .child(
-                    text(move || run.get().command)
+                    text(move || run.get().command.trim_start().to_string())
                         .flex_1()
                         .font_family(MONO)
                         .text_size(small())
@@ -288,6 +301,42 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                                 label_text()
                             }
                         }),
+                )
+                // How long it took, beside the others: a run gone slow
+                // stands out without reading a number. Its color is how it
+                // ended.
+                .child(
+                    view()
+                        .flex_row()
+                        .w(px(28.0))
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .overflow_hidden()
+                        .bg(fill_bg())
+                        .child(
+                            view()
+                                .flex_grow(move || {
+                                    let r = run.get();
+                                    r.ended_ms.map_or(0.0, |e| {
+                                        (e.saturating_sub(r.started_ms) as f32
+                                            / longest.get() as f32)
+                                            .max(0.06)
+                                    })
+                                })
+                                .h(px(4.0))
+                                .bg(move || match state() {
+                                    RunState::Running => accent(),
+                                    RunState::Passed => green(),
+                                    RunState::Failed => red(),
+                                }),
+                        )
+                        .child(view().flex_grow(move || {
+                            let r = run.get();
+                            r.ended_ms.map_or(1.0, |e| {
+                                1.0 - (e.saturating_sub(r.started_ms) as f32 / longest.get() as f32)
+                                    .max(0.06)
+                            })
+                        })),
                 )
                 .child(badge(
                     move || {

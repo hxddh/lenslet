@@ -156,6 +156,46 @@ pub fn kept_dir() -> Option<std::path::PathBuf> {
     }
 }
 
+/// The project Lenslet was started in: the folder it was started from,
+/// unless that is the home folder or the root (started from a launcher), when
+/// there is none.
+pub fn project() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(std::path::PathBuf::from);
+    let dir = std::env::current_dir().ok()?;
+    (dir.parent().is_some() && Some(&dir) != home.as_ref()).then_some(dir)
+}
+
+/// Where the account of `project` is kept under `base`: each project its
+/// own folder, named for its path, so two projects never trade accounts. No
+/// project keeps it in `base` itself, where every account was kept before
+/// projects had their own (and so is still found there).
+pub fn project_dir(
+    base: &std::path::Path,
+    project: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let Some(project) = project else {
+        return base.to_path_buf();
+    };
+    let path = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    // FNV-1a: stable across runs and builds, as `DefaultHasher` is not.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.to_string_lossy().as_bytes() {
+        hash = (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let name = path
+        .file_name()
+        .map(|n| {
+            n.to_string_lossy()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .take(32)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    base.join("projects").join(format!("{name}-{hash:016x}"))
+}
+
 /// The account kept as Lenslet last ran, set aside (renamed) so that this
 /// run's keeping does not write over it: its path, and when it was saved.
 /// A run that changed nothing kept nothing new: the one set aside before is
@@ -201,12 +241,31 @@ pub fn keep(dir: &std::path::Path, log: &[Sent]) -> std::io::Result<()> {
         };
     }
     private_dir(dir)?;
-    let writing = dir.join("account.json.part");
+    write_private(&kept, to_json(log).as_bytes())
+}
+
+/// Write `bytes` to `path` as only its owner can read it, whole or not at
+/// all: written beside it, then moved into place (a saved account or an
+/// exported session holds what the calls sent).
+pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let mut part = name.to_os_string();
+    part.push(format!(".{}.part", std::process::id()));
+    let writing = path.with_file_name(part);
     let _ = std::fs::remove_file(&writing);
-    let mut file = private_file(&writing)?;
-    std::io::Write::write_all(&mut file, to_json(log).as_bytes())?;
-    drop(file);
-    std::fs::rename(&writing, &kept)
+    let written = (|| {
+        let mut file = private_file(&writing)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&writing, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&writing);
+    }
+    written
 }
 
 fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
@@ -233,6 +292,45 @@ fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_project_keeps_its_own_account() {
+        let base = std::path::Path::new("/kept");
+        // Without a project, where every account was kept before.
+        assert_eq!(project_dir(base, None), base);
+        let a = project_dir(base, Some(std::path::Path::new("/nowhere/shop")));
+        let b = project_dir(base, Some(std::path::Path::new("/elsewhere/shop")));
+        assert_ne!(a, b);
+        assert!(a.starts_with("/kept/projects"));
+        assert!(
+            a.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("shop-")
+        );
+        assert_eq!(
+            a,
+            project_dir(base, Some(std::path::Path::new("/nowhere/shop")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_file_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lenslet-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("account.json");
+        std::fs::write(&path, "old").unwrap();
+        write_private(&path, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Nothing left beside it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn an_account_comes_back_as_it_was_saved() {

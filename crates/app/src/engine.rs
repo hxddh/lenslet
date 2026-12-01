@@ -31,6 +31,31 @@ pub struct Engine {
     rewinding: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// How far the account being rebuilt is.
     progress: crate::replay::Progress,
+    /// Where this window keeps its account, once it does.
+    keeper: std::sync::Arc<std::sync::OnceLock<Keeper>>,
+}
+
+/// The kept account's file, and how many changes it holds.
+struct Keeper {
+    dir: std::path::PathBuf,
+    kept: std::sync::Mutex<u64>,
+}
+
+impl Keeper {
+    /// Write the account down if it changed since it last was. An account
+    /// that grew too large to keep leaves the file as it was: what made it
+    /// before is still worth having, an empty one is not.
+    fn write(&self, session: &Session) {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let changes = session.log_changes();
+        if changes == *kept {
+            return;
+        }
+        let Ok(log) = session.log() else { return };
+        if crate::account::keep(&self.dir, &log).is_ok() {
+            *kept = changes;
+        }
+    }
 }
 
 /// Whether this window keeps the account in Lenslet's own file.
@@ -109,6 +134,7 @@ impl Engine {
             runtime,
             rewinding: Default::default(),
             progress: Default::default(),
+            keeper: Default::default(),
         })
     }
 
@@ -293,7 +319,8 @@ impl Engine {
             }
             let result = async {
                 let log = session.rewind_log(run)?;
-                let (built, replayed) = rebuild(&emulator, &log, &progress).await?;
+                // The history as the rebuilt account has it: its own ids.
+                let (built, replayed, log) = rebuild(&emulator, &log, &progress).await?;
                 let (old, new) = (emulator.identity(), built.identity());
                 emulator.adopt(&built, || {
                     session.rewind_to(run, log)?;
@@ -319,38 +346,51 @@ impl Engine {
     /// One window keeps it at a time: another one keeps nothing, and is told
     /// so. For the window: an engine in a test keeps nothing.
     pub fn keep_account(&self) -> Keeping {
-        let Some(dir) = crate::account::kept_dir() else {
+        let Some(dir) = crate::account::kept_dir()
+            .map(|base| crate::account::project_dir(&base, crate::account::project().as_deref()))
+        else {
             return Keeping::Off;
         };
+        self.keep_account_in(dir)
+    }
+
+    /// [`Self::keep_account`], in `dir`.
+    pub fn keep_account_in(&self, dir: std::path::PathBuf) -> Keeping {
         let Some(lock) = crate::account::claim(&dir) else {
             return Keeping::Elsewhere;
         };
         let last = crate::account::set_aside_last(&dir);
         let session = self.session.clone();
+        let _ = self.keeper.set(Keeper {
+            dir,
+            kept: std::sync::Mutex::new(session.log_changes()),
+        });
+        let keeper = self.keeper.clone();
         self.runtime.spawn(async move {
             // Held as long as this window keeps the account.
             let _lock = lock;
-            let mut kept = session.log_changes();
             let mut rest = KEEP_EVERY;
             loop {
                 tokio::time::sleep(rest).await;
-                let changes = session.log_changes();
-                if changes == kept {
-                    continue;
-                }
-                kept = changes;
-                let (session, dir) = (session.clone(), dir.clone());
+                let (session, keeper) = (session.clone(), keeper.clone());
                 let started = std::time::Instant::now();
                 let _ = tokio::task::spawn_blocking(move || {
-                    // An account too large to keep whole is not kept.
-                    let log = session.log().unwrap_or_default();
-                    crate::account::keep(&dir, &log)
+                    if let Some(keeper) = keeper.get() {
+                        keeper.write(&session);
+                    }
                 })
                 .await;
                 rest = keep_rest(started.elapsed());
             }
         });
         Keeping::Here(last)
+    }
+
+    /// Keep the account now, not seconds from now: the window is closing.
+    pub fn flush_account(&self) {
+        if let Some(keeper) = self.keeper.get() {
+            keeper.write(&self.session);
+        }
     }
 
     /// The account as a file's text, to save it: made on the engine's
@@ -370,7 +410,7 @@ impl Engine {
         self.runtime.spawn_blocking(move || {
             let saved = session.log().map(|log| crate::account::to_json(&log));
             let _ = tx.send(match (saved, path) {
-                (Ok(text), Some(path)) => std::fs::write(&path, &text)
+                (Ok(text), Some(path)) => crate::account::write_private(&path, text.as_bytes())
                     .map(|()| String::new())
                     .map_err(|e| e.to_string()),
                 (saved, _) => saved,
@@ -411,7 +451,7 @@ impl Engine {
                 return;
             }
             let result = async {
-                let (built, replayed) = rebuild(&emulator, &log, &progress).await?;
+                let (built, replayed, log) = rebuild(&emulator, &log, &progress).await?;
                 // The engine, the session and its history change over
                 // together: what arrives after belongs to the opened one.
                 let (old, new) = (emulator.identity(), built.identity());
@@ -444,10 +484,11 @@ impl Engine {
         role: String,
         accesses: Vec<lenslet_core::access::Access>,
     ) -> impl Future<Output = Result<(), String>> + use<> {
-        let (emulator, session, busy) = (
+        let (emulator, session, busy, refresher) = (
             self.emulator.clone(),
             self.session.clone(),
             self.rewinding.clone(),
+            self.refresher.clone(),
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.runtime.spawn(async move {
@@ -458,7 +499,50 @@ impl Engine {
             }
             let generation = session.generation();
             let result = resources::grant(&emulator, &role, &accesses).await;
-            let _ = tx.send(result.map(|sent| session.keep(sent, generation)));
+            let result = result.map(|sent| session.keep(sent, generation));
+            refresher.poke();
+            let _ = tx.send(result);
+        });
+        async move {
+            rx.await
+                .unwrap_or_else(|_| Err("the engine stopped".into()))
+        }
+    }
+
+    /// Take back Lenslet's change `key` (a grant, a fix): the account is
+    /// built again from its history without it, so what stands is what
+    /// your code made, and the rest of Lenslet's changes.
+    pub fn revert(&self, key: String) -> impl Future<Output = Result<Replayed, String>> + use<> {
+        let progress = self.progress.clone();
+        let (emulator, session, refresher, busy) = (
+            self.emulator.clone(),
+            self.session.clone(),
+            self.refresher.clone(),
+            self.rewinding.clone(),
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            use std::sync::atomic::Ordering;
+            if busy.swap(true, Ordering::SeqCst) {
+                let _ = tx.send(Err(BUSY.to_string()));
+                return;
+            }
+            let result = async {
+                let log = session.log_without(&key)?;
+                let (built, replayed, log) = rebuild(&emulator, &log, &progress).await?;
+                let (old, new) = (emulator.identity(), built.identity());
+                emulator.adopt(&built, || {
+                    session.revised(log);
+                    crate::observe::attach(new, session.clone(), refresher.clone());
+                    Ok(())
+                })?;
+                crate::observe::detach(old);
+                Ok(replayed)
+            }
+            .await;
+            busy.store(false, Ordering::SeqCst);
+            refresher.poke();
+            let _ = tx.send(result);
         });
         async move {
             rx.await
@@ -470,10 +554,11 @@ impl Engine {
     /// saved with it, standing through a rewind, made again when its
     /// resource is created again.
     pub fn fix(&self, fix: crate::fixes::Fix) -> impl Future<Output = Result<(), String>> + use<> {
-        let (emulator, session, busy) = (
+        let (emulator, session, busy, refresher) = (
             self.emulator.clone(),
             self.session.clone(),
             self.rewinding.clone(),
+            self.refresher.clone(),
         );
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.runtime.spawn(async move {
@@ -483,7 +568,9 @@ impl Engine {
             }
             let generation = session.generation();
             let result = crate::fixes::make(&emulator, &fix).await;
-            let _ = tx.send(result.map(|sent| session.keep(sent, generation)));
+            let result = result.map(|sent| session.keep(sent, generation));
+            refresher.poke();
+            let _ = tx.send(result);
         });
         async move {
             rx.await

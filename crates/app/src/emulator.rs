@@ -37,7 +37,7 @@ pub const SERVICES: &[&str] = &[
 
 #[derive(Clone)]
 pub struct Emulator {
-    router: Arc<RwLock<MultiServiceRouter>>,
+    router: Arc<RwLock<Built>>,
     endpoint: Arc<str>,
 }
 
@@ -51,13 +51,13 @@ impl Emulator {
     }
 
     /// A new, empty engine, not yet serving (building it takes a moment).
-    pub fn build() -> MultiServiceRouter {
+    pub fn build() -> Built {
         build()
     }
 
     /// An engine of its own for `router`, naming the same endpoint: where an
     /// account is built before it is served.
-    pub fn offline(&self, router: MultiServiceRouter) -> Emulator {
+    pub fn offline(&self, router: Built) -> Emulator {
         Emulator {
             router: Arc::new(RwLock::new(router)),
             endpoint: self.endpoint.clone(),
@@ -70,7 +70,51 @@ impl Emulator {
         self.router
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .router
             .identity()
+    }
+
+    /// The messages a queue holds, read where the engine keeps them: no
+    /// `ReceiveMessage`, so none is hidden, counted as received, or moved
+    /// to a dead-letter queue by looking. The first `most`, oldest first.
+    pub fn peek(&self, queue: &str, most: usize) -> Vec<Peeked> {
+        let engine = self
+            .router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .engine
+            .clone();
+        let Some(state) = service_com_amazonaws_sqs_amazonsqs::state::service_state(&*engine)
+        else {
+            return Vec::new();
+        };
+        let state = state.lock();
+        let now = std::time::SystemTime::now();
+        let ago = |at: std::time::SystemTime| {
+            now.duration_since(at)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        };
+        state
+            .queues
+            .values()
+            .filter(|q| q.name == queue)
+            .flat_map(|q| q.messages.iter())
+            .take(most)
+            .map(|m| Peeked {
+                id: m.message_id.clone(),
+                body: m.body.clone(),
+                received: m.receive_count,
+                state: if m.invisible_until.is_some_and(|until| until > now) {
+                    MessageState::InFlight
+                } else if m.available_at > now {
+                    MessageState::Delayed
+                } else {
+                    MessageState::Visible
+                },
+                age_ms: ago(m.sent_at),
+            })
+            .collect()
     }
 
     /// Serve `router` from now on, if `commit` (run while no call can reach
@@ -78,7 +122,7 @@ impl Emulator {
     /// over together.
     pub fn swap_with<T>(
         &self,
-        router: MultiServiceRouter,
+        router: Built,
         commit: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         let mut serving = self.router.write().unwrap_or_else(|e| e.into_inner());
@@ -124,8 +168,8 @@ impl Emulator {
         pin: impl FnOnce() -> T,
     ) -> (http::Response<Bytes>, T) {
         let (router, pinned) = {
-            let router = self.router.read().unwrap_or_else(|e| e.into_inner());
-            (router.clone(), pin())
+            let built = self.router.read().unwrap_or_else(|e| e.into_inner());
+            (built.router.clone(), pin())
         };
         let invocation = request.uri().path().ends_with("/invocations");
         let work = async move { router.handle_request(request).await };
@@ -161,6 +205,16 @@ const URL_FIELDS: &[&str] = &[
     "SigningCertURL",
     "Url",
     "URL",
+    // Cognito: a user pool's addresses, and its OpenID discovery document.
+    "PreSignedUrl",
+    "ImageUrl",
+    "CSSUrl",
+    "jwks_uri",
+    "authorization_endpoint",
+    "token_endpoint",
+    "userinfo_endpoint",
+    "revocation_endpoint",
+    "end_session_endpoint",
 ];
 
 /// The emulator names only `https://` URLs: [`UNSERVED_URL_BASE`] when
@@ -294,7 +348,41 @@ fn localize_xml(text: &str, endpoint: &str, port: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-fn build() -> MultiServiceRouter {
+/// An engine and the router that serves it.
+#[derive(Clone)]
+pub struct Built {
+    router: MultiServiceRouter,
+    engine: Arc<engine::InMemoryEngine>,
+}
+
+impl Built {
+    /// Which engine this is (see [`Emulator::identity`]).
+    pub fn identity(&self) -> u64 {
+        self.router.identity()
+    }
+}
+
+/// A message a queue holds, as a peek sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Peeked {
+    pub id: String,
+    pub body: String,
+    /// How many times a consumer received it without deleting it.
+    pub received: u32,
+    pub state: MessageState,
+    pub age_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MessageState {
+    Visible,
+    /// Received, not yet deleted: hidden until its visibility timeout ends.
+    InFlight,
+    /// Sent with a delay that has not passed.
+    Delayed,
+}
+
+fn build() -> Built {
     std::thread::Builder::new()
         .name("lenslet-emulator-build".into())
         .stack_size(BUILD_STACK)
@@ -329,7 +417,7 @@ fn build() -> MultiServiceRouter {
             // Any credentials work: Lenslet is local, and keys that change on
             // every fresh start would break the code pointed at it.
             router.set_request_authentication(false);
-            router
+            Built { router, engine }
         })
         .expect("spawn the emulator build thread")
         .join()
