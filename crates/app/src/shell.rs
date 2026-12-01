@@ -517,11 +517,17 @@ else
   # DEBUG trap, armed as the prompt shows (after the user's own prompt
   # commands), once per command line.
   __lenslet_armed=
-  __lenslet_arm() {{ __lenslet_armed=1; }}
+  # The last line in history as the prompt shows: a command typed after it
+  # is a line past it.
+  __lenslet_arm() {{ __lenslet_armed=1; __lenslet_marked=$(__lenslet_last); }}
   __lenslet_debug() {{
     [ -n "${{__lenslet_armed-}}" ] || return 0
     [ -n "${{COMP_LINE-}}" ] && return 0
     case "$BASH_COMMAND" in __lenslet_*|:) return 0 ;; esac
+    # No line entered since the prompt: the shell is leaving (its EXIT trap
+    # runs under the last command's name), not running a command.
+    local n; n=$(__lenslet_last)
+    if [ -n "$n" ] && [ "$n" = "${{__lenslet_marked-}}" ]; then return 0; fi
     __lenslet_armed=
     printf '{mark}S;%s\007' "$(__lenslet_start)"
   }}
