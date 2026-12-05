@@ -243,33 +243,50 @@ pub fn resource(ui: Ui) -> AnyElement {
     });
     let contents = signal(None::<Contents>);
     let preview = signal(None::<(String, String)>);
+    let fetch_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let preview_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
     // Fetch what it holds when it is opened, and again when what exists
     // changed (not on every call). A fetch for another resource than the
-    // one now open is dropped.
-    let fetch = move || {
-        let Some((service, resource)) = holder.get_untracked() else {
-            return;
-        };
-        let asked = which.get_untracked();
-        let fetch = engine().contents(service, resource);
-        ui.spawn(async move {
-            let contents_of = fetch.await;
-            // The page may have closed meanwhile (its memo gone with it).
-            if untracked(|| which.try_get()) == Some(asked) {
-                contents.set(Some(contents_of));
-            }
-        });
+    // one now open, or superseded by a newer fetch, is dropped.
+    let fetch = {
+        let fetch_seq = fetch_seq.clone();
+        move || {
+            let Some((service, resource)) = holder.get_untracked() else {
+                return;
+            };
+            let asked = which.get_untracked();
+            let seq = fetch_seq.get().wrapping_add(1);
+            fetch_seq.set(seq);
+            let fetch = engine().contents(service, resource);
+            let fetch_seq = fetch_seq.clone();
+            ui.spawn(async move {
+                let contents_of = fetch.await;
+                // The page may have closed meanwhile (its memo gone with it).
+                if fetch_seq.get() == seq && untracked(|| which.try_get()) == Some(asked) {
+                    contents.set(Some(contents_of));
+                }
+            });
+        }
     };
     let inventory = computed(move || ui.snap.with(|s| Arc::as_ptr(&s.resources) as usize));
-    effect(move || {
-        let _ = which.get();
-        contents.set(None);
-        preview.set(None);
-    });
-    effect(move || {
-        let _ = (which.get(), inventory.get());
-        fetch();
-    });
+    {
+        let fetch_seq = fetch_seq.clone();
+        let preview_seq = preview_seq.clone();
+        effect(move || {
+            let _ = which.get();
+            fetch_seq.set(fetch_seq.get().wrapping_add(1));
+            preview_seq.set(preview_seq.get().wrapping_add(1));
+            contents.set(None);
+            preview.set(None);
+        });
+    }
+    {
+        let fetch = fetch.clone();
+        effect(move || {
+            let _ = (which.get(), inventory.get());
+            fetch();
+        });
+    }
     // Deleted while open: what it held is gone with it.
     effect(move || {
         if which.get().is_some() && holder.with(|h| h.is_none()) {
@@ -496,7 +513,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                         holder
                             .get()
                             .map(|(s, r)| {
-                                if r.id == r.name {
+                                if r.id == r.name || s == "monitoring" {
                                     service_title(s)
                                 } else {
                                     format!("{} · {}", service_title(s), r.id)
@@ -512,8 +529,9 @@ pub fn resource(ui: Ui) -> AnyElement {
         .child(push_button(
             || ts("Copy Name", "复制名称"),
             move || {
-                if let Some((_, r)) = holder.get_untracked() {
-                    ui.copy(r.id, "Copied", "已复制");
+                if let Some((s, r)) = holder.get_untracked() {
+                    let what = if s == "monitoring" { r.name } else { r.id };
+                    ui.copy(what, "Copied", "已复制");
                 }
             },
         ))
@@ -573,6 +591,7 @@ pub fn resource(ui: Ui) -> AnyElement {
         move || contents.with(|c| c.as_ref().is_some_and(|c| !c.columns.is_empty())),
         move || {
             let n = move || contents.with(|c| c.as_ref().map_or(0, |c| c.rows.len()));
+            let preview_seq = preview_seq.clone();
             view()
                 .gap(px(6.0))
                 .child(
@@ -642,30 +661,88 @@ pub fn resource(ui: Ui) -> AnyElement {
                         })
                     },
                     move |row| {
-                        // An S3 object opens its text.
                         let Some((service, r)) = holder.get_untracked() else {
                             return;
                         };
-                        if service != "s3" {
-                            return;
-                        }
-                        let Some(key) = contents.with_untracked(|c| {
-                            c.as_ref()
-                                .and_then(|c| c.rows.get(row).and_then(|r| r.first().cloned()))
-                        }) else {
-                            return;
-                        };
-                        let fetch = engine().object_text(r.id.clone(), key.clone());
-                        let asked = which.get_untracked();
-                        spawn(async move {
-                            let text = fetch
-                                .await
-                                .unwrap_or_else(|| ts("(not text)", "（不是文本）"));
-                            // Another bucket opened meanwhile: not its object.
-                            if untracked(|| which.try_get()) == Some(asked) {
-                                preview.set(Some((key, text)));
+                        match service {
+                            "s3" => {
+                                // An S3 object opens its text.
+                                let Some(key) = contents.with_untracked(|c| {
+                                    c.as_ref().and_then(|c| {
+                                        c.rows.get(row).and_then(|r| r.first().cloned())
+                                    })
+                                }) else {
+                                    return;
+                                };
+                                let seq = preview_seq.get().wrapping_add(1);
+                                preview_seq.set(seq);
+                                let fetch = engine().object_text(r.id.clone(), key.clone());
+                                let asked = which.get_untracked();
+                                let preview_seq = preview_seq.clone();
+                                ui.spawn(async move {
+                                    let text = fetch
+                                        .await
+                                        .unwrap_or_else(|| ts("(not text)", "（不是文本）"));
+                                    // Another bucket or newer click happened meanwhile.
+                                    if preview_seq.get() == seq
+                                        && untracked(|| which.try_get()) == Some(asked)
+                                    {
+                                        preview.set(Some((key, text)));
+                                    }
+                                });
                             }
-                        });
+                            "sqs" => {
+                                // A peeked SQS message shows its full body (pretty JSON if valid).
+                                let msg = contents.with_untracked(|c| {
+                                    let row = c.as_ref()?.rows.get(row)?;
+                                    let body = row.first()?.clone();
+                                    let id = row.get(3).cloned().unwrap_or_default();
+                                    Some((id, body))
+                                });
+                                if let Some((id, body)) = msg {
+                                    let title = if id.is_empty() {
+                                        ts("Message", "消息")
+                                    } else {
+                                        format!("{} {id}", t("Message", "消息"))
+                                    };
+                                    preview.set(Some((title, pretty_if_json(&body))));
+                                }
+                            }
+                            "dynamodb" => {
+                                // A DynamoDB item shows all of its columns cleanly.
+                                let item = contents.with_untracked(|c| {
+                                    let c = c.as_ref()?;
+                                    let row = c.rows.get(row)?;
+                                    let title = row
+                                        .first()
+                                        .filter(|s| !s.is_empty())
+                                        .cloned()
+                                        .unwrap_or_else(|| ts("Item", "表项"));
+                                    let mut lines = Vec::new();
+                                    for (col, val) in c.columns.iter().zip(row.iter()) {
+                                        if !val.is_empty() {
+                                            lines.push(format!("{col}: {}", pretty_if_json(val)));
+                                        }
+                                    }
+                                    Some((title, lines.join("\n")))
+                                });
+                                if let Some(item) = item {
+                                    preview.set(Some(item));
+                                }
+                            }
+                            "logs" => {
+                                let event = contents.with_untracked(|c| {
+                                    let row = c.as_ref()?.rows.get(row)?;
+                                    let time = row.first()?.clone();
+                                    let msg = row.get(1)?.clone();
+                                    Some((time, pretty_if_json(&msg)))
+                                });
+                                if let Some(event) = event {
+                                    preview.set(Some(event));
+                                }
+                            }
+                            _ => {}
+                        }
                     },
                     n,
                 ))
@@ -696,7 +773,7 @@ pub fn resource(ui: Ui) -> AnyElement {
         move || touched.get(),
         |c: &(usize, String, String, String, bool)| c.0,
         move |row, _| {
-            let (seq, time, operation, status, failed) = row.get_untracked();
+            let (seq, time, operation, _, _) = row.get_untracked();
             nsh_base::button()
                 .on_press(move || ui.show_call(seq))
                 .flex_row()
@@ -713,11 +790,11 @@ pub fn resource(ui: Ui) -> AnyElement {
                         .text_color(secondary_text()),
                 )
                 .child(text(operation).flex_1().text_size(body()))
-                .child(text(status).text_size(small()).text_color(if failed {
-                    red()
-                } else {
-                    secondary_text()
-                }))
+                .child(
+                    text(move || row.get().3)
+                        .text_size(small())
+                        .text_color(move || if row.get().4 { red() } else { secondary_text() }),
+                )
         },
     );
     scroll()
@@ -807,6 +884,19 @@ fn state(exists: bool, contents: Option<&Contents>) -> State {
         }
         Some(_) => State::Shown,
     }
+}
+
+/// Format JSON cleanly when a previewed message or item is valid JSON,
+/// leaving plain text untouched.
+fn pretty_if_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if matches!(trimmed.as_bytes().first(), Some(b'{' | b'['))
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Ok(pretty) = serde_json::to_string_pretty(&v)
+    {
+        return pretty;
+    }
+    raw.to_string()
 }
 
 #[cfg(test)]

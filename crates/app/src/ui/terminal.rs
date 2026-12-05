@@ -259,9 +259,10 @@ pub fn panel(ui: Ui) -> impl IntoElement {
                     if let TerminalEvent::Resize(cols, rows) = e
                         && *cols >= 10
                         && *rows >= 2
-                        && fresh.replace(false)
+                        && fresh.get()
                         && let Some(api) = term.api::<TerminalApi>()
                     {
+                        fresh.set(false);
                         // Without the questions programs asked the terminal
                         // (where is the cursor?): asked again now, their
                         // answers would reach the shell as typing.

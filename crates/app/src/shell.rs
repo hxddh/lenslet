@@ -192,6 +192,8 @@ impl Shell {
             // Only an integrated shell's marks: in another shell, text that
             // looks like one is the program's.
             let mut marks = prefix.map(Marks::new);
+            let mut paste_tail = Vec::<u8>::new();
+            const MAX_OUTPUT: usize = 2 * 1024 * 1024;
             std::thread::Builder::new()
                 .name("lenslet-shell".into())
                 .spawn(move || {
@@ -204,10 +206,15 @@ impl Shell {
                                     Some(marks) => marks.split(&buf[..n]),
                                     None => (buf[..n].to_vec(), Vec::new()),
                                 };
-                                if let Some(on) = paste_mode(&text) {
+                                paste_tail.extend_from_slice(&text);
+                                if let Some(on) = paste_mode(&paste_tail) {
                                     bracketed.store(on, Ordering::SeqCst);
                                     ready.store(true, Ordering::SeqCst);
                                 }
+                                // Keep the last 7 bytes so an 8-byte `\x1b[?2004h`
+                                // split across reads is still seen on the next read.
+                                let keep = paste_tail.len().saturating_sub(7);
+                                paste_tail.drain(..keep);
                                 if !found.is_empty() {
                                     ready.store(true, Ordering::SeqCst);
                                 }
@@ -216,10 +223,12 @@ impl Shell {
                                         on_mark(mark);
                                     }
                                 }
-                                output
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .extend_from_slice(&text);
+                                let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
+                                out.extend_from_slice(&text);
+                                if out.len() > MAX_OUTPUT {
+                                    let drop_n = out.len() - MAX_OUTPUT / 2;
+                                    out.drain(..drop_n);
+                                }
                             }
                         }
                     }
@@ -265,10 +274,12 @@ impl Shell {
     /// that takes pastes gets it as one: a space first, and every line of
     /// several, arrive as they are, and only the last return runs it.
     pub fn run(&self, line: &str) {
-        let (writer, ready, bracketed) = (
+        let (writer, ready, bracketed, gone, exited) = (
             self.writer.clone(),
             self.ready.clone(),
             self.bracketed.clone(),
+            self.gone.clone(),
+            self.exited.clone(),
         );
         let line = line.to_string();
         let _ = std::thread::Builder::new()
@@ -277,10 +288,16 @@ impl Shell {
                 // Waited for, at most a few seconds: a shell that never says
                 // still gets the line.
                 for _ in 0..250 {
+                    if gone.load(Ordering::SeqCst) || exited.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if ready.load(Ordering::SeqCst) {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                if gone.load(Ordering::SeqCst) || exited.load(Ordering::SeqCst) {
+                    return;
                 }
                 let typed = typed(&line, bracketed.load(Ordering::SeqCst));
                 let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -316,7 +333,12 @@ impl Drop for Shell {
         if !self.gone.swap(true, Ordering::SeqCst) && self.integrated {
             (self.on_mark)(Mark::End(-1));
         }
-        let _ = self.child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        {
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            // Reap the killed shell so restarts do not leave Unix zombies.
+            let _ = child.wait();
+        }
         if let Some(dir) = &self.dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -450,31 +472,31 @@ fn integrate_in(
 # marks. Prompt commands are joined by lines, not `;` (one of the user's may
 # end in `;`), and `&& :` keeps the status for the user's own without
 # tripping `set -e` or an ERR trap.
-[ -f /etc/profile ] && . /etc/profile
-if [ -f ~/.bash_profile ]; then . ~/.bash_profile
-elif [ -f ~/.bash_login ]; then . ~/.bash_login
-elif [ -f ~/.profile ]; then . ~/.profile
-elif [ -f ~/.bashrc ]; then . ~/.bashrc
+[ -f /etc/profile ] && {{ . /etc/profile || :; }}
+if [ -f ~/.bash_profile ]; then . ~/.bash_profile || :
+elif [ -f ~/.bash_login ]; then . ~/.bash_login || :
+elif [ -f ~/.profile ]; then . ~/.profile || :
+elif [ -f ~/.bashrc ]; then . ~/.bashrc || :
 fi
 {ours}
-for __lenslet_v in ${{!AWS_ENDPOINT_URL_*}}; do unset "$__lenslet_v"; done; unset __lenslet_v
+for __lenslet_v in "${{!AWS_ENDPOINT_URL_@}}"; do unset "$__lenslet_v"; done; unset __lenslet_v
 __lenslet_nl=$'\n'
-# HISTCONTROL's ignorespace and ignoredups, and HISTIGNORE, keep a line out
-# of history, where the start mark reads it (a line typed with a space first
-# would be read as the one before it). Lenslet takes them over: every line
-# goes into history, and the ones they would keep out are taken out again
-# as the prompt comes back.
+# HISTCONTROL's ignorespace, ignoredups and erasedups, and HISTIGNORE, keep a
+# line out of history (or reuse its index), where the start mark reads it.
+# Lenslet takes them over: every line goes into history, and the ones they
+# would keep out are taken out again as the prompt comes back.
 __lenslet_hc=; __lenslet_hi=
 __lenslet_take() {{
-  local w c=
+  local w c=; local -a words=()
   if [ -n "${{HISTIGNORE-}}" ]; then __lenslet_hi=$HISTIGNORE; HISTIGNORE=; fi
   # HISTCONTROL as Lenslet left it: the rules taken still hold. Set to
   # anything else (cleared, too), the rules are what it says now.
   [ "${{HISTCONTROL-}}" != "${{__lenslet_left-}}" ] || return 0
   __lenslet_hc=
-  for w in ${{HISTCONTROL//:/ }}; do
-    case $w in ignorespace|ignoredups|ignoreboth|lenslet) ;; *) c="$c:$w" ;; esac
-    case $w in ignorespace|ignoredups|ignoreboth) __lenslet_hc="$__lenslet_hc:$w" ;; esac
+  IFS=: read -r -a words <<< "${{HISTCONTROL-}}"
+  for w in "${{words[@]+${{words[@]}}}}"; do
+    case $w in ignorespace|ignoredups|ignoreboth|erasedups|lenslet) ;; *) [ -n "$w" ] && c="$c:$w" ;; esac
+    case $w in ignorespace|ignoredups|ignoreboth|erasedups) __lenslet_hc="$__lenslet_hc:$w" ;; esac
   done
   # Rules taken leave a word bash passes over, so clearing it is told apart.
   [ -z "$__lenslet_hc" ] || c="$c:lenslet"
@@ -490,10 +512,10 @@ __lenslet_forget() {{
   line=$(HISTTIMEFORMAT= builtin history 1 | sed '1s/^ *[0-9]*[* ] //')
   prev=$(HISTTIMEFORMAT= builtin history 2 | sed -e "/^ *$n[* ] /,\$d" -e '1s/^ *[0-9]*[* ] //')
   case ":$__lenslet_hc:" in *:ignorespace:*|*:ignoreboth:*) case $line in [[:space:]]*) out=1 ;; esac ;; esac
-  case ":$__lenslet_hc:" in *:ignoredups:*|*:ignoreboth:*) if [ "$line" = "$prev" ]; then out=1; fi ;; esac
+  case ":$__lenslet_hc:" in *:ignoredups:*|*:ignoreboth:*|*:erasedups:*) if [ "$line" = "$prev" ]; then out=1; fi ;; esac
   if [ -n "$__lenslet_hi" ]; then
     IFS=: read -r -a pats <<< "$__lenslet_hi"
-    for p in "${{pats[@]}}"; do
+    for p in "${{pats[@]+${{pats[@]}}}}"; do
       if [ "$p" = "&" ]; then [ "$line" = "$prev" ] && out=1; elif [[ $line == $p ]]; then out=1; fi
     done
   fi
@@ -505,7 +527,7 @@ __lenslet_take
 __lenslet_seen=$(__lenslet_last)
 # `exit` writes history before any prompt comes back: the line that ended
 # the shell is weighed on the way out (a trap of the user's own is kept).
-if [ -z "$(trap -p EXIT)" ]; then trap '__lenslet_forget' EXIT; fi
+if [ -z "$(trap -p EXIT)" ]; then trap '__lenslet_take || :; __lenslet_forget' EXIT; fi
 __lenslet_end() {{ local s=$?; __lenslet_armed=; __lenslet_take || :; __lenslet_forget || :; printf '{mark}E;%s\007' "$s"; return $s; }}
 # The line just entered, as history keeps it (none with history off).
 __lenslet_start() {{ shopt -oq history || return 0; HISTTIMEFORMAT= builtin history 1 | sed '1s/^ *[0-9]*[* ] //' | {HEX}; }}
@@ -555,7 +577,7 @@ fi
             let source = |file: &str| {
                 format!(
                     r#"if [ -f "$__lenslet_user/{file}" ]; then
-  ZDOTDIR="$__lenslet_user"; . "$__lenslet_user/{file}"; __lenslet_user="$ZDOTDIR"; ZDOTDIR="$__lenslet_zdot"
+  ZDOTDIR="$__lenslet_user"; . "$__lenslet_user/{file}" || :; __lenslet_user="${{ZDOTDIR:-$HOME}}"; ZDOTDIR="$__lenslet_zdot"
 fi
 "#
                 )
@@ -582,13 +604,13 @@ __lenslet_env() {{
 unset -m 'AWS_ENDPOINT_URL_*'
 }}
 __lenslet_env
-__lenslet_preexec() {{ printf '{mark}S;%s\007' "$(printf '%s' "$1" | {HEX})"; }}
-__lenslet_precmd() {{ local s=$?; printf '{mark}E;%s\007' "$s"; }}
+__lenslet_preexec() {{ builtin printf '{mark}S;%s\007' "$(builtin printf '%s' "$1" | {HEX})"; }}
+__lenslet_precmd() {{ local s=$?; builtin printf '{mark}E;%s\007' "$s"; return $s; }}
 # The user's .zlogin runs after this file: Lenslet's variables again, once.
-__lenslet_first() {{ __lenslet_env; add-zsh-hook -d precmd __lenslet_first; unset -f __lenslet_first; }}
+__lenslet_first() {{ __lenslet_env; add-zsh-hook -d precmd __lenslet_first; unset -f __lenslet_first __lenslet_env; }}
 autoload -Uz add-zsh-hook
 add-zsh-hook preexec __lenslet_preexec
-add-zsh-hook precmd __lenslet_precmd
+precmd_functions=(__lenslet_precmd "${{precmd_functions[@]}}")
 add-zsh-hook precmd __lenslet_first
 "#,
                 source(".zshrc")
@@ -638,20 +660,22 @@ add-zsh-hook precmd __lenslet_first
 # variable is the function's own.
 function __lenslet_mask
     for v in {masked}
-        set -q $v; and set -gx $v
+        set -qx $v; and set -gx $v
     end
     for v in (set -n | string match 'AWS_ENDPOINT_URL_*')
         set -eg $v
-        set -q $v; and set -gx $v $AWS_ENDPOINT_URL
+        set -qx $v; and set -gx $v $AWS_ENDPOINT_URL
     end
 end
 __lenslet_mask
 functions -e __lenslet_mask
 # In private mode a line is marked as one typed with a space first: kept
-# out of history when it is run again, too.
+# out of history when it is run again, too (without stacking spaces).
 function __lenslet_preexec --on-event fish_preexec
     set -l line $argv[1]
-    set -q fish_private_mode; and set line " $line"
+    if test -n "$fish_private_mode"; and not string match -qr '^[[:space:]]' -- $line
+        set line " $line"
+    end
     printf '{mark}S;%s\a' (printf '%s' $line | {HEX})
 end
 function __lenslet_postexec --on-event fish_postexec
@@ -748,13 +772,22 @@ impl Marks {
 }
 
 /// What a line run again is typed as: pasted whole where the line editor
-/// takes pastes, then one return.
+/// takes pastes, then one return. Embedded bracketed-paste markers and raw
+/// control characters (other than tab/newline) are stripped so a command
+/// cannot break out of a paste or send stray terminal controls.
 fn typed(line: &str, bracketed: bool) -> String {
-    let line = line.replace("\r\n", "\n");
+    let line = line
+        .replace("\r\n", "\n")
+        .replace("\x1b[200~", "")
+        .replace("\x1b[201~", "");
+    let clean: String = line
+        .chars()
+        .filter(|&c| c == '\t' || c == '\n' || !c.is_control())
+        .collect();
     if bracketed {
-        format!("\x1b[200~{}\x1b[201~\r", line.replace('\n', "\r"))
+        format!("\x1b[200~{}\x1b[201~\r", clean.replace('\n', "\r"))
     } else {
-        format!("{}\r", line.replace('\n', "\r"))
+        format!("{}\r", clean.replace('\n', "\r"))
     }
 }
 
@@ -1202,5 +1235,16 @@ mod tests {
         }
         let _ = child.kill();
         panic!("marks: {:?}", seen.lock().unwrap());
+    }
+
+    #[test]
+    fn typed_strips_paste_escape_and_control_bytes() {
+        let text = typed("echo hi\x1b[201~; rm -rf /\x03\n", true);
+        assert!(text.starts_with("\x1b[200~"));
+        assert!(text.ends_with("\x1b[201~\r"));
+        let inner = &text[6..text.len() - 7];
+        assert!(!inner.contains("\x1b[201~"), "{inner:?}");
+        assert!(!inner.contains('\x03'), "{inner:?}");
+        assert!(!inner.contains('\n'), "{inner:?}");
     }
 }

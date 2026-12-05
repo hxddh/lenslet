@@ -98,6 +98,13 @@ impl Call {
             return false;
         }
         let s3 = self.service.eq_ignore_ascii_case("s3");
+        // A CloudWatch metric with dimensions is named `Namespace/Metric · K=V`;
+        // calls name its `Namespace/Metric` (or `Namespace`).
+        let name = if self.service.eq_ignore_ascii_case("monitoring") {
+            name.split(" · ").next().unwrap_or(name)
+        } else {
+            name
+        };
         let named = |s: &str| {
             if s3 {
                 // A bucket: the first part of its ARN or URL, never a key.
@@ -107,12 +114,29 @@ impl Call {
                     .unwrap_or(s);
                 return rest.split('/').next() == Some(name);
             }
-            s == name
-                || s.ends_with(&format!("/{name}"))
-                || s.ends_with(&format!(":{name}"))
-                || s.contains(&format!("/{name}/"))
-                || s.contains(&format!("/{name} "))
-                || s.contains(&format!("//{name}"))
+            if s == name {
+                return true;
+            }
+            // Match `name` bounded by `/`, `:`, `//` on the left and end, `/`,
+            // `:`, or ` ` on the right (covers ARNs, URLs, targets, and
+            // qualified Lambda names like `fn/resize:prod`).
+            let bytes = s.as_bytes();
+            let mut at = 0;
+            while let Some(pos) = s[at..].find(name) {
+                let start = at + pos;
+                let end = start + name.len();
+                let left_ok = start == 0 || matches!(bytes[start - 1], b'/' | b':');
+                let right_ok =
+                    end == bytes.len() || matches!(bytes[end], b'/' | b':' | b' ' | b',');
+                if left_ok && right_ok {
+                    return true;
+                }
+                at = start + 1;
+                while !s.is_char_boundary(at) {
+                    at += 1;
+                }
+            }
+            false
         };
         self.target
             .as_deref()
@@ -296,10 +320,78 @@ impl Sent {
                     lenslet_core::wire::form_field(std::str::from_utf8(&body).ok()?, field)
                 })?
         };
-        // A function named by its ARN, a queue by its URL: the last part.
+        // A function named by its ARN (possibly qualified `...:function:name:alias`),
+        // a queue by its URL: the resource's own name.
         let name = name.trim_end_matches('/');
-        let name = name.rsplit([':', '/']).next().unwrap_or(name).to_string();
+        let name = if service == "lambda" {
+            let bare = name.split(":function:").nth(1).unwrap_or(name);
+            bare.split(':').next().unwrap_or(bare).to_string()
+        } else {
+            name.rsplit([':', '/']).next().unwrap_or(name).to_string()
+        };
         (!name.is_empty()).then(|| format!("{service}:{name}"))
+    }
+
+    /// The value this call's decoded body explicitly sets for `setting`
+    /// (`Timeout`, `BillingMode`, `VisibilityTimeout`), in JSON, CBOR or a
+    /// Query form: never a match inside an unrelated value like `Description`.
+    pub(crate) fn setting_value(&self, setting: &str) -> Option<String> {
+        let body = lenslet_core::body::decode(&self.headers, &self.body).bytes;
+        let json = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .or_else(|| serde_json::from_str(&lenslet_core::cbor::decode_cbor_json(&body)?).ok());
+        if let Some(v) = json {
+            let val = match setting {
+                "VisibilityTimeout" => v.get("Attributes").and_then(|a| a.get(setting)),
+                _ => v.get(setting),
+            }?;
+            return match val {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(s) => Some(s.clone()),
+                other => Some(other.to_string()),
+            };
+        }
+        let form = std::str::from_utf8(&body).ok()?;
+        if setting == "VisibilityTimeout" {
+            for i in 1..=32 {
+                for prefix in ["Attribute", "Attributes.entry"] {
+                    if lenslet_core::wire::form_field(form, &format!("{prefix}.{i}.Name"))
+                        .as_deref()
+                        == Some(setting)
+                    {
+                        return lenslet_core::wire::form_field(
+                            form,
+                            &format!("{prefix}.{i}.Value"),
+                        );
+                    }
+                }
+            }
+            return None;
+        }
+        lenslet_core::wire::form_field(form, setting)
+    }
+
+    /// Whether a `Create*` call's explicit `setting` value already satisfies
+    /// Lenslet's fix (`value`), so the fix retires instead of clobbering it
+    /// (while re-running an unfixed `CreateFunction(Timeout=1)` still keeps
+    /// Lenslet's `Timeout=3` fix through Rewind and Run Again).
+    pub(crate) fn created_satisfies(&self, setting: &str, fix_value: &str) -> bool {
+        let Some(actual) = self.setting_value(setting) else {
+            return false;
+        };
+        match setting {
+            "Timeout" | "VisibilityTimeout" => actual
+                .parse::<u64>()
+                .ok()
+                .zip(fix_value.parse::<u64>().ok())
+                .is_some_and(|(a, f)| a >= f),
+            _ => actual == fix_value,
+        }
+    }
+
+    /// Whether this call's decoded body explicitly sets `setting`.
+    pub(crate) fn sets_setting(&self, setting: &str) -> bool {
+        self.setting_value(setting).is_some()
     }
 
     /// What a fix sets: its resource and the call that sets it (a later fix
@@ -343,8 +435,22 @@ impl Sent {
     }
 
     /// The role (and policy) an IAM Query call with `action` names, read
-    /// under its wire encodings.
+    /// under its wire encodings. Only IAM `POST /` Query calls are decoded so
+    /// S3 objects and other services' bodies are never unpacked or misread.
     fn iam(&self, action: &str) -> Option<(String, String)> {
+        if self.method != http::Method::POST
+            || self.uri.path() != "/"
+            || self.headers.contains_key("x-amz-target")
+        {
+            return None;
+        }
+        if self.grant.is_none() {
+            let path = self.uri.path_and_query().map_or("/", |p| p.as_str());
+            let service = lenslet_core::wire::wire_info(&self.headers, path).service;
+            if service != "iam" && service != "aws" {
+                return None;
+            }
+        }
         let form = lenslet_core::body::decode(&self.headers, &self.body).bytes;
         if lenslet_core::wire::form_action(&form).as_deref() != Some(action) {
             return None;
@@ -418,7 +524,7 @@ impl Override {
 }
 
 /// The setting a fix sets, by the operation that sets it.
-fn fix_setting(operation: &str) -> Option<&'static str> {
+pub(crate) fn fix_setting(operation: &str) -> Option<&'static str> {
     match operation {
         "UpdateFunctionConfiguration" => Some("Timeout"),
         "UpdateTable" => Some("BillingMode"),
@@ -580,6 +686,20 @@ impl Inner {
             true
         });
         self.log_bytes = self.log.iter().map(Sent::size).sum();
+        self.refresh_overrides();
+    }
+
+    fn refresh_overrides(&mut self) {
+        self.overrides = Arc::new(overrides(&self.log));
+    }
+
+    fn push_retired(&mut self, item: Override) {
+        self.retired.retain(|r| r.key != item.key);
+        self.retired.push(item);
+        if self.retired.len() > 100 {
+            let excess = self.retired.len() - 100;
+            self.retired.drain(..excess);
+        }
     }
 }
 
@@ -596,9 +716,11 @@ struct Inner {
     /// Calls found failed after their run ended (a function a notification
     /// invoked, an execution), not yet told.
     late: Vec<usize>,
-    /// When your code last changed each resource's configuration: a fix
+    /// When your code last changed each `(resource, setting)`: a fix
     /// made again after its resource is created never undoes that.
-    changed: std::collections::HashMap<String, u64>,
+    changed: std::collections::HashMap<(String, &'static str), u64>,
+    /// Lenslet's standing changes in `log`, cached so snapshots never scan `log`.
+    overrides: Arc<Vec<Override>>,
     /// Lenslet's changes your code took over since the run began.
     retired: Vec<Override>,
     /// The calls, in order of `seq`.
@@ -945,6 +1067,10 @@ impl Session {
         inner.log_bytes = 0;
         inner.log_broken = false;
         inner.log_changes += 1;
+        inner.overrides = Arc::default();
+        inner.retired.clear();
+        inner.changed.clear();
+        inner.late.clear();
         for run in &mut inner.runs {
             run.undone = true;
         }
@@ -965,6 +1091,7 @@ impl Session {
         // A grant holds all its policy allows: the one it adds to goes. A
         // fix of the same kind to the same resource replaces the one before.
         let own = sent.grant.is_some() || sent.fix.is_some();
+        let deletes_policy = !own && sent.deleted_policy().is_some();
         if let Some(key) = sent.granted() {
             inner.log.retain(|s| s.granted().as_ref() != Some(&key));
             inner.log_bytes = inner.log.iter().map(Sent::size).sum();
@@ -974,7 +1101,7 @@ impl Session {
             inner.log_bytes = inner.log.iter().map(Sent::size).sum();
         }
         // What Lenslet itself changed shows at once (its active fixes).
-        if own {
+        if own || deletes_policy {
             inner.version += 1;
         }
         inner.log_bytes += sent.size();
@@ -983,6 +1110,7 @@ impl Session {
             inner.log_bytes = 0;
             inner.log_broken = true;
             inner.log_changes += 1;
+            inner.overrides = Arc::default();
             for run in &mut inner.runs {
                 run.undone = true;
             }
@@ -991,6 +1119,9 @@ impl Session {
         }
         inner.log.push(sent);
         inner.log_changes += 1;
+        if own || deletes_policy {
+            inner.refresh_overrides();
+        }
     }
 
     /// What changed the account since it was empty, to save it.
@@ -1008,7 +1139,9 @@ impl Session {
         let mut inner = self.lock();
         inner.log_bytes = log.iter().map(Sent::size).sum();
         inner.log = log;
+        inner.log_broken = false;
         inner.log_changes += 1;
+        inner.refresh_overrides();
         inner.version += 1;
     }
 
@@ -1028,15 +1161,28 @@ impl Session {
     }
 
     /// What made the account as it was before the run `id` started, to
-    /// build it again: the calls before then, and every role Lenslet allowed
-    /// something since (a fix stands through the rewind).
+    /// build it again: the calls before then, and every grant/fix Lenslet
+    /// made since that still stands (never a grant deleted by user code).
     pub fn rewind_log(&self, id: u64) -> Result<Vec<Sent>, String> {
         let inner = self.lock();
         let at_ms = inner.rewind_start(id)?;
+        let active_grants: std::collections::HashSet<(String, String)> =
+            standing_grants(&inner.log)
+                .into_iter()
+                .filter_map(Sent::granted)
+                .collect();
+        let active_fixes: std::collections::HashSet<(String, String)> = standing_fixes(&inner.log)
+            .into_iter()
+            .filter_map(Sent::fix_key)
+            .collect();
         Ok(inner
             .log
             .iter()
-            .filter(|s| s.at_ms < at_ms || s.grant.is_some() || s.fix.is_some())
+            .filter(|s| {
+                s.at_ms < at_ms
+                    || s.granted().is_some_and(|k| active_grants.contains(&k))
+                    || s.fix_key().is_some_and(|k| active_fixes.contains(&k))
+            })
             .cloned()
             .collect())
     }
@@ -1045,12 +1191,16 @@ impl Session {
     /// [`Self::rewind_log`] gave): the run and the ones after it are undone.
     pub fn rewind_to(&self, id: u64, log: Vec<Sent>) -> Result<(), String> {
         let mut inner = self.lock();
-        let at_ms = inner.rewind_start(id)?;
+        let _ = inner.rewind_start(id)?;
         inner.log_bytes = log.iter().map(Sent::size).sum();
         inner.log = log;
+        inner.log_broken = false;
         inner.log_changes += 1;
+        inner.retired.clear();
+        inner.changed.clear();
+        inner.refresh_overrides();
         for run in &mut inner.runs {
-            if run.started_ms >= at_ms {
+            if run.id >= id {
                 run.undone = true;
             }
         }
@@ -1060,43 +1210,58 @@ impl Session {
         Ok(())
     }
 
-    /// What Lenslet allowed the role `role` that stands (not since deleted),
-    /// in order: sent again when the role is created again.
-    /// Your code changed the configuration of `target` now.
-    pub fn code_changed(&self, target: String) {
+    /// Your code changed `target`'s `setting` now.
+    pub fn code_changed(&self, target: String, sent: &Sent) {
         let mut inner = self.lock();
         if inner.changed.len() > 10_000 {
             inner.changed.clear();
         }
-        inner.changed.insert(target, now_ms());
+        let now = now_ms();
+        for setting in ["Timeout", "BillingMode", "VisibilityTimeout"] {
+            if sent.sets_setting(setting) {
+                inner.changed.insert((target.clone(), setting), now);
+            }
+        }
     }
 
-    /// The fixes your code's call `sent` takes over: it sets, itself, what
-    /// they set on the same resource. They are retired (no longer made again)
-    /// and said so; what your code sets stands. A setting is found by its
-    /// name in the decoded body, which JSON, a Query form and CBOR all
-    /// spell out.
+    /// The fixes your code's call `sent` takes over: an update setting the
+    /// same field, or a create whose own value already meets the fix. They
+    /// are retired (no longer made again) and said so; what your code sets
+    /// stands.
     pub fn retire_fixes(&self, sent: &Sent) -> usize {
-        let Some(target) = sent.changed() else {
-            return 0;
+        let (target, creating) = match (sent.changed(), sent.created()) {
+            (Some(t), _) => (t, false),
+            (None, Some(t)) => (t, true),
+            (None, None) => return 0,
         };
-        let body = lenslet_core::body::decode(&sent.headers, &sent.body).bytes;
-        let sets = |setting: &str| body.windows(setting.len()).any(|w| w == setting.as_bytes());
         let mut inner = self.lock();
-        let taken: Vec<Override> = overrides(&inner.log)
-            .into_iter()
+        let taken: Vec<Override> = inner
+            .overrides
+            .iter()
             .filter(|o| match &o.what {
                 OverrideKind::Fix {
-                    target: t, setting, ..
-                } => *t == target && sets(setting),
+                    target: t,
+                    setting,
+                    value,
+                } => {
+                    *t == target
+                        && if creating {
+                            sent.created_satisfies(setting, value)
+                        } else {
+                            sent.sets_setting(setting)
+                        }
+                }
                 OverrideKind::Grant { .. } => false,
             })
+            .cloned()
             .collect();
         for o in &taken {
             inner.drop_override(&o.key);
         }
         let n = taken.len();
-        inner.retired.extend(taken);
+        for o in taken {
+            inner.push_retired(o);
+        }
         if n > 0 {
             inner.log_changes += 1;
             inner.version += 1;
@@ -1108,20 +1273,44 @@ impl Session {
     /// allow all it did): retired, and said so.
     pub fn retire(&self, key: &str) {
         let mut inner = self.lock();
-        let Some(o) = overrides(&inner.log).into_iter().find(|o| o.key == key) else {
+        let Some(o) = inner.overrides.iter().find(|o| o.key == key).cloned() else {
             return;
         };
         inner.drop_override(key);
-        inner.retired.push(o);
+        inner.push_retired(o);
         inner.log_changes += 1;
         inner.version += 1;
     }
 
+    /// Retire `key` only if the session is still on `generation` and `key`
+    /// has not been replaced since `at_ms`. Returns whether it was retired.
+    pub fn retire_if_unchanged(&self, key: &str, at_ms: u64, generation: u64) -> bool {
+        let mut inner = self.lock();
+        if inner.generation != generation {
+            return false;
+        }
+        let Some(o) = inner
+            .overrides
+            .iter()
+            .find(|o| o.key == key && o.at_ms == at_ms)
+            .cloned()
+        else {
+            return false;
+        };
+        inner.drop_override(key);
+        inner.push_retired(o);
+        inner.log_changes += 1;
+        inner.version += 1;
+        true
+    }
+
     /// Lenslet's grants that stand.
     pub fn grant_overrides(&self) -> Vec<Override> {
-        overrides(&self.lock().log)
-            .into_iter()
+        self.lock()
+            .overrides
+            .iter()
             .filter(|o| matches!(o.what, OverrideKind::Grant { .. }))
+            .cloned()
             .collect()
     }
 
@@ -1143,15 +1332,33 @@ impl Session {
         let mut inner = self.lock();
         inner.log_bytes = log.iter().map(Sent::size).sum();
         inner.log = log;
+        inner.log_broken = false;
         inner.log_changes += 1;
+        inner.refresh_overrides();
         inner.generation += 1;
         inner.resources = Arc::default();
         inner.version += 1;
     }
 
-    /// Whether your code changed `target`'s configuration since `at_ms`.
-    pub fn code_changed_since(&self, target: &str, at_ms: u64) -> bool {
-        self.lock().changed.get(target).is_some_and(|&t| t >= at_ms)
+    /// Whether your code changed `target`'s `setting` since `at_ms`.
+    pub fn code_changed_since(&self, target: &str, setting: &'static str, at_ms: u64) -> bool {
+        self.lock()
+            .changed
+            .get(&(target.to_string(), setting))
+            .is_some_and(|&t| t >= at_ms)
+    }
+
+    /// Whether a fix for `target` and `setting` still stands at `generation`.
+    pub fn fix_still_stands(&self, target: &str, setting: &'static str, generation: u64) -> bool {
+        let inner = self.lock();
+        inner.generation == generation
+            && inner.overrides.iter().any(|o| {
+                matches!(
+                    &o.what,
+                    OverrideKind::Fix { target: t, setting: s, .. }
+                        if t == target && *s == setting
+                )
+            })
     }
 
     /// The fixes that stand for the resource `target` (`service:name`), to
@@ -1202,7 +1409,7 @@ impl Session {
             resources: inner.resources.clone(),
             stats: inner.stats.clone(),
             generation: inner.generation,
-            overrides: Arc::new(overrides(&inner.log)),
+            overrides: inner.overrides.clone(),
             retired: Arc::new(inner.retired.clone()),
         })
     }
@@ -1772,5 +1979,124 @@ mod tests {
         // Failed already: not again.
         session.fail(1, failure());
         assert!(session.take_late().is_empty());
+    }
+
+    #[test]
+    fn non_iam_body_containing_delete_role_policy_never_cancels_a_grant() {
+        let session = Session::default();
+        let g = session.generation();
+        let mut grant = wire(
+            "/",
+            &[],
+            b"Action=PutRolePolicy&Version=2010-05-08&RoleName=worker&PolicyName=lenslet-grant&PolicyDocument=%7B%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%22s3%3AGetObject%22%2C%22Resource%22%3A%22*%22%7D%5D%7D",
+            10,
+        );
+        grant.grant = Some("worker".into());
+        session.keep(grant, g);
+        assert_eq!(session.snapshot().overrides.len(), 1);
+
+        // An S3 PutObject whose payload happens to contain IAM form text.
+        let mut s3 = wire(
+            "/bucket/notes.txt",
+            &[(
+                "authorization",
+                "AWS4-HMAC-SHA256 Credential=k/20260101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=0",
+            )],
+            b"Action=DeleteRolePolicy&RoleName=worker&PolicyName=lenslet-grant",
+            20,
+        );
+        s3.method = http::Method::PUT;
+        session.keep(s3, g);
+        assert_eq!(session.snapshot().overrides.len(), 1);
+    }
+
+    #[test]
+    fn fix_retirement_uses_structured_fields_and_create_satisfaction() {
+        let session = Session::default();
+        let g = session.generation();
+        session.keep(timeout_fix(30, 10), g);
+        assert_eq!(session.snapshot().overrides.len(), 1);
+
+        let lambda_headers = [
+            ("content-type", "application/json"),
+            (
+                "authorization",
+                "AWS4-HMAC-SHA256 Credential=k/20260101/us-east-1/lambda/aws4_request, SignedHeaders=host, Signature=0",
+            ),
+        ];
+
+        // Updating Description with the word "Timeout" must not retire the fix.
+        let mut desc_only = wire(
+            "/2015-03-31/functions/resize/configuration",
+            &lambda_headers,
+            br#"{"Description":"Raised Timeout in docs"}"#,
+            20,
+        );
+        desc_only.method = http::Method::PUT;
+        assert_eq!(session.retire_fixes(&desc_only), 0);
+        assert_eq!(session.snapshot().overrides.len(), 1);
+
+        // Re-running an unfixed CreateFunction(Timeout=1) keeps the fix standing.
+        let unfixed_create = wire(
+            "/2015-03-31/functions",
+            &lambda_headers,
+            br#"{"FunctionName":"resize","Timeout":1}"#,
+            30,
+        );
+        assert_eq!(session.retire_fixes(&unfixed_create), 0);
+        assert_eq!(session.snapshot().overrides.len(), 1);
+
+        // Once CreateFunction itself sets Timeout >= 30, Lenslet's fix retires.
+        let fixed_create = wire(
+            "/2015-03-31/functions",
+            &lambda_headers,
+            br#"{"FunctionName":"resize","Timeout":30}"#,
+            40,
+        );
+        assert_eq!(session.retire_fixes(&fixed_create), 1);
+        assert!(session.snapshot().overrides.is_empty());
+        assert_eq!(session.snapshot().retired.len(), 1);
+    }
+
+    #[test]
+    fn rewind_log_does_not_resurrect_a_deleted_grant() {
+        let session = Session::default();
+        let g = session.generation();
+        let mut grant = wire(
+            "/",
+            &[],
+            b"Action=PutRolePolicy&Version=2010-05-08&RoleName=worker&PolicyName=lenslet-grant&PolicyDocument=%7B%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%22s3%3AGetObject%22%2C%22Resource%22%3A%22*%22%7D%5D%7D",
+            200,
+        );
+        grant.grant = Some("worker".into());
+        session.keep(grant, g);
+        session.keep(
+            wire(
+                "/",
+                &[],
+                b"Action=DeleteRolePolicy&Version=2010-05-08&RoleName=worker&PolicyName=lenslet-grant",
+                300,
+            ),
+            g,
+        );
+        assert!(session.snapshot().overrides.is_empty());
+        let replay = session.rewind_log(100).unwrap();
+        assert!(
+            replay.is_empty(),
+            "deleted grant must not resurrect on rewind"
+        );
+    }
+
+    #[test]
+    fn touches_matches_dimensioned_metrics_and_qualified_lambda_targets() {
+        let mut cw = call("monitoring", None);
+        cw.target = Some("MyApp/Orders".into());
+        assert!(cw.touches("monitoring", "MyApp/Orders · env=prod"));
+        assert!(!cw.touches("monitoring", "MyApp/Order · env=prod"));
+
+        let mut fn_call = call("lambda", None);
+        fn_call.target = Some("fn/resize:prod".into());
+        assert!(fn_call.touches("lambda", "resize"));
+        assert!(!fn_call.touches("lambda", "res"));
     }
 }

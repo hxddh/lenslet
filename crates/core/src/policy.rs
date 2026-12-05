@@ -106,7 +106,13 @@ pub fn allowed(document: &str) -> Vec<Access> {
     };
     statements
         .iter()
-        .filter(|s| s["Effect"] == "Allow")
+        .filter(|s| {
+            s["Effect"] == "Allow"
+                && !s
+                    .get("Condition")
+                    .and_then(Value::as_object)
+                    .is_some_and(|c| !c.is_empty())
+        })
         .flat_map(|s| {
             let resources = list(&s["Resource"]);
             list(&s["Action"]).into_iter().flat_map(move |action| {
@@ -215,6 +221,12 @@ mod tests {
         assert_eq!(again, both);
         assert!(
             allowed(r#"{"Statement":{"Effect":"Deny","Action":"*","Resource":"*"}}"#).is_empty()
+        );
+        assert!(
+            allowed(
+                r#"{"Statement":{"Effect":"Allow","Action":"s3:GetObject","Resource":"*","Condition":{"StringEquals":{"aws:PrincipalTag/env":"prod"}}}}"#
+            )
+            .is_empty()
         );
         assert!(allowed("not json").is_empty());
     }

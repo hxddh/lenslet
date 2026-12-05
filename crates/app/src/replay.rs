@@ -445,11 +445,12 @@ async fn send_again(
         }
         if let Some(key) = sent.granted() {
             standing.retain(|(k, _)| *k != key);
+            let rewritten = issued.apply(sent);
             if roles.contains(&key.0) {
-                let _ = send_one(emulator, rebuild, sent).await;
+                let _ = send_one(emulator, rebuild, &rewritten).await;
             }
             standing.push((key, sent));
-            history.push(sent.clone());
+            history.push(rewritten.into_owned());
             continue;
         }
         // Not the session's pace (the time the code's author took between
@@ -488,16 +489,35 @@ async fn send_again(
         }
         history.push(kept);
         if let Some(target) = sent.created() {
+            // If the code's own create call already satisfies a standing fix,
+            // do not overwrite it with Lenslet's old fix.
+            fixes.retain(|((t, op), fix)| {
+                if *t != target {
+                    return true;
+                }
+                let Some(setting) = crate::session::fix_setting(op) else {
+                    return true;
+                };
+                let Some(val) = fix.setting_value(setting) else {
+                    return true;
+                };
+                !sent.created_satisfies(setting, &val)
+            });
             for (_, fix) in fixes.iter().filter(|((t, _), _)| *t == target) {
                 when_ready(emulator, &issued.apply(fix)).await;
             }
             made.insert(target);
+        } else if let Some(target) = sent.changed() {
+            fixes.retain(|((t, op), _)| {
+                *t != target
+                    || !crate::session::fix_setting(op).is_some_and(|s| sent.sets_setting(s))
+            });
         } else if let Some(target) = sent.deleted() {
             made.remove(&target);
         }
         if let Some(role) = sent.created_role() {
             for (_, grant) in standing.iter().filter(|((r, _), _)| *r == role) {
-                let _ = send_one(emulator, rebuild, grant).await;
+                let _ = send_one(emulator, rebuild, &issued.apply(grant)).await;
             }
             roles.insert(role);
         } else if let Some(role) = sent.deleted_role() {
@@ -533,8 +553,21 @@ fn bucket_configuration(uri: &http::Uri) -> bool {
 /// Make a fix to a resource just created: it can be busy a moment (a table
 /// being created, a function pending), so the fix waits for it, a while.
 pub async fn when_ready(emulator: &Emulator, fix: &Sent) {
+    when_ready_while(emulator, fix, || true).await;
+}
+
+/// [`when_ready`], stopping early as soon as `keep_going` returns `false`
+/// (your code changed the setting meanwhile, or the account was replaced).
+pub async fn when_ready_while(
+    emulator: &Emulator,
+    fix: &Sent,
+    mut keep_going: impl FnMut() -> bool,
+) {
     let started = std::time::Instant::now();
     loop {
+        if !keep_going() {
+            return;
+        }
         let response = emulator.handle(fix.request()).await;
         let status = response.status().as_u16();
         if status < 400 || started.elapsed() > READY_WAIT {
@@ -825,5 +858,39 @@ mod tests {
             Some(NEW)
         );
         assert_eq!(swapped.body, sent.body);
+    }
+
+    #[test]
+    fn rewrites_made_up_ids_inside_standing_grants() {
+        let issued = Issued(vec![(
+            "us-east-1_oldPool".into(),
+            "us-east-1_newPool".into(),
+        )]);
+        let doc = encode(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"cognito-idp:AdminGetUser","Resource":"arn:aws:cognito-idp:us-east-1:000000000000:userpool/us-east-1_oldPool"}]}"#,
+        );
+        let mut sent = request(
+            &[
+                ("authorization", &scope("iam")),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            "/",
+            format!(
+                "Action=PutRolePolicy&Version=2010-05-08&RoleName=worker&PolicyName=lenslet-grant&PolicyDocument={doc}"
+            )
+            .into_bytes(),
+        );
+        sent.grant = Some("worker".into());
+        let swapped = issued.apply(&sent);
+        let body = std::str::from_utf8(&swapped.body).unwrap();
+        let rewritten_doc = lenslet_core::wire::form_field(body, "PolicyDocument").unwrap();
+        assert!(
+            rewritten_doc.contains("us-east-1_newPool"),
+            "{rewritten_doc}"
+        );
+        assert!(
+            !rewritten_doc.contains("us-east-1_oldPool"),
+            "{rewritten_doc}"
+        );
     }
 }

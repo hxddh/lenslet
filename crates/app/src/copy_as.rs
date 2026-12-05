@@ -90,7 +90,7 @@ fn input(call: &Call) -> Option<Input> {
     match call.service.as_str() {
         "s3" => s3_input(call),
         "lambda" => lambda_input(call),
-        _ if query_protocol(call) => Some(Input::of(form_input(&call.request.body))),
+        _ if query_protocol(call) => Some(Input::of(form_input(&call.service, &call.request.body))),
         _ => None,
     }
 }
@@ -98,15 +98,15 @@ fn input(call: &Call) -> Option<Input> {
 /// A Query form as the input it encodes: `Tags.member.1.Key=k` is
 /// `{"Tags": [{"Key": "k"}]}`, `Attributes.entry.1.key=a&…value=b` is
 /// `{"Attributes": {"a": "b"}}`.
-fn form_input(body: &str) -> Map<String, Value> {
+fn form_input(service: &str, body: &str) -> Map<String, Value> {
     #[derive(Default)]
     struct Node {
         leaf: Option<String>,
         children: std::collections::BTreeMap<String, Node>,
     }
-    fn value(name: &str, node: Node) -> Value {
+    fn value(service: &str, parent: &str, name: &str, node: Node) -> Value {
         if node.children.is_empty() {
-            return scalar(name, node.leaf.unwrap_or_default());
+            return scalar_in(service, parent, name, node.leaf.unwrap_or_default());
         }
         let mut children = node.children;
         // `member` wraps a list's items, `entry` a map's.
@@ -119,12 +119,12 @@ fn form_input(body: &str) -> Map<String, Value> {
                 wrapper = Some(kind);
             }
         }
-        let numbered = children.keys().all(|k| k.parse::<u32>().is_ok());
+        let numbered = !children.is_empty() && children.keys().all(|k| k.parse::<u32>().is_ok());
         if !numbered {
             return Value::Object(
                 children
                     .into_iter()
-                    .map(|(k, v)| (k.clone(), value(&k, v)))
+                    .map(|(k, v)| (k.clone(), value(service, name, &k, v)))
                     .collect(),
             );
         }
@@ -137,7 +137,7 @@ fn form_input(body: &str) -> Map<String, Value> {
         // `Name`/`Value` pairs (SQS's `Attribute.N.Name`).
         let pair = |n: &Node, key: &str| {
             n.children.len() == 2
-                && n.children.contains_key(key)
+                && n.children.keys().any(|c| c.eq_ignore_ascii_case(key))
                 && n.children.keys().any(|c| c.eq_ignore_ascii_case("value"))
         };
         let map = match wrapper {
@@ -154,7 +154,7 @@ fn form_input(body: &str) -> Map<String, Value> {
                         let mut val = Value::Null;
                         for (k, v) in n.children {
                             if k.eq_ignore_ascii_case("value") {
-                                val = value(name, v);
+                                val = value(service, name, &k, v);
                             } else {
                                 key = v.leaf.unwrap_or_default();
                             }
@@ -164,7 +164,12 @@ fn form_input(body: &str) -> Map<String, Value> {
                     .collect(),
             );
         }
-        Value::Array(items.into_iter().map(|(_, n)| value(name, n)).collect())
+        Value::Array(
+            items
+                .into_iter()
+                .map(|(_, n)| value(service, name, name, n))
+                .collect(),
+        )
     }
     let mut root = Node::default();
     for pair in body.split('&') {
@@ -183,37 +188,50 @@ fn form_input(body: &str) -> Map<String, Value> {
     }
     root.children
         .into_iter()
-        .map(|(k, v)| (k.clone(), value(&k, v)))
+        .map(|(k, v)| (k.clone(), value(service, "", &k, v)))
         .collect()
 }
 
 /// A form value as its type: `true`, and a count (`MaxItems=100`) as a
 /// number; anything else stays text.
-fn scalar(name: &str, text: String) -> Value {
-    if text == "true" || text == "false" {
+fn scalar_in(service: &str, parent: &str, name: &str, text: String) -> Value {
+    let string_container = matches!(parent, "Dimensions" | "Tags" | "Attribute" | "Attributes");
+    if !string_container && (text == "true" || text == "false") {
         return Value::Bool(text == "true");
     }
-    let counted = name.starts_with("Max")
-        || [
-            "Seconds", "Size", "Count", "Limit", "Items", "Days", "Number",
-        ]
-        .iter()
-        .any(|s| name.ends_with(s));
+    let counted = !string_container
+        && (name.starts_with("Max")
+            || [
+                "Seconds", "Size", "Count", "Limit", "Items", "Days", "Number",
+            ]
+            .iter()
+            .any(|s| name.ends_with(s)));
     match text.parse::<u64>() {
         Ok(n) if counted && (text == "0" || !text.starts_with('0')) => Value::from(n),
-        _ => measured(name, text),
+        _ => measured(service, parent, name, text),
     }
 }
 
 /// CloudWatch's numbers: a period, a number of evaluation periods, a
-/// threshold or a metric's value (`Value=3.5`) is a number to boto3, not text.
-fn measured(name: &str, text: String) -> Value {
-    let numeric = matches!(
-        name,
-        "Period" | "EvaluationPeriods" | "DatapointsToAlarm" | "Threshold" | "Value"
-    );
+/// threshold or a metric's value (`MetricData.member.1.Value=3.5`) is a
+/// number to boto3, never a dimension or tag value.
+fn measured(service: &str, parent: &str, name: &str, text: String) -> Value {
+    let numeric = service == "monitoring"
+        && (matches!(
+            name,
+            "Period"
+                | "EvaluationPeriods"
+                | "DatapointsToAlarm"
+                | "Threshold"
+                | "StorageResolution"
+                | "Sum"
+                | "Minimum"
+                | "Maximum"
+                | "SampleCount"
+        ) || (matches!(name, "Value" | "Values" | "Counts") && parent == "MetricData"));
+    let leading_zero = text.starts_with('0') && text.len() > 1 && !text.starts_with("0.");
     match text.parse::<f64>() {
-        Ok(n) if numeric && n.is_finite() => {
+        Ok(n) if numeric && n.is_finite() && !leading_zero => {
             if n.fract() == 0.0 && n.abs() < 1e15 {
                 Value::from(n as i64)
             } else {
@@ -268,7 +286,7 @@ fn s3_input(call: &Call) -> Option<Input> {
         if let Some((_, param)) = QUERY.iter().find(|(q, _)| *q == name) {
             params.insert(
                 param.to_string(),
-                scalar(param, wire::percent_decode_query(raw)),
+                scalar_in("s3", "", param, wire::percent_decode_query(raw)),
             );
         }
     }
@@ -364,7 +382,7 @@ fn lambda_input(call: &Call) -> Option<Input> {
         {
             params.insert(
                 param.to_string(),
-                scalar(param, wire::percent_decode_query(raw)),
+                scalar_in("lambda", "", param, wire::percent_decode_query(raw)),
             );
         }
     }
@@ -450,7 +468,10 @@ pub fn aws_cli(call: &Call) -> Option<String> {
         // The CLI reads an object's body from a file: the one it came from.
         Some(("Body", _)) => {
             let key = input.params.get("Key").and_then(Value::as_str);
-            let file = key.and_then(|k| k.rsplit('/').next()).unwrap_or("body");
+            let file = key
+                .and_then(|k| k.rsplit('/').next())
+                .filter(|f| !f.is_empty())
+                .unwrap_or("body");
             command.push_str(&format!(" --body {}", quote(file)));
         }
         Some((_, payload)) => command.push_str(&format!(
@@ -522,10 +543,13 @@ pub fn curl(call: &Call, endpoint: &str) -> String {
         return command;
     }
     if call.request.verbatim {
-        command.push_str(&format!(
-            " \\\n  --data-binary {}",
-            quote(&call.request.body)
-        ));
+        // `--data-binary '@path'` reads a local file; `--data-raw` sends it literally.
+        let flag = if call.request.body.starts_with('@') {
+            "--data-raw"
+        } else {
+            "--data-binary"
+        };
+        command.push_str(&format!(" \\\n  {flag} {}", quote(&call.request.body)));
         return command;
     }
     match &call.request.raw {
@@ -544,9 +568,11 @@ pub fn curl(call: &Call, endpoint: &str) -> String {
 /// all but plain printable ASCII.
 fn printf_escaped(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
+    for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'%' | b'\\' | b'\'' => out.push_str(&format!("\\{b:03o}")),
+            // A leading `-` would be read as an option by `printf`.
+            b'-' if i == 0 => out.push_str("\\055"),
             0x20..=0x7e => out.push(b as char),
             _ => out.push_str(&format!("\\{b:03o}")),
         }
@@ -879,12 +905,39 @@ mod tests {
 
     #[test]
     fn cloudwatchs_numbers_are_numbers() {
-        assert_eq!(scalar("Period", "60".into()), Value::from(60));
-        assert_eq!(scalar("Threshold", "2.5".into()), serde_json::json!(2.5));
-        assert_eq!(scalar("Value", "3".into()), Value::from(3));
         assert_eq!(
-            scalar("MetricName", "60".into()),
+            scalar_in("monitoring", "", "Period", "60".into()),
+            Value::from(60)
+        );
+        assert_eq!(
+            scalar_in("monitoring", "", "Threshold", "2.5".into()),
+            serde_json::json!(2.5)
+        );
+        assert_eq!(
+            scalar_in("monitoring", "MetricData", "Value", "3".into()),
+            Value::from(3)
+        );
+        assert_eq!(
+            scalar_in("monitoring", "Dimensions", "Value", "200".into()),
+            Value::String("200".into())
+        );
+        assert_eq!(
+            scalar_in("iam", "Tags", "Value", "007".into()),
+            Value::String("007".into())
+        );
+        assert_eq!(
+            scalar_in("monitoring", "", "MetricName", "60".into()),
             Value::String("60".into())
         );
+        // Leading `@` must not make curl read a local file.
+        let mut at_body = json_call("@import 'x';");
+        at_body.service = "s3".into();
+        at_body.operation = "PutObject".into();
+        at_body.method = "PUT".into();
+        at_body.path = "/b/a.css".into();
+        at_body.request.verbatim = true;
+        let c = curl(&at_body, "http://127.0.0.1:4510");
+        assert!(c.contains("--data-raw '@import"), "{c}");
+        assert!(printf_escaped(b"-abc").starts_with("\\055abc"));
     }
 }

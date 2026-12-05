@@ -311,7 +311,19 @@ fn cloudwatch_target(json: Option<&Value>, form: &str) -> Option<String> {
         return Some(format!("alarm/{}", alarms.join(", ")));
     }
     let namespace = field("Namespace")?;
-    Some(match field("MetricName") {
+    let metric = field("MetricName")
+        .or_else(|| {
+            json.and_then(|j| {
+                j.get("MetricData")?
+                    .as_array()?
+                    .first()?
+                    .get("MetricName")?
+                    .as_str()
+            })
+            .map(str::to_string)
+        })
+        .or_else(|| wire::form_field(form, "MetricData.member.1.MetricName"));
+    Some(match metric {
         Some(metric) => format!("metric/{namespace}/{metric}"),
         None => format!("metric/{namespace}"),
     })
@@ -340,7 +352,15 @@ fn dynamodb_target_summary(operation: &str, json: &Value) -> Option<String> {
         let table = stream.split(":table/").nth(1)?.split('/').next()?;
         return Some(format!("stream/{table}"));
     }
-    if json.get("ShardIterator").is_some() {
+    if let Some(iterator) = json.get("ShardIterator").and_then(Value::as_str) {
+        if let Some(table) = iterator
+            .split(":table/")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .filter(|t| !t.is_empty())
+        {
+            return Some(format!("stream/{table}"));
+        }
         return Some("stream · shard iterator".to_string());
     }
     if let Some(req_items) = json.get("RequestItems").and_then(Value::as_object) {

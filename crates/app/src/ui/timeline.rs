@@ -45,24 +45,6 @@ pub struct Bar {
     pub critical: bool,
 }
 
-impl Bar {
-    /// What makes the row look as it does: a row is drawn anew when it
-    /// changes (a call still being answered, the scale growing).
-    fn key(&self) -> (usize, u32, u32, u32, u64, Kind, Option<u32>, bool) {
-        let per_mille = |f: f32| (f * 10_000.0) as u32;
-        (
-            self.seq,
-            per_mille(self.before),
-            per_mille(self.init),
-            per_mille(self.during),
-            self.ms,
-            self.kind,
-            self.retry,
-            self.critical,
-        )
-    }
-}
-
 /// The bars, the time they span, and how many calls are past the most drawn.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Waterfall {
@@ -87,22 +69,23 @@ pub fn waterfall(rows: &[Row], chain: &[usize]) -> Waterfall {
     let start = order.iter().map(|r| r.call.at_ms).min().unwrap_or(0);
     let end = order
         .iter()
-        .map(|r| r.call.at_ms + r.call.ms)
+        .map(|r| r.call.at_ms.saturating_add(r.call.ms))
         .max()
         .unwrap_or(0);
     let span_ms = end.saturating_sub(start).max(1);
     let span = span_ms as f32;
     let chain: HashSet<usize> = chain.iter().copied().collect();
-    let bars = order
+    let bars: Vec<Bar> = order
         .iter()
         .map(|r| {
             let c = &r.call;
-            let before = (c.at_ms - start) as f32 / span;
+            let before = (c.at_ms.saturating_sub(start)) as f32 / span;
             let own = (c.ms as f32 / span).max(0.004);
             let init_ms = c
                 .function
                 .as_ref()
                 .and_then(|f| f.init_ms)
+                .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(0.0)
                 .min(c.ms as f64) as f32;
             let init = (init_ms / span).min(own);
@@ -130,11 +113,12 @@ pub fn waterfall(rows: &[Row], chain: &[usize]) -> Waterfall {
             }
         })
         .collect();
+    let has_chain = bars.iter().any(|b| b.critical);
     Waterfall {
         bars,
         span_ms,
         hidden,
-        has_chain: !chain.is_empty(),
+        has_chain,
     }
 }
 
@@ -176,51 +160,54 @@ pub fn timeline(ui: Ui) -> impl IntoElement {
         ui.visible.with(|rows| waterfall(rows, &chain))
     });
     let row = move |bar: ReadSignal<Bar>| {
-        let b = bar.get_untracked();
-        let seq = b.seq;
+        let seq = bar.get_untracked().seq;
         let selected = move || ui.selected.get() == Some(seq);
-        let dim = fall.with_untracked(|f| f.has_chain) && !b.critical;
-        let tint = color(b.kind);
+        let depth = computed(move || bar.get().depth.min(8));
         // Depth as guides, one per level, rather than spaces.
-        let mut guides = view().flex_row().h(px(22.0));
-        for _ in 0..b.depth.min(8) {
-            guides = guides.child(
-                view()
-                    .w(px(12.0))
-                    .h(px(22.0))
-                    .child(view().w(px(1.0)).h(px(22.0)).bg(separator())),
-            );
-        }
-        let mut track = view()
+        let guides = dynamic(move || {
+            let mut g = view().flex_row().h(px(22.0));
+            for _ in 0..depth.get() {
+                g = g.child(
+                    view()
+                        .w(px(12.0))
+                        .h(px(22.0))
+                        .child(view().w(px(1.0)).h(px(22.0)).bg(separator())),
+                );
+            }
+            g
+        });
+        let track = view()
             .flex_row()
             .flex_1()
             .items_center()
             .h(px(14.0))
-            .child(view().flex_grow(b.before));
-        if b.retry.is_some() {
-            // A tick where a retry left: the SDK sent it again.
-            track = track.child(view().w(px(2.0)).h(px(14.0)).mr(px(1.0)).bg(orange()));
-        }
-        if b.init > 0.0 {
-            // The cold start, lighter, ahead of the call's own time.
-            track = track.child(
-                view()
-                    .flex_grow(b.init)
-                    .h(px(if b.critical { 12.0 } else { 8.0 }))
-                    .rounded_l(px(3.0))
-                    .bg(tint.opacity(0.4)),
-            );
-        }
-        track = track
+            .child(view().flex_grow(move || bar.get().before))
+            .child(when(
+                move || bar.get().retry.is_some(),
+                move || {
+                    // A tick where a retry left: the SDK sent it again.
+                    view().w(px(2.0)).h(px(14.0)).mr(px(1.0)).bg(orange())
+                },
+            ))
+            .child(when(
+                move || bar.get().init > 0.0,
+                move || {
+                    // The cold start, lighter, ahead of the call's own time.
+                    view()
+                        .flex_grow(move || bar.get().init)
+                        .h(move || px(if bar.get().critical { 12.0 } else { 8.0 }))
+                        .rounded_l(px(3.0))
+                        .bg(move || color(bar.get().kind).opacity(0.4))
+                },
+            ))
             .child(
                 view()
-                    .flex_grow(b.during)
-                    .h(px(if b.critical { 12.0 } else { 8.0 }))
+                    .flex_grow(move || bar.get().during)
+                    .h(move || px(if bar.get().critical { 12.0 } else { 8.0 }))
                     .rounded(px(3.0))
-                    .bg(tint),
+                    .bg(move || color(bar.get().kind)),
             )
-            .child(view().flex_grow(b.after));
-        let retry = b.retry;
+            .child(view().flex_grow(move || bar.get().after));
         nsh_base::button()
             .on_press(move || {
                 ui.selected.set(Some(seq));
@@ -231,7 +218,13 @@ pub fn timeline(ui: Ui) -> impl IntoElement {
             .h(px(22.0))
             .px(px(8.0))
             .rounded(radius())
-            .opacity(if dim { 0.45 } else { 1.0 })
+            .opacity(move || {
+                if fall.with(|f| f.has_chain) && !bar.get().critical {
+                    0.45_f32
+                } else {
+                    1.0_f32
+                }
+            })
             .bg(move || {
                 if selected() {
                     fill_bg()
@@ -246,27 +239,33 @@ pub fn timeline(ui: Ui) -> impl IntoElement {
                     .items_center()
                     .w(px(LABELS))
                     .child(guides)
-                    .child(
-                        text(move || {
-                            let b = bar.get();
-                            match retry {
-                                Some(n) => format!("{} ↻{n}", b.label),
-                                None => b.label,
-                            }
+                    .child({
+                        let critical = computed(move || bar.get().critical);
+                        dynamic(move || {
+                            text(move || {
+                                let b = bar.get();
+                                match b.retry {
+                                    Some(n) => format!("{} ↻{n}", b.label),
+                                    None => b.label,
+                                }
+                            })
+                            .flex_1()
+                            .truncate()
+                            .text_size(small())
+                            .font_weight(if critical.get() {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(move || {
+                                match bar.get().kind {
+                                    Kind::Failed => red(),
+                                    Kind::Unsupported => orange(),
+                                    _ => label_text(),
+                                }
+                            })
                         })
-                        .flex_1()
-                        .text_size(small())
-                        .font_weight(if b.critical {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(match b.kind {
-                            Kind::Failed => red(),
-                            Kind::Unsupported => orange(),
-                            _ => label_text(),
-                        }),
-                    ),
+                    }),
             )
             .child(track)
             .child(
@@ -288,7 +287,7 @@ pub fn timeline(ui: Ui) -> impl IntoElement {
                 .border_color(separator())
                 .pl(px(3.0))
                 .child(
-                    text(move || ms_label((fall.with(|f| f.span_ms) * i / 4) as f64))
+                    text(move || ms_label(fall.with(|f| f.span_ms) as f64 * i as f64 / 4.0))
                         .text_size(small())
                         .text_color(tertiary_text()),
                 );
@@ -316,7 +315,7 @@ pub fn timeline(ui: Ui) -> impl IntoElement {
             .child(when(move || fall.with(|f| !f.bars.is_empty()), ruler))
             .child(each(
                 move || fall.get().bars,
-                |b: &Bar| b.key(),
+                |b: &Bar| b.seq,
                 move |b, _| row(b),
             ))
             .child(when(

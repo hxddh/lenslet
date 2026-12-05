@@ -236,27 +236,32 @@ async fn handle(
                 }
             }
             // A function, table or queue created again gets Lenslet's fixes
-            // to it back (what your code changes after this wins).
-            // Made beside the answer, which is not held up for it, and never
-            // over what your code changes on it meanwhile.
+            // to it back (unless the create call already satisfies the fix,
+            // or your code changes that setting meanwhile).
             if call.status < 300
                 && let Some(target) = sent.created()
             {
+                session.retire_fixes(&sent);
                 let fixes = session.fixes_for(&target);
                 if !fixes.is_empty() {
                     let (emulator, session) = (emulator.clone(), session.clone());
                     tokio::spawn(async move {
                         for fix in fixes {
-                            if session.code_changed_since(&target, at_ms) {
-                                break;
-                            }
-                            crate::replay::when_ready(&emulator, &fix).await;
+                            let (_, op) = operation(&fix.method, &fix.uri, &fix.headers, &fix.body);
+                            let Some(setting) = crate::session::fix_setting(&op) else {
+                                continue;
+                            };
+                            crate::replay::when_ready_while(&emulator, &fix, || {
+                                session.fix_still_stands(&target, setting, generation)
+                                    && !session.code_changed_since(&target, setting, at_ms)
+                            })
+                            .await;
                         }
                     });
                 }
             }
             if let Some(target) = sent.changed() {
-                session.code_changed(target);
+                session.code_changed(target, &sent);
                 // What your code sets itself, Lenslet stops setting for it.
                 session.retire_fixes(&sent);
             }
@@ -282,11 +287,14 @@ async fn handle(
                             else {
                                 continue;
                             };
+                            if session.generation() != generation {
+                                break;
+                            }
                             if crate::resources::own_policies_allow(&emulator, role, allowed).await
+                                && session.retire_if_unchanged(&grant.key, grant.at_ms, generation)
                             {
                                 let policy = grant.key.rsplit(':').next().unwrap_or_default();
                                 crate::resources::take_back(&emulator, role, policy).await;
-                                session.retire(&grant.key);
                             }
                         }
                     });

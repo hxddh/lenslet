@@ -142,6 +142,8 @@ struct Timing {
     /// AWS still at work after the run's own last call was answered (a
     /// trigger, a delivery, a state machine): until its last call ended.
     tail_ms: u64,
+    /// When the last call (including async work AWS ran) finished.
+    all_end: Option<u64>,
     /// The longest AWS took to act on a call (a delivery, a trigger; not a
     /// function's own calls): the call it made, from what to what, and how
     /// long after.
@@ -160,12 +162,14 @@ struct ServiceTime {
 }
 
 /// The run's time in three: in the command itself (its own code, between
-/// calls), in the calls it made, and AWS at work after them.
+/// calls), in the calls it made, and AWS still at work after the command ended.
 fn segments(run: Option<&Run>, timing: &Timing) -> Option<(u64, u64, u64)> {
     let run = run?;
-    let all = run.ended_ms?.saturating_sub(run.started_ms);
+    let ended = run.ended_ms?;
+    let all = ended.saturating_sub(run.started_ms);
     let aws = timing.in_aws_ms.min(all);
-    Some((all - aws, aws, timing.tail_ms))
+    let after = timing.all_end.map_or(0, |end| end.saturating_sub(ended));
+    Some((all - aws, aws, after))
 }
 
 /// An answer that says the caller is going too fast.
@@ -173,15 +177,21 @@ pub fn throttled(call: &Call) -> bool {
     call.throttled()
 }
 
-fn p95(ms: Vec<u64>) -> u64 {
-    percentile(ms, 0.95)
+fn p95(mut ms: Vec<u64>) -> u64 {
+    ms.sort_unstable();
+    percentile_sorted(&ms, 0.95)
 }
 
-fn percentile(mut ms: Vec<u64>, at: f64) -> u64 {
-    ms.sort_unstable();
-    ms.get(((ms.len() as f64 - 1.0) * at).round().max(0.0) as usize)
-        .copied()
-        .unwrap_or(0)
+fn percentile_sorted(ms: &[u64], at: f64) -> u64 {
+    if ms.is_empty() {
+        return 0;
+    }
+    if (at - 0.5).abs() < f64::EPSILON && ms.len() % 2 == 0 {
+        let mid = ms.len() / 2;
+        return ms[mid - 1] + (ms[mid] - ms[mid - 1]) / 2;
+    }
+    let i = ((ms.len() as f64 - 1.0) * at).round().max(0.0) as usize;
+    ms[i.min(ms.len() - 1)]
 }
 
 fn name(c: &Call) -> String {
@@ -232,7 +242,7 @@ fn timing(scope: &[&Arc<Call>]) -> Timing {
     let mut spans: Vec<(u64, u64)> = scope
         .iter()
         .filter(|c| !c.internal)
-        .map(|c| (c.at_ms, c.at_ms + c.ms))
+        .map(|c| (c.at_ms, c.at_ms.saturating_add(c.ms)))
         .collect();
     spans.sort_unstable();
     let mut in_aws_ms = 0;
@@ -268,22 +278,25 @@ fn timing(scope: &[&Arc<Call>]) -> Timing {
     }
     let mut services: Vec<_> = by_service
         .into_iter()
-        .map(|(s, (calls, failed, ms))| ServiceTime {
-            name: s.to_string(),
-            calls,
-            failed,
-            p50: percentile(ms.clone(), 0.5),
-            p95: p95(ms.clone()),
-            max: ms.into_iter().max().unwrap_or(0),
+        .map(|(s, (calls, failed, mut ms))| {
+            ms.sort_unstable();
+            ServiceTime {
+                name: s.to_string(),
+                calls,
+                failed,
+                p50: percentile_sorted(&ms, 0.5),
+                p95: percentile_sorted(&ms, 0.95),
+                max: ms.last().copied().unwrap_or(0),
+            }
         })
         .collect();
     services.sort_by_key(|s| std::cmp::Reverse(s.calls));
     let own_end = scope
         .iter()
         .filter(|c| !c.internal)
-        .map(|c| c.at_ms + c.ms)
+        .map(|c| c.at_ms.saturating_add(c.ms))
         .max();
-    let all_end = scope.iter().map(|c| c.at_ms + c.ms).max();
+    let all_end = scope.iter().map(|c| c.at_ms.saturating_add(c.ms)).max();
     let tail_ms = match (own_end, all_end) {
         (Some(own), Some(all)) => all.saturating_sub(own),
         _ => 0,
@@ -311,6 +324,7 @@ fn timing(scope: &[&Arc<Call>]) -> Timing {
         slowest,
         services,
         tail_ms,
+        all_end,
         lag,
     }
 }
@@ -363,7 +377,11 @@ fn compared(calls: &[Arc<Call>], runs: &[Run], run: &Run) -> Option<Compared> {
     run.ended_ms?;
     let before = runs
         .iter()
-        .filter(|r| r.id < run.id && r.command == run.command && r.ended_ms.is_some())
+        .filter(|r| {
+            r.id < run.id
+                && r.command.trim_start() == run.command.trim_start()
+                && r.ended_ms.is_some()
+        })
         .last()?;
     // A run whose calls are not all kept would show failures as fixed.
     if run.cut || before.cut {
@@ -984,20 +1002,22 @@ pub fn summary(ui: Ui) -> impl IntoElement {
                     .child(
                         text(move || {
                             summary.with(|s| {
-                                let aws = took(s.timing.in_aws_ms);
                                 match s
                                     .run
                                     .as_ref()
                                     .and_then(|r| Some(r.ended_ms?.saturating_sub(r.started_ms)))
                                 {
                                     Some(all) if super::lang().get() == super::Lang::Zh => {
+                                        let aws = took(s.timing.in_aws_ms.min(all));
                                         format!("{} 中 {aws} 在 AWS 调用里 · 最慢：", took(all))
                                     }
                                     Some(all) => {
+                                        let aws = took(s.timing.in_aws_ms.min(all));
                                         format!("{aws} of {} in AWS calls · slowest:", took(all))
                                     }
                                     None => format!(
-                                        "{aws} {}",
+                                        "{} {}",
+                                        took(s.timing.in_aws_ms),
                                         t("in AWS calls · slowest:", "在 AWS 调用里 · 最慢：")
                                     ),
                                 }
@@ -1459,15 +1479,15 @@ fn local_fixes(ui: Ui) -> impl IntoElement {
     when(
         move || overrides.with(|(o, r)| !o.is_empty() || !r.is_empty()),
         move || {
-            let item = move |o: crate::session::Override| {
-                let (snippet, key) = (o.snippet(), o.key.clone());
+            let item = move |o: ReadSignal<crate::session::Override>| {
+                let key = o.get_untracked().key;
                 view()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
                     .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(orange()))
                     .child(
-                        text(what(&o))
+                        text(move || what(&o.get()))
                             .flex_1()
                             .text_size(small())
                             .font_family(MONO)
@@ -1475,22 +1495,24 @@ fn local_fixes(ui: Ui) -> impl IntoElement {
                     )
                     .child(push_button(
                         || ts("Copy Code", "复制代码"),
-                        move || ui.copy(snippet.clone(), "Copied", "已复制"),
+                        move || ui.copy(o.get_untracked().snippet(), "Copied", "已复制"),
                     ))
                     .child(push_button(
                         || ts("Take Back", "撤回"),
                         move || ui.revert(key.clone()),
                     ))
             };
-            let retired = move |o: crate::session::Override| {
-                text(format!(
-                    "{} {}",
-                    what(&o),
-                    t(
-                        "— your code sets it now: Lenslet's change retired",
-                        "—— 代码已自己设置：Lenslet 的改动已退役"
+            let retired = move |o: ReadSignal<crate::session::Override>| {
+                text(move || {
+                    format!(
+                        "{} {}",
+                        what(&o.get()),
+                        t(
+                            "— your code sets it now: Lenslet's change retired",
+                            "—— 代码已自己设置：Lenslet 的改动已退役"
+                        )
                     )
-                ))
+                })
                 .text_size(small())
                 .text_color(tertiary_text())
             };
@@ -1499,26 +1521,35 @@ fn local_fixes(ui: Ui) -> impl IntoElement {
                 .p(px(10.0))
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(orange().opacity(0.5))
-                .child(
-                    text(move || {
-                        ts(
-                            "Active local fixes: Lenslet changed these, not your code. Copy the code to make one yours.",
-                            "生效中的本地修复：这些是 Lenslet 改的，不是代码改的。复制代码即可变成代码自己的。",
-                        )
-                    })
-                    .text_size(small())
-                    .text_color(secondary_text()),
-                )
+                .border_color(move || {
+                    if overrides.with(|(o, _)| o.is_empty()) {
+                        separator()
+                    } else {
+                        orange().opacity(0.5)
+                    }
+                })
+                .child(when(
+                    move || overrides.with(|(o, _)| !o.is_empty()),
+                    move || {
+                        text(move || {
+                            ts(
+                                "Active local fixes: Lenslet changed these, not your code. Copy the code to make one yours.",
+                                "生效中的本地修复：这些是 Lenslet 改的，不是代码改的。复制代码即可变成代码自己的。",
+                            )
+                        })
+                        .text_size(small())
+                        .text_color(secondary_text())
+                    },
+                ))
                 .child(each(
                     move || overrides.with(|(o, _)| o.as_ref().clone()),
                     |o: &crate::session::Override| o.key.clone(),
-                    move |o, _| item(o.get_untracked()),
+                    move |o, _| item(o),
                 ))
                 .child(each(
                     move || overrides.with(|(_, r)| r.as_ref().clone()),
                     |o: &crate::session::Override| o.key.clone(),
-                    move |o, _| retired(o.get_untracked()),
+                    move |o, _| retired(o),
                 ))
         },
     )
@@ -1619,7 +1650,7 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                 } else if m.made_before.is_some() {
                     said.push_str(t(
                         " It was made in the account before a rewind or a new account.",
-                        " 它是在倒回或新建账户之前的账户里创建的。",
+                        " 它是在回到之前或新建账户前的账户里创建的。",
                     ));
                 }
                 if !m.like.is_empty() {
@@ -1698,9 +1729,9 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                                     Ok(()) => ui.say(format!(
                                         "{} {role}{}",
                                         t("Allowed for", "已授权给"),
-                                        t(": it stays through Rewind", "：倒回后依然保留")
+                                        t(": it stays through Rewind", "：回到之前后依然保留")
                                     )),
-                                    Err(e) => ui.say(e),
+                                    Err(e) => ui.say(super::engine_error(e)),
                                 }
                             });
                         }
@@ -1720,9 +1751,9 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                                 match done.await {
                                     Ok(()) => ui.say(t(
                                         "Fixed: it stays through Rewind. Rewind and Run Again to try it.",
-                                        "已修复：倒回后依然保留。点“回到之前并再运行”试试。",
+                                        "已修复：回到之前后依然保留。点“回到之前并再运行”试试。",
                                     )),
-                                    Err(e) => ui.say(e),
+                                    Err(e) => ui.say(super::engine_error(e)),
                                 }
                             });
                         }
@@ -1776,7 +1807,11 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
             move || {
                 act(
                     Box::new(move || match cause() {
-                        Some(Cause::Missing(m)) => format!("{} {}", t("Open", "打开"), m.like[0]),
+                        Some(Cause::Missing(m)) => m
+                            .like
+                            .first()
+                            .map(|name| format!("{} {name}", t("Open", "打开")))
+                            .unwrap_or_default(),
                         _ => String::new(),
                     }),
                     Box::new(move || {
@@ -1785,7 +1820,9 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                             s.chain.iter().find(|c| c.0 == root)?;
                             Some(root)
                         });
-                        if let (Some(Cause::Missing(m)), Some(root)) = (cause(), service) {
+                        if let (Some(Cause::Missing(m)), Some(root)) = (cause(), service)
+                            && let Some(target) = m.like.first()
+                        {
                             let service = ui.snap.with_untracked(|s| {
                                 s.calls.iter().find(|c| c.seq == root).map(|c| c.service.clone())
                             });
@@ -1793,7 +1830,7 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                                 crate::resources::LISTED.iter().find(|l| **l == service).copied()
                             });
                             if let Some(group) = group {
-                                ui.page.set(Page::Resource(group, m.like[0].clone()));
+                                ui.page.set(Page::Resource(group, target.clone()));
                             }
                         }
                     }),
@@ -1962,6 +1999,7 @@ mod tests {
         assert_eq!((s3.p50, s3.p95, s3.max), (50, 60, 60));
         // The function ended 10 ms after the run's own last call.
         assert_eq!(t.tail_ms, 10);
+        // When the command ended at 1200, async work had already finished at 1020: no tail after the command.
         let (local, aws, tail) = segments(
             Some(&Run {
                 started_ms: 0,
@@ -1971,7 +2009,18 @@ mod tests {
             &t,
         )
         .unwrap();
-        assert_eq!((local, aws, tail), (1120, 80, 10));
+        assert_eq!((local, aws, tail), (1120, 80, 0));
+        // When the command ended at 1015, AWS kept working 5 ms after the command exited.
+        let (local, aws, tail) = segments(
+            Some(&Run {
+                started_ms: 0,
+                ended_ms: Some(1015),
+                ..Default::default()
+            }),
+            &t,
+        )
+        .unwrap();
+        assert_eq!((local, aws, tail), (935, 80, 5));
         // The function began 20 ms after the call that caused it.
         assert_eq!(t.lag.as_ref().map(|l| l.2), Some(20));
         let f = functions(&scope);
