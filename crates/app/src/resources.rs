@@ -1882,10 +1882,12 @@ mod tests {
             ("path".to_string(), "v1/orders".to_string()),
         ];
         let encoded = encode_metric_id("AWS/Custom/NS", "Latency/ms", &special_dims);
-        let (ns, name, parsed_dims) = parse_metric_id(&encoded);
-        assert_eq!(ns, "AWS/Custom/NS");
-        assert_eq!(name, "Latency/ms");
-        assert_eq!(parsed_dims, special_dims);
+        for candidate in [encoded.as_str(), encoded.strip_prefix("metric:").unwrap()] {
+            let (ns, name, parsed_dims) = parse_metric_id(candidate);
+            assert_eq!(ns, "AWS/Custom/NS");
+            assert_eq!(name, "Latency/ms");
+            assert_eq!(parsed_dims, special_dims);
+        }
     }
 
     #[test]
@@ -1990,9 +1992,11 @@ fn encode_metric_id(namespace: &str, name: &str, dimensions: &[(String, String)]
     format!("metric:{}", json!([namespace, name, dimensions]))
 }
 
-/// Decode a listed metric's id past `metric:`: JSON array when encoded by
-/// [`encode_metric_id`], falling back to the legacy `ns/name\nk=v` form.
+/// Decode a listed metric's id (with or without its `metric:` prefix): JSON
+/// array when encoded by [`encode_metric_id`], falling back to the legacy
+/// `ns/name\nk=v` form.
 fn parse_metric_id(metric: &str) -> (String, String, Vec<(String, String)>) {
+    let metric = metric.strip_prefix("metric:").unwrap_or(metric);
     if let Ok(serde_json::Value::Array(parts)) = serde_json::from_str::<serde_json::Value>(metric)
         && parts.len() == 3
         && let (Some(ns), Some(name), Some(dims)) =

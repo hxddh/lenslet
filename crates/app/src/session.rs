@@ -2062,11 +2062,14 @@ mod tests {
     fn rewind_log_does_not_resurrect_a_deleted_grant() {
         let session = Session::default();
         let g = session.generation();
+        let run = session.start_run("pytest".into());
+        let started_ms = session.run(run).unwrap().started_ms;
+        session.end_run(0);
         let mut grant = wire(
             "/",
             &[],
             b"Action=PutRolePolicy&Version=2010-05-08&RoleName=worker&PolicyName=lenslet-grant&PolicyDocument=%7B%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C%22Action%22%3A%22s3%3AGetObject%22%2C%22Resource%22%3A%22*%22%7D%5D%7D",
-            200,
+            started_ms + 200,
         );
         grant.grant = Some("worker".into());
         session.keep(grant, g);
@@ -2075,12 +2078,12 @@ mod tests {
                 "/",
                 &[],
                 b"Action=DeleteRolePolicy&Version=2010-05-08&RoleName=worker&PolicyName=lenslet-grant",
-                300,
+                started_ms + 300,
             ),
             g,
         );
         assert!(session.snapshot().overrides.is_empty());
-        let replay = session.rewind_log(100).unwrap();
+        let replay = session.rewind_log(run).unwrap();
         assert!(
             replay.is_empty(),
             "deleted grant must not resurrect on rewind"
