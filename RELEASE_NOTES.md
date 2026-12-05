@@ -1,3 +1,59 @@
+# Lenslet 20.0.1
+
+Sharpening 20.0.0: faster snapshots, exact local fix retirement,
+side-effect-free inspection, live charts and timeline, and safer terminal
+and shell integration.
+
+## Rebuilds and local fixes
+- **O(1) snapshots.** Standing overrides are cached instead of re-parsed on
+  every snapshot, and non-IAM requests are skipped before body decoding so
+  large S3 uploads are never re-decompressed or mistaken for IAM calls.
+- **Exact retirement.** Local fixes retire from structured JSON, CBOR and
+  form fields rather than raw text scans; `CreateFunction`, `CreateTable`
+  and `CreateQueue` only retire a fix when the created value already
+  satisfies it, and live background re-application stops immediately if
+  your code changes that setting or the account resets.
+- **IAM policy accuracy.** Concrete local ARNs
+  (`arn:aws:...:us-east-1:000000000000:...`) now match Footprint's `*:*`
+  ARNs, statements with a non-empty `Condition` are not treated as
+  unconditional allows, IAM policy listings paginate through `Marker`,
+  deleted grants never resurrect on rewind, and standing grants rewrite
+  made-up IDs (such as Cognito user pool IDs) during rebuilds.
+
+## Resource inspection and copy
+- **Zero-side-effect DynamoDB counts.** The sidebar reads table item counts
+  directly from engine state instead of calling `Scan(Select=COUNT)`, so
+  browsing never consumes provisioned RCU or pollutes CloudWatch metrics.
+- **Pagination and lossless IDs.** DynamoDB Streams, CloudWatch
+  `ListMetrics` / `DescribeAlarms`, and Lambda `FilterLogEvents` paginate;
+  CloudWatch metric IDs handle `/` and `=` losslessly without leaking
+  internal encodings; SQS peek filters by region, reports truncation, and
+  caps previewed bodies safely at 16 KiB.
+- **Double-click to preview.** Double-clicking an SQS message, DynamoDB
+  item, or CloudWatch Logs row opens its full text (pretty-printed when
+  JSON) in the existing preview area.
+- **Lambda logs and Copy as.** Plain-text `Status: success` and Python
+  `logging.error` lines are no longer marked as failed invocations, missing
+  `REPORT` lines stop at the next `START RequestId:`, and `DryRun`
+  invocations are skipped. Copy as CLI/boto3 only coerces CloudWatch
+  `MetricData` values to numbers, and `curl` uses `--data-raw` when a body
+  starts with `@`.
+
+## Live UI, charts, timeline and terminal
+- **Live reactivity.** Resource charts, DynamoDB stream rows, Active local
+  fixes (including Copy Code snippets), and resource call history now
+  update in place on refreshes and language switches.
+- **Charts and timeline.** Lambda's timeout red line sits at its true scale
+  height, wide CloudWatch sparklines downsample cleanly, timeline rows key
+  by `seq` instead of recreating on every tick, chains beyond 400 calls no
+  longer dim all visible rows, and Run time no longer double-counts async
+  work that finished before the command exited.
+- **Responsiveness and safety.** Opening saved accounts and exporting
+  sessions run off the UI thread, system menus follow the startup locale,
+  secondary windows keep a subtle indicator under Local AWS, terminal
+  re-attach cannot stick waiting, and `Run Again` strips bracketed-paste
+  escapes and control characters before pasting.
+
 # Lenslet 20.0.0
 
 The same lens, sharper: what Lenslet rebuilds is the account your code

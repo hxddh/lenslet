@@ -59,15 +59,24 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
     // When each resource was first seen, to mark the new ones.
     let first_seen = signal(HashMap::<String, u64>::new());
     let now = signal(now_ms());
+    let inventory = computed(move || {
+        ui.snap
+            .with(|s| std::sync::Arc::as_ptr(&s.resources) as usize)
+    });
     effect(move || {
-        let groups = ui.snap.with(|s| s.resources.clone());
+        let _ = inventory.get();
+        let groups = ui.snap.with_untracked(|s| s.resources.clone());
         let t = now_ms();
         first_seen.update(|seen| {
+            let mut present = std::collections::HashSet::new();
             for g in groups.iter() {
                 for r in &g.items {
-                    seen.entry(format!("{}/{}", g.service, r.name)).or_insert(t);
+                    let key = format!("{}/{}", g.service, r.name);
+                    seen.entry(key.clone()).or_insert(t);
+                    present.insert(key);
                 }
             }
+            seen.retain(|k, _| present.contains(k));
         });
     });
     set_interval(std::time::Duration::from_millis(1000), move || {
@@ -163,7 +172,18 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
             .font_family(MONO)
             .text_size(small())
             .text_color(secondary_text()),
-        );
+        )
+        .child(when(super::kept_elsewhere, move || {
+            text(move || {
+                ts(
+                    "Not auto-saved (another window)",
+                    "不自动保留（已有其他窗口）",
+                )
+            })
+            .text_size(px(10.5))
+            .text_color(tertiary_text())
+            .truncate()
+        }));
 
     // Each run's calls and failures, as the session counts them.
     let tallies = computed(move || {
@@ -320,7 +340,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                                     r.ended_ms.map_or(0.0, |e| {
                                         (e.saturating_sub(r.started_ms) as f32
                                             / longest.get() as f32)
-                                            .max(0.06)
+                                            .clamp(0.06, 1.0)
                                     })
                                 })
                                 .h(px(4.0))
@@ -334,7 +354,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                             let r = run.get();
                             r.ended_ms.map_or(1.0, |e| {
                                 1.0 - (e.saturating_sub(r.started_ms) as f32 / longest.get() as f32)
-                                    .max(0.06)
+                                    .clamp(0.06, 1.0)
                             })
                         })),
                 )

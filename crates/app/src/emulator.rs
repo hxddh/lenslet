@@ -76,8 +76,12 @@ impl Emulator {
 
     /// The messages a queue holds, read where the engine keeps them: no
     /// `ReceiveMessage`, so none is hidden, counted as received, or moved
-    /// to a dead-letter queue by looking. The first `most`, oldest first.
-    pub fn peek(&self, queue: &str, most: usize) -> Vec<Peeked> {
+    /// to a dead-letter queue by looking. The first `most`, oldest first,
+    /// and whether more remain.
+    pub fn peek(&self, queue: &str, most: usize) -> (Vec<Peeked>, bool) {
+        /// Cap each peeked body while holding the SQS lock so large queues
+        /// never stall concurrent requests with multi-megabyte copies.
+        const MAX_PEEK_BODY: usize = 16 * 1024;
         let engine = self
             .router
             .read()
@@ -86,7 +90,7 @@ impl Emulator {
             .clone();
         let Some(state) = service_com_amazonaws_sqs_amazonsqs::state::service_state(&*engine)
         else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let state = state.lock();
         let now = std::time::SystemTime::now();
@@ -95,26 +99,60 @@ impl Emulator {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0)
         };
-        state
+        let mut items: Vec<Peeked> = state
             .queues
             .values()
-            .filter(|q| q.name == queue)
+            .filter(|q| q.name == queue && q.region == crate::engine::REGION)
             .flat_map(|q| q.messages.iter())
-            .take(most)
-            .map(|m| Peeked {
-                id: m.message_id.clone(),
-                body: m.body.clone(),
-                received: m.receive_count,
-                state: if m.invisible_until.is_some_and(|until| until > now) {
-                    MessageState::InFlight
-                } else if m.available_at > now {
-                    MessageState::Delayed
+            .take(most.saturating_add(1))
+            .map(|m| {
+                let body = if m.body.len() > MAX_PEEK_BODY {
+                    let mut cut = MAX_PEEK_BODY;
+                    while !m.body.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    format!("{}…", &m.body[..cut])
                 } else {
-                    MessageState::Visible
-                },
-                age_ms: ago(m.sent_at),
+                    m.body.clone()
+                };
+                Peeked {
+                    id: m.message_id.clone(),
+                    body,
+                    received: m.receive_count,
+                    state: if m.invisible_until.is_some_and(|until| until > now) {
+                        MessageState::InFlight
+                    } else if m.available_at > now {
+                        MessageState::Delayed
+                    } else {
+                        MessageState::Visible
+                    },
+                    age_ms: ago(m.sent_at),
+                }
             })
-            .collect()
+            .collect();
+        let truncated = items.len() > most;
+        items.truncate(most);
+        (items, truncated)
+    }
+
+    /// How many items a DynamoDB table holds, read directly from engine
+    /// state so inventory refreshes never consume read capacity or pollute
+    /// CloudWatch `ConsumedReadCapacityUnits`.
+    pub fn table_item_count(&self, table: &str) -> Option<u64> {
+        let engine = self
+            .router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .engine
+            .clone();
+        let state =
+            service_com_amazonaws_dynamodb_dynamodb_20120810::state::service_state(&*engine)?;
+        let state = state.lock();
+        state
+            .regions
+            .get(crate::engine::REGION)
+            .and_then(|tables| tables.get(table))
+            .map(|t| t.items.len() as u64)
     }
 
     /// Serve `router` from now on, if `commit` (run while no call can reach

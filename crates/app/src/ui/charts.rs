@@ -19,7 +19,7 @@ pub fn charts(charts: impl Fn() -> Vec<Chart> + Copy + 'static) -> impl IntoElem
     view().gap(px(10.0)).child(each(
         move || charts(),
         |c: &Chart| title(c).to_string(),
-        move |chart, _| chart_view(chart.get_untracked()),
+        move |chart, _| dynamic(move || chart_view(chart.get())),
     ))
 }
 
@@ -34,6 +34,9 @@ fn title(chart: &Chart) -> &str {
 }
 
 fn number(n: f64) -> String {
+    if !n.is_finite() {
+        return "0".to_string();
+    }
     if n.fract() == 0.0 && n.abs() < 1e12 {
         format!("{n:.0}")
     } else if n.abs() >= 100.0 {
@@ -62,13 +65,34 @@ fn chart_view(chart: Chart) -> AnyElement {
         Chart::Spark {
             points, threshold, ..
         } => {
+            let points: Vec<f64> = points.into_iter().filter(|v| v.is_finite()).collect();
+            if points.is_empty() {
+                return line.into_element();
+            }
+            let threshold = threshold.filter(|v| v.is_finite());
             let (low, high) = points
                 .iter()
                 .chain(threshold.iter())
                 .fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
             let low = low.min(0.0);
             let range = (high - low).max(f64::EPSILON);
-            let height = |v: f64| ((v - low) / range) as f32 * HIGH;
+            let height = |v: f64| (((v - low) / range) as f32 * HIGH).clamp(0.0, HIGH);
+            // Downsample wide series so bars never collapse below 1px or overflow WIDE.
+            let drawn: Vec<f64> = if points.len() > 100 {
+                let bins = 100;
+                (0..bins)
+                    .map(|i| {
+                        let a = i * points.len() / bins;
+                        let b = ((i + 1) * points.len() / bins).max(a + 1).min(points.len());
+                        points[a..b]
+                            .iter()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    })
+                    .collect()
+            } else {
+                points.clone()
+            };
             let mut picture = view()
                 .relative()
                 .flex_row()
@@ -76,9 +100,10 @@ fn chart_view(chart: Chart) -> AnyElement {
                 .gap(px(1.0))
                 .w(px(WIDE))
                 .h(px(HIGH))
+                .overflow_hidden()
                 .border_b_1()
                 .border_color(separator());
-            for v in &points {
+            for v in &drawn {
                 picture = picture.child(
                     view()
                         .flex_1()
@@ -94,7 +119,7 @@ fn chart_view(chart: Chart) -> AnyElement {
                         .absolute()
                         .left(px(0.0))
                         .right(px(0.0))
-                        .bottom(px(height(t)))
+                        .bottom(px(height(t).clamp(0.0, HIGH - 1.0)))
                         .h(px(1.0))
                         .bg(red()),
                 );
@@ -119,9 +144,11 @@ fn chart_view(chart: Chart) -> AnyElement {
             line.child(picture).child(note(words)).into_element()
         }
         Chart::Columns { columns, limit, .. } => {
+            let limit = limit.filter(|l| l.is_finite() && *l > 0.0);
             let most = columns
                 .iter()
-                .map(|(lead, rest)| lead + rest)
+                .map(|(lead, rest)| lead.max(0.0) + rest.max(0.0))
+                .filter(|v| v.is_finite())
                 .chain(limit)
                 .fold(1.0_f64, f64::max);
             let mut picture = view()
@@ -131,10 +158,13 @@ fn chart_view(chart: Chart) -> AnyElement {
                 .gap(px(2.0))
                 .w(px(WIDE))
                 .h(px(HIGH))
+                .overflow_hidden()
                 .border_b_1()
                 .border_color(separator());
             for (lead, rest) in &columns {
-                let near = limit.is_some_and(|l| (lead + rest) >= l * 0.8);
+                let lead = if lead.is_finite() { lead.max(0.0) } else { 0.0 };
+                let rest = if rest.is_finite() { rest.max(0.0) } else { 0.0 };
+                let near = limit.is_some_and(|l| rest >= l * 0.8);
                 let tint = if near { orange() } else { green() };
                 picture = picture.child(
                     view()
@@ -142,30 +172,33 @@ fn chart_view(chart: Chart) -> AnyElement {
                         .child(
                             // The cold start sits under the run's own time.
                             view()
-                                .h(px(((*rest / most) as f32 * HIGH).max(1.0)))
+                                .h(px(((rest / most) as f32 * HIGH).clamp(1.0, HIGH)))
                                 .rounded_t(px(1.0))
                                 .bg(tint),
                         )
                         .child(
                             view()
-                                .h(px((*lead / most) as f32 * HIGH))
+                                .h(px(((lead / most) as f32 * HIGH).clamp(0.0, HIGH)))
                                 .bg(tint.opacity(0.4)),
                         ),
                 );
             }
-            if limit.is_some() {
-                // The timeout, along the top.
+            if let Some(l) = limit {
+                // Where the timeout sits on the same scale as the runs.
                 picture = picture.child(
                     view()
                         .absolute()
                         .left(px(0.0))
                         .right(px(0.0))
-                        .top(px(0.0))
+                        .bottom(px(((l / most) as f32 * HIGH).clamp(0.0, HIGH - 1.0)))
                         .h(px(1.0))
                         .bg(red().opacity(0.6)),
                 );
             }
-            let last = columns.last().map(|(l, r)| l + r).unwrap_or(0.0);
+            let last = columns
+                .last()
+                .map(|(l, r)| l.max(0.0) + r.max(0.0))
+                .unwrap_or(0.0);
             let cold = columns.iter().filter(|(l, _)| *l > 0.0).count();
             let mut words = format!(
                 "{} {} · {} {}",
@@ -183,10 +216,18 @@ fn chart_view(chart: Chart) -> AnyElement {
             line.child(picture).child(note(words)).into_element()
         }
         Chart::Rows { rows, .. } => {
-            let most = rows.iter().map(|r| r.1).fold(f64::MIN_POSITIVE, f64::max);
+            let most = rows
+                .iter()
+                .map(|r| r.1)
+                .filter(|v| v.is_finite())
+                .fold(f64::MIN_POSITIVE, f64::max);
             let mut list = view().gap(px(3.0));
             for (name, value) in rows {
-                let share = (value / most) as f32;
+                let share = if value.is_finite() {
+                    (value / most).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
                 list = list.child(
                     view()
                         .flex_row()
@@ -196,7 +237,8 @@ fn chart_view(chart: Chart) -> AnyElement {
                             text(label(&name))
                                 .w(px(150.0))
                                 .text_size(small())
-                                .text_color(label_text()),
+                                .text_color(label_text())
+                                .truncate(),
                         )
                         .child(
                             view()
@@ -220,7 +262,11 @@ fn chart_view(chart: Chart) -> AnyElement {
             if let Some(muted) = muted {
                 return line.child(note(label(&muted))).into_element();
             }
-            let share = (used / total.max(1.0)).clamp(0.0, 1.0) as f32;
+            let share = if used.is_finite() && total.is_finite() {
+                (used / total.max(1.0)).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
             let tint = if share >= 0.9 { orange() } else { green() };
             line.child(
                 view()
@@ -243,7 +289,10 @@ fn chart_view(chart: Chart) -> AnyElement {
             .into_element()
         }
         Chart::Flow { parts, .. } => {
-            let all: u64 = parts.iter().map(|p| p.1).sum::<u64>().max(1);
+            let all: u64 = parts
+                .iter()
+                .fold(0u64, |acc, p| acc.saturating_add(p.1))
+                .max(1);
             let tints = [green(), accent(), orange(), red()];
             let mut strip = view()
                 .flex_row()
@@ -278,39 +327,41 @@ pub fn more(
     when(
         move || more().is_some_and(|m| !m.2.is_empty()),
         move || {
-            let (heading, columns, rows) = more().unwrap_or_default();
-            let widths = [110.0, 90.0];
-            let mut list = view().gap(px(1.0));
-            let mut head = view().flex_row().gap(px(8.0));
-            for (i, c) in columns.iter().enumerate() {
-                let cell = text(label(c))
-                    .text_size(small())
-                    .text_color(tertiary_text());
-                head = head.child(match widths.get(i) {
-                    Some(w) => cell.w(px(*w)),
-                    None => cell.flex_1(),
-                });
-            }
-            list = list.child(head);
-            for row in rows {
-                let mut line = view().flex_row().gap(px(8.0));
-                for (i, value) in row.into_iter().enumerate() {
-                    let cell = text(value)
+            dynamic(move || {
+                let (heading, columns, rows) = more().unwrap_or_default();
+                let widths = [110.0, 90.0];
+                let mut list = view().gap(px(1.0));
+                let mut head = view().flex_row().gap(px(8.0));
+                for (i, c) in columns.iter().enumerate() {
+                    let cell = text(label(c))
                         .text_size(small())
-                        .font_family(MONO)
-                        .selectable(true)
-                        .truncate();
-                    line = line.child(match widths.get(i) {
+                        .text_color(tertiary_text());
+                    head = head.child(match widths.get(i) {
                         Some(w) => cell.w(px(*w)),
                         None => cell.flex_1(),
                     });
                 }
-                list = list.child(line);
-            }
-            view()
-                .gap(px(6.0))
-                .child(section(move || label(&heading)))
-                .child(list)
+                list = list.child(head);
+                for row in rows {
+                    let mut line = view().flex_row().gap(px(8.0));
+                    for (i, value) in row.into_iter().enumerate() {
+                        let cell = text(value)
+                            .text_size(small())
+                            .font_family(MONO)
+                            .selectable(true)
+                            .truncate();
+                        line = line.child(match widths.get(i) {
+                            Some(w) => cell.w(px(*w)),
+                            None => cell.flex_1(),
+                        });
+                    }
+                    list = list.child(line);
+                }
+                view()
+                    .gap(px(6.0))
+                    .child(section(move || label(&heading)))
+                    .child(list)
+            })
         },
     )
 }

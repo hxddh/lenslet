@@ -196,17 +196,33 @@ fn with_timeout(mut run: Run, timeout_ms: Option<u64>) -> Run {
 /// invocation at a time, so the lines of the others running beside it (in
 /// streams of their own) are never taken for this one's.
 pub fn read(events: &[Event], request_id: &str) -> Option<Run> {
-    let start = events.iter().position(|e| e.message.contains(request_id))?;
+    let start = events
+        .iter()
+        .position(|e| {
+            e.message
+                .starts_with(&format!("START RequestId: {request_id}"))
+                || (e.message.contains("\"platform.start\"") && e.message.contains(request_id))
+        })
+        .or_else(|| events.iter().position(|e| e.message.contains(request_id)))?;
     let stream = events[start].stream.as_str();
     let mut run = Run::default();
-    for event in events[start..]
+    for (idx, event) in events[start..]
         .iter()
         .filter(|e| e.stream == stream)
         .map(|e| e.message.as_str())
+        .enumerate()
     {
+        // Stop if another invocation began in the same stream without a REPORT
+        // for ours.
+        if idx > 0 && is_other_start(event, request_id) {
+            break;
+        }
         let report = is_report(event, request_id);
         if report {
-            run.failure = run.failure.or_else(|| report_failure(event));
+            match report_status(event) {
+                Some("success") => run.failure = None,
+                _ => run.failure = run.failure.or_else(|| report_failure(event)),
+            }
             run.report = spent(event);
         } else if run.failure.is_none() {
             run.failure = printed_failure(event);
@@ -220,9 +236,30 @@ pub fn read(events: &[Event], request_id: &str) -> Option<Run> {
     Some(run)
 }
 
+fn is_other_start(event: &str, request_id: &str) -> bool {
+    (event.starts_with("START RequestId:") && !event.contains(request_id))
+        || (event.contains("\"platform.start\"") && !event.contains(request_id))
+}
+
 fn is_report(event: &str, request_id: &str) -> bool {
-    event.contains(&format!("REPORT RequestId: {request_id}"))
+    event
+        .strip_prefix("REPORT RequestId: ")
+        .and_then(|rest| rest.strip_prefix(request_id))
+        .is_some_and(|after| after.is_empty() || after.starts_with(['\t', ' ', '\r', '\n']))
         || (event.contains("\"platform.report\"") && event.contains(request_id))
+}
+
+fn report_status(event: &str) -> Option<&str> {
+    if event.trim_start().starts_with('{') {
+        // Handled cleanly in `report_failure`; quick check for explicit success.
+        if event.contains("\"status\":\"success\"") || event.contains("\"status\": \"success\"") {
+            return Some("success");
+        }
+        return None;
+    }
+    event
+        .split('\t')
+        .find_map(|f| f.trim().strip_prefix("Status:").map(str::trim))
 }
 
 /// What a log event says a run spent, if it is a `REPORT`.
@@ -267,7 +304,10 @@ fn spent(event: &str) -> Option<Report> {
 fn printed_failure(event: &str) -> Option<Failure> {
     let line = event.lines().next()?.trim();
     let rest = match line.strip_prefix("[ERROR]") {
-        Some(rest) => rest.trim(),
+        // Python runtime crashes format as `[ERROR] ValueError: ...`;
+        // Python's own `logging.error()` emits `[ERROR]\t<timestamp>\t...`.
+        Some(rest) if !rest.starts_with('\t') => rest.trim(),
+        Some(_) => return None,
         None => line.split("\tERROR\t").nth(1)?.trim(),
     };
     let (code, message) = rest
@@ -306,6 +346,9 @@ fn report_failure(event: &str) -> Option<Failure> {
             .find_map(|f| f.trim().strip_prefix(name).map(|v| v.trim().to_string()))
     };
     let status = field("Status:")?;
+    if status == "success" {
+        return None;
+    }
     let code = field("Error Type:").unwrap_or_else(|| match status.as_str() {
         "timeout" => "Sandbox.Timedout".to_string(),
         other => other.to_string(),
@@ -340,8 +383,12 @@ pub async fn watch(emulator: Emulator, session: Session) {
         tokio::time::sleep(Duration::from_secs(1)).await;
         for call in session.calls_from(seen) {
             seen = call.seq + 1;
-            // A call Lambda refused never ran.
+            let dry_run = call.request.headers.iter().any(|(n, v)| {
+                n.eq_ignore_ascii_case("x-amz-invocation-type") && v.eq_ignore_ascii_case("DryRun")
+            });
+            // A call Lambda refused or DryRun never ran.
             if call.status < 300
+                && !dry_run
                 && call.function.is_none()
                 && let Some((function, request_id)) = invoked(&call)
             {
@@ -488,5 +535,36 @@ mod tests {
         };
         assert!(timed.near_timeout());
         assert!(spent("START RequestId: r").is_none());
+    }
+
+    #[test]
+    fn ignores_success_status_and_python_logging_error() {
+        let ok = events(&[
+            "START RequestId: s1 Version: $LATEST",
+            "[ERROR]\t2026-11-27T00:00:00.000Z\ts1\thandled warning in app code",
+            "REPORT RequestId: s1\tDuration: 5.00 ms\tStatus: success",
+        ]);
+        let run = read(&ok, "s1").unwrap();
+        assert!(run.ended);
+        assert!(
+            run.failure.is_none(),
+            "expected success, got {:?}",
+            run.failure
+        );
+    }
+
+    #[test]
+    fn stops_before_next_invocation_when_report_is_missing() {
+        let log = events(&[
+            "START RequestId: a1 Version: $LATEST",
+            "working on a1",
+            "START RequestId: a2 Version: $LATEST",
+            "[ERROR] RuntimeError: boom in a2",
+            "REPORT RequestId: a2\tDuration: 2.00 ms",
+        ]);
+        let a1 = read(&log, "a1").unwrap();
+        assert!(!a1.ended);
+        assert!(a1.failure.is_none(), "must not bleed a2's failure into a1");
+        assert_eq!(a1.lines.len(), 2);
     }
 }

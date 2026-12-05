@@ -155,6 +155,7 @@ pub fn label(en: &str) -> String {
         "Capacity used (last hour)" => "已用容量（近一小时）",
         "Stream records" => "流记录",
         "Not measured on macOS" => "macOS 上不测量内存",
+        "ARN or document" => "ARN 或文档",
         _ => return en.to_string(),
     };
     zh.to_string()
@@ -438,6 +439,7 @@ impl Ui {
             Page::Resource(service, name) => self.snap.with_untracked(|s| {
                 s.calls
                     .iter()
+                    .rev()
                     .filter(|c| c.failed() && !c.unsupported && c.touches(service, &name))
                     .map(|c| c.seq)
                     .collect()
@@ -695,32 +697,32 @@ impl Ui {
 
     async fn open_account_file(&self, path: std::path::PathBuf) {
         let ui = *self;
-        {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(e) => return ui.say(e.to_string()),
-            };
-            if let Page::Resource(..) = ui.page.get_untracked() {
-                ui.page.set(Page::Activity);
-            }
-            ui.hold(ts("Opening the account…", "正在打开账户…"));
-            match engine().open_account(text).await {
-                Ok(r) if r.failed == 0 => ui.say(format!(
-                    "{} {} {}",
-                    t("Opened the account: replayed", "已打开账户：重放了"),
-                    r.sent,
-                    t("calls", "次调用")
-                )),
-                Ok(r) => ui.say(format!(
-                    "{} {} {}, {} {}",
-                    t("Opened the account: replayed", "已打开账户：重放了"),
-                    r.sent,
-                    t("calls", "次调用"),
-                    r.failed,
-                    t("failed", "次失败")
-                )),
-                Err(e) => ui.say(engine_error(e)),
-            }
+        ui.hold(ts("Opening the account…", "正在打开账户…"));
+        let read = offload(move || std::fs::read_to_string(&path)).await;
+        let text = match read {
+            Some(Ok(text)) => text,
+            Some(Err(e)) => return ui.say(e.to_string()),
+            None => return ui.say(t("Could not read the file", "无法读取文件")),
+        };
+        if let Page::Resource(..) = ui.page.get_untracked() {
+            ui.page.set(Page::Activity);
+        }
+        match engine().open_account(text).await {
+            Ok(r) if r.failed == 0 => ui.say(format!(
+                "{} {} {}",
+                t("Opened the account: replayed", "已打开账户：重放了"),
+                r.sent,
+                t("calls", "次调用")
+            )),
+            Ok(r) => ui.say(format!(
+                "{} {} {}, {} {}",
+                t("Opened the account: replayed", "已打开账户：重放了"),
+                r.sent,
+                t("calls", "次调用"),
+                r.failed,
+                t("failed", "次失败")
+            )),
+            Err(e) => ui.say(engine_error(e)),
         }
     }
 
@@ -732,11 +734,17 @@ impl Ui {
                 .file_name("lenslet-session.json")
                 .button_label(t("Export", "导出"));
             if let Ok(Some(path)) = pick_save_path(dialog).await {
-                let json = session_json(&calls);
-                // What the calls sent is in it: its owner's alone.
-                match crate::account::write_private(&path, json.as_bytes()) {
-                    Ok(()) => ui.say(t("Exported the session", "已导出会话")),
-                    Err(e) => ui.say(e.to_string()),
+                ui.hold(ts("Exporting the session…", "正在导出会话…"));
+                let written = offload(move || {
+                    let json = session_json(&calls);
+                    // What the calls sent is in it: its owner's alone.
+                    crate::account::write_private(&path, json.as_bytes())
+                })
+                .await;
+                match written {
+                    Some(Ok(())) => ui.say(t("Exported the session", "已导出会话")),
+                    Some(Err(e)) => ui.say(e.to_string()),
+                    None => ui.say(t("Could not export the session", "无法导出会话")),
                 }
             }
         });
@@ -760,6 +768,15 @@ impl Ui {
             )),
         }
     }
+}
+
+/// Run blocking file or JSON work off the UI thread.
+async fn offload<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    rx.await.ok()
 }
 
 #[derive(Clone, Copy)]
@@ -837,7 +854,7 @@ pub fn bar_height() -> Points {
 
 #[component]
 pub fn App() -> impl IntoElement {
-    lang().set(system_lang());
+    set_lang(system_lang());
     let started = Engine::start(Engine::port_from_env());
     if let Ok(engine) = &started {
         let _ = ENGINE.set(engine.clone());

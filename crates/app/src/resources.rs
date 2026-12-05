@@ -100,28 +100,36 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
     }
     add("s3", buckets);
 
-    // DynamoDB: tables and their item counts.
+    // DynamoDB: tables and their item counts (read directly from state so
+    // background refreshes never consume read capacity or pollute CloudWatch).
     let mut tables = Vec::new();
-    if let Some(v) = ask
-        .json("dynamodb", "DynamoDB_20120810.ListTables", "1.0", json!({}))
-        .await
-    {
-        for name in strings(&v["TableNames"]).into_iter().take(MAX_ITEMS) {
-            let count = ask
-                .json(
-                    "dynamodb",
-                    "DynamoDB_20120810.Scan",
-                    "1.0",
-                    json!({"TableName": name, "Select": "COUNT"}),
-                )
-                .await
-                .and_then(|v| v["Count"].as_u64());
+    let mut exclusive_start: Option<String> = None;
+    for _ in 0..5 {
+        let mut body = json!({});
+        if let Some(start) = &exclusive_start {
+            body["ExclusiveStartTableName"] = json!(start);
+        }
+        let Some(v) = ask
+            .json("dynamodb", "DynamoDB_20120810.ListTables", "1.0", body)
+            .await
+        else {
+            break;
+        };
+        for name in strings(&v["TableNames"]) {
+            if tables.len() >= MAX_ITEMS {
+                break;
+            }
+            let count = emulator.table_item_count(&name);
             tables.push(Resource {
                 id: name.clone(),
                 name,
                 count,
                 ..Default::default()
             });
+        }
+        exclusive_start = v["LastEvaluatedTableName"].as_str().map(str::to_string);
+        if exclusive_start.is_none() || tables.len() >= MAX_ITEMS {
+            break;
         }
     }
     add("dynamodb", tables);
@@ -346,52 +354,76 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
     );
     // CloudWatch: your own metrics (not AWS's), and alarms.
     let mut watched = Vec::new();
-    if let Some(xml) = ask
-        .query("monitoring", "Action=ListMetrics&Version=2010-08-01")
-        .await
     {
         // Each set of dimensions a metric was put with is a metric of its own.
         let mut seen = std::collections::BTreeMap::new();
-        for metric in outer_blocks(&first_tag_raw(&xml, "Metrics"), "member") {
-            let dimensions = first_tag_raw(&metric, "Dimensions");
-            let own = metric.replacen(&dimensions, "", 1);
-            let namespace = first_tag(&own, "Namespace");
-            let name = first_tag(&own, "MetricName");
-            if namespace.is_empty() || name.is_empty() || namespace.starts_with("AWS/") {
-                continue;
+        let mut token: Option<String> = None;
+        for _ in 0..10 {
+            let mut form = "Action=ListMetrics&Version=2010-08-01".to_string();
+            if let Some(t) = &token {
+                form.push_str(&format!("&NextToken={}", encode(t)));
             }
-            let mut dimensions: Vec<(String, String)> = blocks(&dimensions, "member")
-                .iter()
-                .map(|d| (first_tag(d, "Name"), first_tag(d, "Value")))
-                .collect();
-            dimensions.sort();
-            let mut id = format!("{namespace}/{name}");
-            let mut shown = id.clone();
-            for (k, v) in &dimensions {
-                id.push_str(&format!("\n{k}={v}"));
-                shown.push_str(&format!(" · {k}={v}"));
+            let Some(xml) = ask.query("monitoring", &form).await else {
+                break;
+            };
+            for metric in outer_blocks(&first_tag_raw(&xml, "Metrics"), "member") {
+                let dimensions = first_tag_raw(&metric, "Dimensions");
+                let own = metric.replacen(&dimensions, "", 1);
+                let namespace = first_tag(&own, "Namespace");
+                let name = first_tag(&own, "MetricName");
+                if namespace.is_empty() || name.is_empty() || namespace.starts_with("AWS/") {
+                    continue;
+                }
+                let mut dimensions: Vec<(String, String)> = blocks(&dimensions, "member")
+                    .iter()
+                    .map(|d| (first_tag(d, "Name"), first_tag(d, "Value")))
+                    .collect();
+                dimensions.sort();
+                let mut shown = format!("{namespace}/{name}");
+                for (k, v) in &dimensions {
+                    shown.push_str(&format!(" · {k}={v}"));
+                }
+                let id = encode_metric_id(&namespace, &name, &dimensions);
+                seen.insert(shown, id);
             }
-            seen.insert(shown, id);
+            token = Some(first_tag(&xml, "NextToken")).filter(|t| !t.is_empty());
+            if token.is_none() || seen.len() >= MAX_ITEMS {
+                break;
+            }
         }
         watched.extend(seen.into_iter().take(MAX_ITEMS).map(|(name, id)| Resource {
-            id: format!("metric:{id}"),
+            id,
             name,
             ..Default::default()
         }));
     }
-    if let Some(xml) = ask
-        .query(
-            "monitoring",
-            &format!("Action=DescribeAlarms&Version=2010-08-01{ALARM_TYPES}"),
-        )
-        .await
     {
-        for name in tags(&xml, "AlarmName").into_iter().take(MAX_ITEMS) {
-            watched.push(Resource {
-                id: format!("alarm:{name}"),
-                name,
-                ..Default::default()
-            });
+        let mut alarm_count = 0;
+        let mut token: Option<String> = None;
+        for _ in 0..5 {
+            let mut form =
+                format!("Action=DescribeAlarms&Version=2010-08-01&MaxRecords=100{ALARM_TYPES}");
+            if let Some(t) = &token {
+                form.push_str(&format!("&NextToken={}", encode(t)));
+            }
+            let Some(xml) = ask.query("monitoring", &form).await else {
+                break;
+            };
+            for name in tags(&xml, "AlarmName") {
+                if alarm_count >= MAX_ITEMS {
+                    break;
+                }
+                watched.push(Resource {
+                    id: format!("alarm:{name}"),
+                    name,
+                    ..Default::default()
+                });
+                alarm_count += 1;
+            }
+            token = Some(first_tag(&xml, "NextToken")).filter(|t| !t.is_empty());
+            if token.is_none() || alarm_count >= MAX_ITEMS {
+                break;
+            }
         }
     }
     add("monitoring", watched);
@@ -682,9 +714,10 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 }
                 // What it holds, looked at where the engine keeps it: a
                 // peek receives nothing.
-                let name = id.rsplit('/').next().unwrap_or(id);
-                let held = emulator.peek(name, MAX_ROWS);
+                let name = id.trim_end_matches('/').rsplit('/').next().unwrap_or(id);
+                let (held, truncated) = emulator.peek(name, MAX_ROWS);
                 if !held.is_empty() {
+                    out.truncated = truncated;
                     out.columns = vec![
                         "Body".into(),
                         "State".into(),
@@ -762,7 +795,12 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 }
                 // Its runs lately, from their REPORTs: how long each took
                 // against its timeout, and the most memory any used.
-                let reports = reports(&ask, id).await;
+                let log_group = c["LoggingConfig"]["LogGroup"]
+                    .as_str()
+                    .filter(|g| !g.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("/aws/lambda/{id}"));
+                let reports = reports(&ask, &log_group).await;
                 if !reports.is_empty() {
                     let timeout = c["Timeout"].as_f64().map(|s| s * 1000.0);
                     out.charts.push(Chart::Columns {
@@ -778,7 +816,7 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                     });
                     let total = c["MemorySize"].as_f64().unwrap_or(0.0);
                     let used = reports.iter().map(|r| r.max_memory_mb).max().unwrap_or(0) as f64;
-                    if total > 0.0 {
+                    if total > 0.0 && (used > 0.0 || cfg!(target_os = "macos")) {
                         out.charts.push(Chart::Meter {
                             label: "Memory".into(),
                             used,
@@ -1101,16 +1139,15 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 // The last hour, minute by minute, of this metric with its
                 // own dimensions: each set of dimensions is a metric of its
                 // own, as CloudWatch keeps them.
-                let (metric, dimensions) = split_dimensions(metric);
-                let (namespace, name) = metric.rsplit_once('/').unwrap_or(("", metric));
+                let (namespace, name, dimensions) = parse_metric_id(metric);
                 for (k, v) in &dimensions {
                     out.fields.push((k.clone(), v.clone()));
                 }
                 let now = crate::session::now_ms() / 1000;
                 let form = format!(
                     "Action=GetMetricStatistics&Version=2010-08-01&Namespace={}&MetricName={}{}&StartTime={}&EndTime={}&Period=60&Statistics.member.1=Sum&Statistics.member.2=Average&Statistics.member.3=Maximum&Statistics.member.4=SampleCount",
-                    encode(namespace),
-                    encode(name),
+                    encode(&namespace),
+                    encode(&name),
                     dimensions_form(&dimensions),
                     epoch_iso(now.saturating_sub(3600)),
                     epoch_iso(now + 60)
@@ -1282,13 +1319,15 @@ pub async fn own_policies_allow(
     let ask = Ask { emulator };
     let q = |action: &str, rest: String| format!("Action={action}&Version=2010-05-08&{rest}");
     let mut documents = Vec::new();
-    if let Some(xml) = ask
-        .query(
-            "iam",
-            &q("ListRolePolicies", format!("RoleName={}", encode(role))),
-        )
-        .await
-    {
+    let mut marker: Option<String> = None;
+    for _ in 0..10 {
+        let mut rest = format!("RoleName={}", encode(role));
+        if let Some(m) = &marker {
+            rest.push_str(&format!("&Marker={}", encode(m)));
+        }
+        let Some(xml) = ask.query("iam", &q("ListRolePolicies", rest)).await else {
+            break;
+        };
         for name in tags(&first_tag_raw(&xml, "PolicyNames"), "member") {
             if name.starts_with("lenslet-") {
                 continue;
@@ -1306,17 +1345,22 @@ pub async fn own_policies_allow(
                 documents.push(percent_decode(&first_tag(&xml, "PolicyDocument")));
             }
         }
+        marker = (first_tag(&xml, "IsTruncated") == "true")
+            .then(|| first_tag(&xml, "Marker"))
+            .filter(|m| !m.is_empty());
+        if marker.is_none() {
+            break;
+        }
     }
-    if let Some(xml) = ask
-        .query(
-            "iam",
-            &q(
-                "ListAttachedRolePolicies",
-                format!("RoleName={}", encode(role)),
-            ),
-        )
-        .await
-    {
+    let mut marker: Option<String> = None;
+    for _ in 0..10 {
+        let mut rest = format!("RoleName={}", encode(role));
+        if let Some(m) = &marker {
+            rest.push_str(&format!("&Marker={}", encode(m)));
+        }
+        let Some(xml) = ask.query("iam", &q("ListAttachedRolePolicies", rest)).await else {
+            break;
+        };
         for arn in tags(&xml, "PolicyArn") {
             if arn.starts_with("arn:aws:iam::aws:policy/") {
                 continue;
@@ -1344,6 +1388,12 @@ pub async fn own_policies_allow(
                 documents.push(percent_decode(&first_tag(&xml, "Document")));
             }
         }
+        marker = (first_tag(&xml, "IsTruncated") == "true")
+            .then(|| first_tag(&xml, "Marker"))
+            .filter(|m| !m.is_empty());
+        if marker.is_none() {
+            break;
+        }
     }
     let own: Vec<lenslet_core::access::Access> = documents
         .iter()
@@ -1354,9 +1404,38 @@ pub async fn own_policies_allow(
             glob(
                 &has.action.to_ascii_lowercase(),
                 &need.action.to_ascii_lowercase(),
-            ) && glob(&has.resource, &need.resource)
+            ) && arn_allows(&has.resource, &need.resource)
         })
     })
+}
+
+/// Whether a policy statement's `Resource` (`has`) covers a Footprint ARN
+/// (`need`). Footprint ARNs leave region and account as `*` (e.g.
+/// `arn:aws:dynamodb:*:*:table/orders`), whereas real least-privilege user
+/// policies name the account's concrete region and account id
+/// (`arn:aws:dynamodb:us-east-1:000000000000:table/orders`).
+fn arn_allows(has: &str, need: &str) -> bool {
+    if glob(has, need) {
+        return true;
+    }
+    fn split(s: &str) -> Option<[&str; 6]> {
+        let mut parts = s.splitn(6, ':');
+        let arn = [
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+        ];
+        (arn[0] == "arn").then_some(arn)
+    }
+    let (Some(h), Some(n)) = (split(has), split(need)) else {
+        return false;
+    };
+    let region_ok = glob(h[3], n[3]) || (n[3] == "*" && glob(h[3], crate::engine::REGION));
+    let account_ok = glob(h[4], n[4]) || (n[4] == "*" && glob(h[4], crate::engine::ACCOUNT));
+    glob(h[1], n[1]) && glob(h[2], n[2]) && region_ok && account_ok && glob(h[5], n[5])
 }
 
 /// Whether `pattern` (IAM's `*` and `?`) matches `text`.
@@ -1790,13 +1869,43 @@ mod tests {
         let metrics = outer_blocks(&first_tag_raw(xml, "Metrics"), "member");
         assert_eq!(metrics.len(), 2);
         assert!(metrics[0].contains("<Name>Queue</Name>") && metrics[0].contains("Depth"));
-        let (head, dims) = split_dimensions("Shop/Depth\nQueue=jobs");
-        assert_eq!(head, "Shop/Depth");
+        let (ns, metric, dims) = parse_metric_id("Shop/Depth\nQueue=jobs");
+        assert_eq!((ns.as_str(), metric.as_str()), ("Shop", "Depth"));
         assert_eq!(dims, vec![("Queue".to_string(), "jobs".to_string())]);
         assert_eq!(
             dimensions_form(&dims),
             "&Dimensions.member.1.Name=Queue&Dimensions.member.1.Value=jobs"
         );
+
+        let special_dims = vec![
+            ("env".to_string(), "a=b".to_string()),
+            ("path".to_string(), "v1/orders".to_string()),
+        ];
+        let encoded = encode_metric_id("AWS/Custom/NS", "Latency/ms", &special_dims);
+        let (ns, name, parsed_dims) = parse_metric_id(&encoded);
+        assert_eq!(ns, "AWS/Custom/NS");
+        assert_eq!(name, "Latency/ms");
+        assert_eq!(parsed_dims, special_dims);
+    }
+
+    #[test]
+    fn concrete_local_arns_satisfy_footprint_wildcard_arns() {
+        assert!(arn_allows(
+            "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
+            "arn:aws:dynamodb:*:*:table/orders"
+        ));
+        assert!(arn_allows(
+            "arn:aws:s3:::demo-bucket/*",
+            "arn:aws:s3:::demo-bucket/*"
+        ));
+        assert!(!arn_allows(
+            "arn:aws:dynamodb:eu-west-1:000000000000:table/orders",
+            "arn:aws:dynamodb:*:*:table/orders"
+        ));
+        assert!(!arn_allows(
+            "arn:aws:dynamodb:us-east-1:111111111111:table/orders",
+            "arn:aws:dynamodb:*:*:table/orders"
+        ));
     }
 
     #[test]
@@ -1874,16 +1983,41 @@ fn amount(n: f64) -> String {
 /// asked for composite ones too.
 const ALARM_TYPES: &str = "&AlarmTypes.member.1=MetricAlarm&AlarmTypes.member.2=CompositeAlarm";
 
-/// A listed metric's id past `metric:`: its namespace and name, then each
-/// dimension on a line of its own.
-fn split_dimensions(metric: &str) -> (&str, Vec<(String, String)>) {
+/// Encode a metric's namespace, name and sorted dimensions into an unambiguous
+/// `Resource.id` (`metric:["ns","name",[["k","v"]]]`), safe for `/` in metric
+/// names and `=` or newlines in dimension names/values.
+fn encode_metric_id(namespace: &str, name: &str, dimensions: &[(String, String)]) -> String {
+    format!("metric:{}", json!([namespace, name, dimensions]))
+}
+
+/// Decode a listed metric's id past `metric:`: JSON array when encoded by
+/// [`encode_metric_id`], falling back to the legacy `ns/name\nk=v` form.
+fn parse_metric_id(metric: &str) -> (String, String, Vec<(String, String)>) {
+    if let Ok(serde_json::Value::Array(parts)) = serde_json::from_str::<serde_json::Value>(metric)
+        && parts.len() == 3
+        && let (Some(ns), Some(name), Some(dims)) =
+            (parts[0].as_str(), parts[1].as_str(), parts[2].as_array())
+    {
+        let dimensions = dims
+            .iter()
+            .filter_map(|d| {
+                let pair = d.as_array()?;
+                Some((
+                    pair.first()?.as_str()?.to_string(),
+                    pair.get(1)?.as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        return (ns.to_string(), name.to_string(), dimensions);
+    }
     let mut lines = metric.split('\n');
     let head = lines.next().unwrap_or_default();
+    let (namespace, name) = head.rsplit_once('/').unwrap_or(("", head));
     let dimensions = lines
         .filter_map(|l| l.split_once('='))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    (head, dimensions)
+    (namespace.to_string(), name.to_string(), dimensions)
 }
 
 fn dimensions_form(dimensions: &[(String, String)]) -> String {
@@ -1912,12 +2046,14 @@ async fn series(
     period: u64,
 ) -> Vec<f64> {
     let now = crate::session::now_ms() / 1000;
+    // Keep within CloudWatch's 1,440-datapoint cap for high-resolution periods.
+    let window = 3600u64.min(period.max(1).saturating_mul(1400));
     let form = format!(
         "Action=GetMetricStatistics&Version=2010-08-01&Namespace={}&MetricName={}{}&StartTime={}&EndTime={}&Period={period}&Statistics.member.1={}",
         encode(namespace),
         encode(name),
         dimensions_form(dimensions),
-        epoch_iso(now.saturating_sub(3600)),
+        epoch_iso(now.saturating_sub(window)),
         epoch_iso(now + 60),
         encode(statistic)
     );
@@ -1929,33 +2065,46 @@ async fn series(
         .filter_map(|p| {
             let at = first_tag(p, "Timestamp");
             (!at.is_empty()).then_some(())?;
-            Some((at, first_tag(p, statistic).parse::<f64>().ok()?))
+            let val = first_tag(p, statistic).parse::<f64>().ok()?;
+            val.is_finite().then_some((at, val))
         })
         .collect();
     points.sort_by(|a, b| a.0.cmp(&b.0));
     points.into_iter().map(|p| p.1).collect()
 }
 
-/// The last REPORTs of the function `name`, oldest first: at most 30.
-async fn reports(ask: &Ask<'_>, name: &str) -> Vec<crate::functions::Report> {
+/// The last REPORTs of `log_group`, oldest first: at most 30.
+async fn reports(ask: &Ask<'_>, log_group: &str) -> Vec<crate::functions::Report> {
     let since = crate::session::now_ms().saturating_sub(3_600_000);
-    let Some(v) = ask
-        .json(
-            "logs",
-            "Logs_20140328.FilterLogEvents",
-            "1.1",
-            json!({"logGroupName": format!("/aws/lambda/{name}"), "startTime": since, "limit": 10_000}),
-        )
-        .await
-    else {
-        return Vec::new();
-    };
-    let mut reports: Vec<crate::functions::Report> = v["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| crate::functions::report_of(e["message"].as_str()?))
-        .collect();
+    let mut reports = Vec::new();
+    let mut token: Option<String> = None;
+    for _ in 0..6 {
+        let mut body = json!({
+            "logGroupName": log_group,
+            "startTime": since,
+            "limit": 10_000
+        });
+        if let Some(t) = &token {
+            body["nextToken"] = json!(t);
+        }
+        let Some(v) = ask
+            .json("logs", "Logs_20140328.FilterLogEvents", "1.1", body)
+            .await
+        else {
+            break;
+        };
+        reports.extend(
+            v["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| crate::functions::report_of(e["message"].as_str()?)),
+        );
+        token = v["nextToken"].as_str().map(str::to_string);
+        if token.is_none() {
+            break;
+        }
+    }
     let past = reports.len().saturating_sub(30);
     reports.drain(..past);
     reports
@@ -1965,26 +2114,38 @@ async fn reports(ask: &Ask<'_>, name: &str) -> Vec<crate::functions::Report> {
 /// happened, and to which item. Reading a stream takes nothing from it.
 async fn stream_records(ask: &Ask<'_>, stream: &str) -> Vec<Vec<String>> {
     let target = |op: &str| format!("DynamoDBStreams_20120810.{op}");
-    let Some(described) = ask
-        .json(
-            "dynamodb",
-            &target("DescribeStream"),
-            "1.0",
-            json!({"StreamArn": stream}),
-        )
-        .await
-    else {
-        return Vec::new();
-    };
-    let mut records = Vec::new();
-    for shard in described["StreamDescription"]["Shards"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let Some(id) = shard["ShardId"].as_str() else {
-            continue;
+    let mut shard_ids = Vec::new();
+    let mut exclusive_start: Option<String> = None;
+    for _ in 0..5 {
+        let mut body = json!({"StreamArn": stream});
+        if let Some(s) = &exclusive_start {
+            body["ExclusiveStartShardId"] = json!(s);
+        }
+        let Some(described) = ask
+            .json("dynamodb", &target("DescribeStream"), "1.0", body)
+            .await
+        else {
+            break;
         };
+        for shard in described["StreamDescription"]["Shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = shard["ShardId"].as_str() {
+                shard_ids.push(id.to_string());
+            }
+        }
+        exclusive_start = described["StreamDescription"]["LastEvaluatedShardId"]
+            .as_str()
+            .map(str::to_string);
+        if exclusive_start.is_none() || shard_ids.len() >= 100 {
+            break;
+        }
+    }
+    // Prefer the most recent shards first if there were many splits.
+    let mut rows: Vec<(f64, String, Vec<String>)> = Vec::new();
+    for id in shard_ids.iter().rev().take(16) {
         let Some(iterator) = ask
             .json(
                 "dynamodb",
@@ -1996,49 +2157,61 @@ async fn stream_records(ask: &Ask<'_>, stream: &str) -> Vec<Vec<String>> {
         else {
             continue;
         };
-        let Some(iterator) = iterator["ShardIterator"].as_str() else {
-            continue;
-        };
-        if let Some(got) = ask
-            .json(
-                "dynamodb",
-                &target("GetRecords"),
-                "1.0",
-                json!({"ShardIterator": iterator, "Limit": 1000}),
-            )
-            .await
-        {
-            records.extend(got["Records"].as_array().into_iter().flatten().cloned());
+        let mut next = iterator["ShardIterator"].as_str().map(str::to_string);
+        for _ in 0..20 {
+            let Some(iter) = next.take() else { break };
+            let Some(got) = ask
+                .json(
+                    "dynamodb",
+                    &target("GetRecords"),
+                    "1.0",
+                    json!({"ShardIterator": iter, "Limit": 1000}),
+                )
+                .await
+            else {
+                break;
+            };
+            let batch = got["Records"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            for r in batch {
+                let at = r["dynamodb"]["ApproximateCreationDateTime"]
+                    .as_f64()
+                    .unwrap_or(0.0);
+                let seq = r["dynamodb"]["SequenceNumber"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let keys = r["dynamodb"]["Keys"]
+                    .as_object()
+                    .map(|k| {
+                        k.iter()
+                            .map(|(name, v)| format!("{name}={}", attribute_label(v)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                rows.push((
+                    at,
+                    seq,
+                    vec![
+                        // Seconds, as DynamoDB Streams gives them.
+                        clock((at * 1000.0) as u64),
+                        r["eventName"].as_str().unwrap_or_default().to_string(),
+                        keys,
+                    ],
+                ));
+            }
+            if batch.is_empty() {
+                break;
+            }
+            next = got["NextShardIterator"].as_str().map(str::to_string);
         }
     }
-    let mut rows: Vec<(f64, Vec<String>)> = records
-        .iter()
-        .map(|r| {
-            let at = r["dynamodb"]["ApproximateCreationDateTime"]
-                .as_f64()
-                .unwrap_or(0.0);
-            let keys = r["dynamodb"]["Keys"]
-                .as_object()
-                .map(|k| {
-                    k.iter()
-                        .map(|(name, v)| format!("{name}={}", attribute_label(v)))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            (
-                at,
-                vec![
-                    // Seconds, as DynamoDB Streams gives them.
-                    clock((at * 1000.0) as u64),
-                    r["eventName"].as_str().unwrap_or_default().to_string(),
-                    keys,
-                ],
-            )
-        })
-        .collect();
-    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
-    rows.into_iter().take(50).map(|r| r.1).collect()
+    rows.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.len().cmp(&a.1.len()))
+            .then_with(|| b.1.cmp(&a.1))
+    });
+    rows.into_iter().take(50).map(|r| r.2).collect()
 }
 
 /// `2026-11-29T10:00:00Z` from seconds since the epoch: days to a civil date

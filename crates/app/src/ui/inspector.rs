@@ -475,7 +475,7 @@ fn summary(ui: Ui, call: Held) -> impl IntoElement {
                     ui.spawn(async move {
                         match done.await {
                             Ok(()) => ui.say(format!("{} {role}", t("Allowed for", "已授权给"))),
-                            Err(e) => ui.say(e),
+                            Err(e) => ui.say(super::engine_error(e)),
                         }
                     });
                 },
@@ -512,9 +512,9 @@ fn summary(ui: Ui, call: Held) -> impl IntoElement {
                         match done.await {
                             Ok(()) => ui.say(t(
                                 "Fixed: it stays through Rewind. Rewind and Run Again to try it.",
-                                "已修复：倒回后依然保留。点“回到之前并再运行”试试。",
+                                "已修复：回到之前后依然保留。点“回到之前并再运行”试试。",
                             )),
-                            Err(e) => ui.say(e),
+                            Err(e) => ui.say(super::engine_error(e)),
                         }
                     });
                 },
