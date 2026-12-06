@@ -33,6 +33,13 @@ const SERVICES: &[(&str, &str)] = &[
     ("cognito-idp", "cognito-idp"),
     ("cognito-identity-provider", "cognito-idp"),
     ("firehose", "firehose"),
+    ("apigateway", "apigateway"),
+    ("apigatewayv2", "apigateway"),
+    ("api-gateway", "apigateway"),
+    ("execute-api", "execute-api"),
+    ("ses", "ses"),
+    ("sesv2", "ses"),
+    ("email", "ses"),
 ];
 
 fn main() {

@@ -1,3 +1,60 @@
+# Lenslet 21.0.0
+
+The same window, now ready for real-world backends end to end: HTTP APIs
+and outbound email join the call tree, every active region is followed
+automatically with zero extra UI, Lambda out-of-memory gets a one-click
+fix, and terminal scripts or coding agents can inspect the live session
+from the CLI.
+
+## API Gateway (v1 & v2) and SES
+- **API Gateway REST (v1) and HTTP/WebSocket (v2).** Deployed stages run
+  in-process behind Lenslet's loopback endpoint
+  (`/_aws/execute-api/{api-id}/{stage}/…` and `{api-id}.execute-api.localhost`).
+  Unsigned HTTP requests to your local API are recorded as `execute-api`
+  with their method, route, and downstream Lambda / DynamoDB calls in one
+  call tree; API Gateway v2 `ApiEndpoint` values are localized to plain
+  HTTP; minted API, resource, route, integration, and deployment IDs are
+  followed through Rewind and saved accounts.
+- **SES (v1 & v2) with zero-intrusion sent email peek.** Verified
+  identities appear in the sidebar with their sent email counts; opening
+  an identity (or **Sent emails**) shows every accepted email (`From`,
+  `To`, `Subject`, `Body`, `Age`, `Message ID`) read directly from engine
+  state.
+
+## Automatic multi-Region following
+- **Zero-UI region discovery.** Single-region sessions in `us-east-1` look
+  unchanged. When your code calls any other region (e.g. `ap-northeast-1`,
+  `eu-west-1`), Lenslet automatically tracks active regions, refreshes
+  regional resources across all of them with a subtle ` (region)` suffix
+  on non-default regions, and routes resource inspection, SQS peek,
+  DynamoDB item counts, Lambda log watching, Step Functions watching, and
+  one-click fixes to the resource's own region.
+
+## Lambda out-of-memory diagnosis and fix
+- **One-click `Set memory to … MB`.** Failed Lambda invocations with OOM
+  errors or `Runtime.ExitError` near their memory limit now diagnose as
+  out of memory and offer a one-click memory increase that stands through
+  Rewind and Run Again, retires independently from `Timeout` fixes when
+  your code sets `MemorySize`, and provides a copyable boto3 snippet.
+
+## CLI and local read-only inspection
+- **Open a project directly:** `lenslet /path/to/project` launches the
+  window in that folder.
+- **Read-only CLI & loopback API (`/_lenslet/v1/…`):** `lenslet status`,
+  `lenslet diagnosis`, `lenslet calls [--failed] [--service S] [--region R]`,
+  `lenslet call <SEQ>`, `lenslet policy`, and `lenslet resources` (all
+  supporting `--json`) let scripts and coding agents read the exact same
+  causal chain, Lambda logs, and least-privilege IAM policy as the GUI.
+  Cross-origin browser requests and non-GET methods are rejected, and
+  inspection requests are never recorded as AWS calls.
+
+## Under the hood
+- Patched `aws-emulator`'s `build-support` crate to only emit
+  `cargo::rerun-if-changed` for existing test paths, avoiding unnecessary
+  recompiles of 40+ emulator services on incremental builds.
+- New end-to-end test (`v21`) covering API Gateway v1/v2, SES sent email
+  peek, multi-Region DynamoDB, and `/_lenslet/v1/…`.
+
 # Lenslet 20.0.1
 
 Sharpening 20.0.0: faster snapshots, exact local fix retirement,

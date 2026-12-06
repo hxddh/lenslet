@@ -112,7 +112,25 @@ pub async fn run(
     request_id: &str,
     since_ms: u64,
 ) -> Option<Run> {
-    let ask = Ask::new(emulator);
+    run_in(
+        emulator,
+        function,
+        request_id,
+        since_ms,
+        crate::engine::REGION,
+    )
+    .await
+}
+
+/// [`run`], in `region`.
+pub async fn run_in(
+    emulator: &Emulator,
+    function: &str,
+    request_id: &str,
+    since_ms: u64,
+    region: &str,
+) -> Option<Run> {
+    let ask = Ask::for_region(emulator, region);
     let (group, timeout_ms) = configuration(&ask, function).await;
     let events = events(&ask, &group, since_ms).await?;
     read(&events, request_id).map(|run| with_timeout(run, timeout_ms))
@@ -377,7 +395,7 @@ pub async fn watch(emulator: Emulator, session: Session) {
         at_ms: u64,
         generation: u64,
     }
-    let mut pending: HashMap<String, Vec<Pending>> = HashMap::new();
+    let mut pending: HashMap<(String, String), Vec<Pending>> = HashMap::new();
     let mut seen = 0usize;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -392,18 +410,24 @@ pub async fn watch(emulator: Emulator, session: Session) {
                 && call.function.is_none()
                 && let Some((function, request_id)) = invoked(&call)
             {
-                pending.entry(function).or_default().push(Pending {
-                    seq: call.seq,
-                    request_id,
-                    at_ms: call.at_ms,
-                    generation: call.generation,
-                });
+                let region = call
+                    .region
+                    .clone()
+                    .unwrap_or_else(|| crate::engine::REGION.to_string());
+                pending
+                    .entry((region, function))
+                    .or_default()
+                    .push(Pending {
+                        seq: call.seq,
+                        request_id,
+                        at_ms: call.at_ms,
+                        generation: call.generation,
+                    });
             }
         }
         let generation = session.generation();
         let now = crate::session::now_ms();
-        let ask = Ask::new(&emulator);
-        for (function, runs) in pending.iter_mut() {
+        for ((region, function), runs) in pending.iter_mut() {
             // The account it ran in is gone, or it has had its time.
             runs.retain(|p| {
                 p.generation == generation
@@ -412,6 +436,7 @@ pub async fn watch(emulator: Emulator, session: Session) {
             let Some(since) = runs.iter().map(|p| p.at_ms).min() else {
                 continue;
             };
+            let ask = Ask::for_region(&emulator, region);
             let (group, timeout_ms) = configuration(&ask, function).await;
             let Some(events) = events(&ask, &group, since).await else {
                 continue;

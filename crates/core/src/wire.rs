@@ -90,8 +90,10 @@ pub fn wire_info(headers: &HeaderMap, path: &str) -> Wire {
 
 /// The service of a call made with no signature at all, as some are by
 /// design: Cognito's sign-up and sign-in (`X-Amz-Target:
-/// AWSCognitoIdentityProviderService.SignUp`), and its hosted OAuth and OpenID
-/// endpoints (`/oauth2/token`, `/.well-known/jwks.json`).
+/// AWSCognitoIdentityProviderService.SignUp`), its hosted OAuth and OpenID
+/// endpoints (`/oauth2/token`, `/.well-known/jwks.json`), and API Gateway's
+/// `execute-api` data plane (`/_aws/execute-api/{api-id}/…` or
+/// `{api-id}.execute-api.…`).
 fn unsigned_service(headers: &HeaderMap, path: &str) -> Option<&'static str> {
     let target = headers
         .get("x-amz-target")
@@ -101,7 +103,21 @@ fn unsigned_service(headers: &HeaderMap, path: &str) -> Option<&'static str> {
     let cognito = target.starts_with("AWSCognitoIdentityProviderService.")
         || path.starts_with("/oauth2/")
         || path.contains("/.well-known/");
-    cognito.then_some("cognito-idp")
+    if cognito {
+        return Some("cognito-idp");
+    }
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(strip_port)
+        .unwrap_or_default();
+    let execute_api = path.starts_with("/_aws/execute-api/")
+        || path
+            .strip_prefix("/_aws/")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|seg| seg.contains(".execute-api."))
+        || host.contains(".execute-api.");
+    execute_api.then_some("execute-api")
 }
 
 /// Parse `attempt=2; max=3` from `amz-sdk-request`.
@@ -844,5 +860,26 @@ mod tests {
             "cognito-idp"
         );
         assert_eq!(wire_info(&none, "/").service, "aws");
+        assert_eq!(
+            wire_info(&none, "/_aws/execute-api/abc123def0/prod/orders").service,
+            "execute-api"
+        );
+        assert_eq!(
+            wire_info(
+                &none,
+                "/_aws/abc123def0.execute-api.us-east-1.amazonaws.com/prod/orders"
+            )
+            .service,
+            "execute-api"
+        );
+        let mut apigw_host = HeaderMap::new();
+        apigw_host.insert(
+            "host",
+            "abc123def0.execute-api.localhost:4510".parse().unwrap(),
+        );
+        assert_eq!(
+            wire_info(&apigw_host, "/prod/orders").service,
+            "execute-api"
+        );
     }
 }

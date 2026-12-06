@@ -14,6 +14,8 @@ use crate::{emulator::Emulator, resources::Ask, session::Sent};
 pub enum Fix {
     /// A function's timeout, in seconds.
     Timeout { function: String, seconds: u64 },
+    /// A function's memory size, in megabytes.
+    Memory { function: String, memory_mb: u64 },
     /// A table billed per request instead of its provisioned capacity.
     OnDemand { table: String },
     /// A queue's visibility timeout, in seconds; the queue by its URL too.
@@ -28,7 +30,9 @@ impl Fix {
     /// The resource it is made to, as `service:name`.
     pub fn target(&self) -> String {
         match self {
-            Fix::Timeout { function, .. } => format!("lambda:{function}"),
+            Fix::Timeout { function, .. } | Fix::Memory { function, .. } => {
+                format!("lambda:{function}")
+            }
             Fix::OnDemand { table } => format!("dynamodb:{table}"),
             Fix::Visibility { queue, .. } => format!("sqs:{queue}"),
         }
@@ -41,6 +45,9 @@ impl Fix {
             Fix::Timeout { seconds, .. } => {
                 format!("{} {seconds} s", t("Set the timeout to", "把超时设为"))
             }
+            Fix::Memory { memory_mb, .. } => {
+                format!("{} {memory_mb} MB", t("Set memory to", "把内存设为"))
+            }
             Fix::OnDemand { .. } => t("Bill the table per request", "把表改为按需计费").to_string(),
             Fix::Visibility { seconds, .. } => format!(
                 "{} {seconds} s",
@@ -51,11 +58,11 @@ impl Fix {
 
     #[cfg(test)]
     pub fn request_for_test(&self) -> http::Request<Bytes> {
-        self.request().unwrap()
+        self.request(crate::engine::REGION).unwrap()
     }
 
-    /// The call that makes it.
-    fn request(&self) -> Option<http::Request<Bytes>> {
+    /// The call that makes it, signed for `region`.
+    fn request(&self, region: &str) -> Option<http::Request<Bytes>> {
         let json_call = |target: &str| {
             http::Request::builder()
                 .method("POST")
@@ -64,21 +71,36 @@ impl Fix {
                 .header("x-amz-target", target)
         };
         match self {
-            Fix::Timeout { function, seconds } => Ask::request(
+            Fix::Timeout { function, seconds } => Ask::request_in(
                 "lambda",
+                region,
                 http::Request::builder()
                     .method("PUT")
                     .uri(format!("/2015-03-31/functions/{function}/configuration"))
                     .header("content-type", "application/json"),
                 json!({ "Timeout": seconds }).to_string(),
             ),
-            Fix::OnDemand { table } => Ask::request(
+            Fix::Memory {
+                function,
+                memory_mb,
+            } => Ask::request_in(
+                "lambda",
+                region,
+                http::Request::builder()
+                    .method("PUT")
+                    .uri(format!("/2015-03-31/functions/{function}/configuration"))
+                    .header("content-type", "application/json"),
+                json!({ "MemorySize": memory_mb }).to_string(),
+            ),
+            Fix::OnDemand { table } => Ask::request_in(
                 "dynamodb",
+                region,
                 json_call("DynamoDB_20120810.UpdateTable"),
                 json!({ "TableName": table, "BillingMode": "PAY_PER_REQUEST" }).to_string(),
             ),
-            Fix::Visibility { url, seconds, .. } => Ask::request(
+            Fix::Visibility { url, seconds, .. } => Ask::request_in(
                 "sqs",
+                region,
                 json_call("AmazonSQS.SetQueueAttributes"),
                 json!({
                     "QueueUrl": url,
@@ -90,11 +112,16 @@ impl Fix {
     }
 }
 
-/// Make `fix` to the account: the call, kept as a fix, when it took.
+/// Make `fix` to the account in the default region.
 pub async fn make(emulator: &Emulator, fix: &Fix) -> Result<Sent, String> {
+    make_in(emulator, fix, crate::engine::REGION).await
+}
+
+/// Make `fix` to the account in `region`: the call, kept as a fix, when it took.
+pub async fn make_in(emulator: &Emulator, fix: &Fix, region: &str) -> Result<Sent, String> {
     // On the engine's threads: no window language here.
     let failed = || format!("could not change {}", fix.target());
-    let request = fix.request().ok_or_else(failed)?;
+    let request = fix.request(region).ok_or_else(failed)?;
     let mut sent = Sent::of(&request, crate::session::now_ms());
     sent.fix = Some(fix.target());
     let response = emulator.handle(request).await;
@@ -121,12 +148,25 @@ mod tests {
             seconds: 6,
         };
         assert_eq!(fix.target(), "lambda:resize");
-        let request = fix.request().unwrap();
+        let request = fix.request(crate::engine::REGION).unwrap();
         assert_eq!(
             request.uri().path(),
             "/2015-03-31/functions/resize/configuration"
         );
         assert_eq!(&request.body()[..], br#"{"Timeout":6}"#);
+        let mem = Fix::Memory {
+            function: "resize".into(),
+            memory_mb: 512,
+        };
+        assert_eq!(mem.target(), "lambda:resize");
+        let mem_req = mem.request("eu-west-1").unwrap();
+        assert_eq!(&mem_req.body()[..], br#"{"MemorySize":512}"#);
+        assert!(
+            mem_req.headers()["authorization"]
+                .to_str()
+                .unwrap()
+                .contains("/eu-west-1/lambda/")
+        );
         let queue = Fix::Visibility {
             queue: "orders".into(),
             url: "https://localhost/000000000000/orders".into(),
@@ -134,7 +174,7 @@ mod tests {
         };
         assert_eq!(queue.target(), "sqs:orders");
         assert!(
-            String::from_utf8_lossy(queue.request().unwrap().body())
+            String::from_utf8_lossy(queue.request(crate::engine::REGION).unwrap().body())
                 .contains(r#""VisibilityTimeout":"30""#)
         );
     }

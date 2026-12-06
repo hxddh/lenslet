@@ -23,6 +23,8 @@ pub struct Diagnosis {
     pub chain: Vec<usize>,
     /// The failure at the bottom.
     pub root: usize,
+    /// The region of the root call, if signed for one.
+    pub region: Option<String>,
     pub cause: Cause,
 }
 
@@ -48,6 +50,12 @@ pub enum Cause {
     TimedOut {
         function: String,
         timeout_s: u64,
+        fix: Fix,
+    },
+    /// The function ran out of memory.
+    OutOfMemory {
+        function: String,
+        memory_mb: u64,
         fix: Fix,
     },
     /// A table's provisioned capacity was spent.
@@ -95,6 +103,7 @@ pub fn diagnose(
     let call = scope.iter().find(|c| c.seq == root)?;
     Some(Diagnosis {
         cause: cause(call, calls, runs, resources),
+        region: call.region.clone(),
         chain,
         root,
     })
@@ -196,6 +205,9 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
     }
     if let Some(timed_out) = timed_out(call) {
         return timed_out;
+    }
+    if let Some(oom) = out_of_memory(call) {
+        return oom;
     }
     if call.throttled()
         && call.service == "dynamodb"
@@ -334,6 +346,40 @@ fn timed_out(call: &Call) -> Option<Cause> {
         },
         function,
         timeout_s,
+    })
+}
+
+/// A function that ran out of memory: its configured limit, and a larger one.
+fn out_of_memory(call: &Call) -> Option<Cause> {
+    let report = call.function.as_ref()?;
+    let failure = call.failure.as_ref()?;
+    let msg = failure.message.as_deref().unwrap_or_default();
+    let lower = msg.to_ascii_lowercase();
+    let explicit_oom = failure.code.contains("OutOfMemory")
+        || lower.contains("out of memory")
+        || lower.contains("memory limit")
+        || lower.contains("oom");
+    let killed_near_limit = report.near_memory()
+        && (failure.code == "Runtime.ExitError"
+            || lower.contains("signal: killed")
+            || lower.contains("exit status 137"));
+    if !explicit_oom && !killed_near_limit {
+        return None;
+    }
+    let (function, _) = crate::functions::invoked(call)?;
+    let current = report.memory_mb.max(128);
+    let needed = current.saturating_mul(2);
+    let memory_mb = [256, 512, 1024, 2048, 3008, 4096, 8192, 10240]
+        .into_iter()
+        .find(|m| *m >= needed)
+        .unwrap_or(10240);
+    Some(Cause::OutOfMemory {
+        fix: Fix::Memory {
+            function: function.clone(),
+            memory_mb,
+        },
+        function,
+        memory_mb: current,
     })
 }
 
@@ -536,6 +582,38 @@ mod tests {
                 fix: Some(Fix::Visibility { seconds, queue, .. }),
             } => {
                 assert_eq!((seconds, queue.as_str()), (18, "orders"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut oom = call(0, 1, None, "lambda", "Invoke");
+        oom.target = Some("fn/heavy".into());
+        oom.request_id = Some("r2".into());
+        oom.function = Some(crate::functions::Report {
+            duration_ms: 420.0,
+            memory_mb: 128,
+            max_memory_mb: 128,
+            ..Default::default()
+        });
+        let oom = failed(
+            oom,
+            "Runtime.ExitError",
+            "RequestId: r2 Error: Runtime exited with error: signal: killed",
+        );
+        match cause(&oom, &[], &[], &[]) {
+            Cause::OutOfMemory {
+                function,
+                memory_mb,
+                fix,
+            } => {
+                assert_eq!(function, "heavy");
+                assert_eq!(memory_mb, 128);
+                assert_eq!(
+                    fix,
+                    Fix::Memory {
+                        function: "heavy".into(),
+                        memory_mb: 256,
+                    }
+                );
             }
             other => panic!("{other:?}"),
         }

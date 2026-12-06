@@ -492,22 +492,26 @@ fn summary(ui: Ui, call: Held) -> impl IntoElement {
             let cause = ui
                 .snap
                 .with(|s| crate::diagnosis::cause(&c.0, &s.calls, &s.runs, &s.resources));
-            match cause {
+            let fix = match cause {
                 crate::diagnosis::Cause::TimedOut { fix, .. }
+                | crate::diagnosis::Cause::OutOfMemory { fix, .. }
                 | crate::diagnosis::Cause::Throttled { fix, .. } => Some(fix),
                 crate::diagnosis::Cause::Visibility { fix } => fix,
                 _ => None,
-            }
+            }?;
+            Some((fix, c.0.region.clone()))
         })
     };
     let fix = when(
         move || fix_for().is_some(),
         move || {
             view().flex_row().child(push_button(
-                move || fix_for().map(|f| f.label()).unwrap_or_default(),
+                move || fix_for().map(|(f, _)| f.label()).unwrap_or_default(),
                 move || {
-                    let Some(fix) = fix_for() else { return };
-                    let done = super::engine().fix(fix);
+                    let Some((fix, region)) = fix_for() else {
+                        return;
+                    };
+                    let done = super::engine().fix_in(fix, region);
                     ui.spawn(async move {
                         match done.await {
                             Ok(()) => ui.say(t(

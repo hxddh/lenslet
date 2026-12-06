@@ -554,12 +554,22 @@ impl Engine {
     /// saved with it, standing through a rewind, made again when its
     /// resource is created again.
     pub fn fix(&self, fix: crate::fixes::Fix) -> impl Future<Output = Result<(), String>> + use<> {
+        self.fix_in(fix, None)
+    }
+
+    /// Make `fix` to the account in `region` (defaulting to [`REGION`]).
+    pub fn fix_in(
+        &self,
+        fix: crate::fixes::Fix,
+        region: Option<String>,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
         let (emulator, session, busy, refresher) = (
             self.emulator.clone(),
             self.session.clone(),
             self.rewinding.clone(),
             self.refresher.clone(),
         );
+        let region = region.unwrap_or_else(|| REGION.to_string());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.runtime.spawn(async move {
             if busy.load(std::sync::atomic::Ordering::SeqCst) {
@@ -567,7 +577,7 @@ impl Engine {
                 return;
             }
             let generation = session.generation();
-            let result = crate::fixes::make(&emulator, &fix).await;
+            let result = crate::fixes::make_in(&emulator, &fix, &region).await;
             let result = result.map(|sent| session.keep(sent, generation));
             refresher.poke();
             let _ = tx.send(result);
@@ -588,11 +598,13 @@ impl Engine {
         let emulator = self.emulator.clone();
         let invoked = crate::functions::invoked(call);
         let at_ms = call.at_ms;
+        let region = call.region.clone().unwrap_or_else(|| REGION.to_string());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.runtime.spawn(async move {
             let run = match invoked {
                 Some((function, request_id)) => {
-                    crate::functions::run(&emulator, &function, &request_id, at_ms).await
+                    crate::functions::run_in(&emulator, &function, &request_id, at_ms, &region)
+                        .await
                 }
                 None => None,
             };

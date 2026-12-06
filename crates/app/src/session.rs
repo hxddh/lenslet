@@ -94,7 +94,30 @@ impl Call {
 
     /// Whether the call touched the resource named `name` of `service`.
     pub fn touches(&self, service: &str, name: &str) -> bool {
-        if !service.eq_ignore_ascii_case(&self.service) || name.is_empty() {
+        let service_matches = service.eq_ignore_ascii_case(&self.service)
+            || (service.eq_ignore_ascii_case("apigateway")
+                && self.service.eq_ignore_ascii_case("execute-api"));
+        if !service_matches || name.is_empty() {
+            return false;
+        }
+        // Non-default region resources carry a trailing ` (region)` display suffix.
+        let (name, expected_region) = match name.rsplit_once(" (") {
+            Some((base, rest)) if rest.ends_with(')') && !base.is_empty() => {
+                let r = &rest[..rest.len() - 1];
+                if !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    (base, Some(r))
+                } else {
+                    (name, None)
+                }
+            }
+            _ => (name, None),
+        };
+        if let Some(region) = expected_region
+            && self
+                .region
+                .as_deref()
+                .is_some_and(|r| !r.eq_ignore_ascii_case(region))
+        {
             return false;
         }
         let s3 = self.service.eq_ignore_ascii_case("s3");
@@ -177,6 +200,8 @@ pub struct Resource {
     /// How the service addresses it, when that is not the name (a queue's
     /// URL, a topic's or state machine's ARN).
     pub id: String,
+    /// The region the resource lives in when not the default (`us-east-1`).
+    pub region: Option<String>,
     /// A count: objects, items, messages.
     pub count: Option<u64>,
     /// A queue that is another queue's dead-letter queue.
@@ -380,7 +405,7 @@ impl Sent {
             return false;
         };
         match setting {
-            "Timeout" | "VisibilityTimeout" => actual
+            "Timeout" | "MemorySize" | "VisibilityTimeout" => actual
                 .parse::<u64>()
                 .ok()
                 .zip(fix_value.parse::<u64>().ok())
@@ -394,13 +419,38 @@ impl Sent {
         self.setting_value(setting).is_some()
     }
 
-    /// What a fix sets: its resource and the call that sets it (a later fix
-    /// of the same kind to the same resource replaces it).
-    fn fix_key(&self) -> Option<(String, String)> {
-        let target = self.fix.clone()?;
+    /// The SigV4 signing region of this call, if signed.
+    pub(crate) fn region(&self) -> Option<String> {
+        let path = self.uri.path_and_query().map_or("/", |p| p.as_str());
+        lenslet_core::wire::wire_info(&self.headers, path).region
+    }
+
+    /// Which setting this fix call changes (`Timeout`, `MemorySize`,
+    /// `BillingMode`, `VisibilityTimeout`).
+    pub(crate) fn fix_setting(&self) -> Option<&'static str> {
         let (_, operation) =
             crate::server::operation(&self.method, &self.uri, &self.headers, &self.body);
-        Some((target, operation))
+        match operation.as_str() {
+            "UpdateFunctionConfiguration" => {
+                if self.sets_setting("MemorySize") {
+                    Some("MemorySize")
+                } else {
+                    Some("Timeout")
+                }
+            }
+            "UpdateTable" => Some("BillingMode"),
+            "SetQueueAttributes" => Some("VisibilityTimeout"),
+            _ => None,
+        }
+    }
+
+    /// What a fix sets: its resource and the setting it changes (a later fix
+    /// of the same setting to the same resource replaces it, while Timeout and
+    /// MemorySize on the same function stand independently).
+    fn fix_key(&self) -> Option<(String, String)> {
+        let target = self.fix.clone()?;
+        let setting = self.fix_setting()?;
+        Some((target, setting.to_string()))
     }
 
     /// The request, to send again.
@@ -511,6 +561,9 @@ impl Override {
                     "Timeout" => format!(
                         "boto3.client(\"lambda\").update_function_configuration(FunctionName=\"{name}\", Timeout={value})"
                     ),
+                    "MemorySize" => format!(
+                        "boto3.client(\"lambda\").update_function_configuration(FunctionName=\"{name}\", MemorySize={value})"
+                    ),
                     "BillingMode" => format!(
                         "boto3.client(\"dynamodb\").update_table(TableName=\"{name}\", BillingMode=\"{value}\")"
                     ),
@@ -520,16 +573,6 @@ impl Override {
                 }
             }
         }
-    }
-}
-
-/// The setting a fix sets, by the operation that sets it.
-pub(crate) fn fix_setting(operation: &str) -> Option<&'static str> {
-    match operation {
-        "UpdateFunctionConfiguration" => Some("Timeout"),
-        "UpdateTable" => Some("BillingMode"),
-        "SetQueueAttributes" => Some("VisibilityTimeout"),
-        _ => None,
     }
 }
 
@@ -555,10 +598,10 @@ pub fn overrides(log: &[Sent]) -> Vec<Override> {
         });
     }
     for sent in standing_fixes(log) {
-        let Some((target, operation)) = sent.fix_key() else {
+        let Some((target, key_setting)) = sent.fix_key() else {
             continue;
         };
-        let Some(setting) = fix_setting(&operation) else {
+        let Some(setting) = sent.fix_setting() else {
             continue;
         };
         let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap_or_default();
@@ -571,7 +614,7 @@ pub fn overrides(log: &[Sent]) -> Vec<Override> {
             .map(str::to_string)
             .unwrap_or_else(|| value.to_string());
         out.push(Override {
-            key: format!("fix:{target}:{operation}"),
+            key: format!("fix:{target}:{key_setting}"),
             what: OverrideKind::Fix {
                 target,
                 setting,
@@ -743,11 +786,41 @@ struct Inner {
     permissions: BTreeMap<Access, Vec<usize>>,
     stats: Arc<Stats>,
     resources: Arc<Vec<Group>>,
+    /// Active AWS regions seen in this account (always starts with the default region).
+    regions: Vec<String>,
     generation: u64,
     version: u64,
 }
 
 impl Inner {
+    fn active_regions(&self) -> Vec<String> {
+        if self.regions.is_empty() {
+            vec![crate::engine::REGION.to_string()]
+        } else {
+            self.regions.clone()
+        }
+    }
+
+    fn note_region(&mut self, region: &str) {
+        if region.is_empty() || region == crate::engine::REGION {
+            return;
+        }
+        if self.regions.is_empty() {
+            self.regions.push(crate::engine::REGION.to_string());
+        }
+        if !self.regions.iter().any(|r| r == region) && self.regions.len() < 32 {
+            self.regions.push(region.to_string());
+        }
+    }
+
+    fn rebuild_regions_from_log(&mut self) {
+        self.regions = vec![crate::engine::REGION.to_string()];
+        let seen: Vec<String> = self.log.iter().filter_map(Sent::region).collect();
+        for r in seen {
+            self.note_region(&r);
+        }
+    }
+
     fn find(&self, seq: usize) -> Option<&Arc<Call>> {
         self.calls
             .binary_search_by_key(&seq, |c| c.seq)
@@ -874,6 +947,8 @@ pub struct Snapshot {
     pub calls: Vec<Arc<Call>>,
     pub runs: Vec<Run>,
     pub resources: Arc<Vec<Group>>,
+    /// Active AWS regions seen in this account (default region first).
+    pub regions: Vec<String>,
     pub stats: Arc<Stats>,
     pub generation: u64,
     /// What Lenslet changed in the account that stands: its grants and its
@@ -906,6 +981,11 @@ impl Session {
         self.lock().version
     }
 
+    /// Active AWS regions seen in this account, default region first.
+    pub fn regions(&self) -> Vec<String> {
+        self.lock().active_regions()
+    }
+
     /// A call from outside arrives, signed with `key` and sent by `client`
     /// (named from its `User-Agent`): its run is the command running now
     /// when the terminal sent it.
@@ -936,6 +1016,9 @@ impl Session {
         call.seq = inner.next_seq;
         inner.next_seq += 1;
         call.generation = inner.generation;
+        if let Some(region) = call.region.as_deref() {
+            inner.note_region(region);
+        }
         // A call belongs to the run of the call it happened inside, else to
         // the command running now when the terminal sent it.
         let terminal = inner.terminal(call.key.as_deref(), call.client.as_deref());
@@ -1077,6 +1160,7 @@ impl Session {
         inner.generation += 1;
         inner.permissions.clear();
         inner.resources = Arc::default();
+        inner.regions.clear();
         inner.version += 1;
     }
 
@@ -1141,6 +1225,7 @@ impl Session {
         inner.log = log;
         inner.log_broken = false;
         inner.log_changes += 1;
+        inner.rebuild_regions_from_log();
         inner.refresh_overrides();
         inner.version += 1;
     }
@@ -1198,6 +1283,7 @@ impl Session {
         inner.log_changes += 1;
         inner.retired.clear();
         inner.changed.clear();
+        inner.rebuild_regions_from_log();
         inner.refresh_overrides();
         for run in &mut inner.runs {
             if run.id >= id {
@@ -1217,7 +1303,7 @@ impl Session {
             inner.changed.clear();
         }
         let now = now_ms();
-        for setting in ["Timeout", "BillingMode", "VisibilityTimeout"] {
+        for setting in ["Timeout", "MemorySize", "BillingMode", "VisibilityTimeout"] {
             if sent.sets_setting(setting) {
                 inner.changed.insert((target.clone(), setting), now);
             }
@@ -1334,6 +1420,7 @@ impl Session {
         inner.log = log;
         inner.log_broken = false;
         inner.log_changes += 1;
+        inner.rebuild_regions_from_log();
         inner.refresh_overrides();
         inner.generation += 1;
         inner.resources = Arc::default();
@@ -1407,6 +1494,7 @@ impl Session {
             calls: inner.calls.clone(),
             runs: inner.runs.clone(),
             resources: inner.resources.clone(),
+            regions: inner.active_regions(),
             stats: inner.stats.clone(),
             generation: inner.generation,
             overrides: inner.overrides.clone(),
@@ -1822,9 +1910,7 @@ mod tests {
         let g = session.generation();
         session.keep(iam("Action=CreateRole&RoleName=fn-role", false, 1), g);
         session.keep(timeout_fix(6, 2), g);
-        let log = session
-            .log_without("fix:lambda:resize:UpdateFunctionConfiguration")
-            .unwrap();
+        let log = session.log_without("fix:lambda:resize:Timeout").unwrap();
         assert_eq!(log.len(), 1);
         assert!(log[0].fix.is_none());
     }
@@ -2101,5 +2187,64 @@ mod tests {
         fn_call.target = Some("fn/resize:prod".into());
         assert!(fn_call.touches("lambda", "resize"));
         assert!(!fn_call.touches("lambda", "res"));
+    }
+
+    #[test]
+    fn memory_and_timeout_fixes_stand_and_retire_independently() {
+        let session = Session::default();
+        let g = session.generation();
+        session.keep(timeout_fix(30, 10), g);
+        let mem_fix = crate::fixes::Fix::Memory {
+            function: "resize".into(),
+            memory_mb: 512,
+        };
+        let mut mem_sent = Sent::of(&mem_fix.request_for_test(), 15);
+        mem_sent.fix = Some(mem_fix.target());
+        session.keep(mem_sent, g);
+        let snap = session.snapshot();
+        assert_eq!(snap.overrides.len(), 2);
+        assert!(
+            snap.overrides
+                .iter()
+                .any(|o| o.snippet().contains("MemorySize=512"))
+        );
+
+        let lambda_headers = [
+            ("content-type", "application/json"),
+            (
+                "authorization",
+                "AWS4-HMAC-SHA256 Credential=k/20260101/us-east-1/lambda/aws4_request, SignedHeaders=host, Signature=0",
+            ),
+        ];
+        // Updating MemorySize retires only the memory fix; Timeout stands.
+        let mut update_mem = wire(
+            "/2015-03-31/functions/resize/configuration",
+            &lambda_headers,
+            br#"{"MemorySize":512}"#,
+            25,
+        );
+        update_mem.method = http::Method::PUT;
+        assert_eq!(session.retire_fixes(&update_mem), 1);
+        let snap = session.snapshot();
+        assert_eq!(snap.overrides.len(), 1);
+        assert!(snap.overrides[0].snippet().contains("Timeout=30"));
+    }
+
+    #[test]
+    fn tracks_active_regions_and_matches_region_suffixed_resources() {
+        let session = Session::default();
+        assert_eq!(session.regions(), vec!["us-east-1".to_string()]);
+        let mut tokyo = call("dynamodb", None);
+        tokyo.region = Some("ap-northeast-1".into());
+        tokyo.target = Some("table/orders".into());
+        assert!(tokyo.touches("dynamodb", "orders (ap-northeast-1)"));
+        assert!(!tokyo.touches("dynamodb", "orders (eu-west-1)"));
+        session.record(tokyo);
+        assert_eq!(
+            session.regions(),
+            vec!["us-east-1".to_string(), "ap-northeast-1".to_string()]
+        );
+        session.fresh();
+        assert_eq!(session.regions(), vec!["us-east-1".to_string()]);
     }
 }

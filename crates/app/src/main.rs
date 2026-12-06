@@ -10,6 +10,10 @@ use nsh_platform_macos as platform;
 use nsh_platform_windows as platform;
 
 fn main() -> impl std::process::Termination {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = lenslet::inspect::run_cli(&args) {
+        std::process::exit(code);
+    }
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<lenslet::App>()),
         platform::AppOptions {
