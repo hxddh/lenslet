@@ -11,6 +11,7 @@ pub mod executions;
 pub mod fixes;
 pub mod functions;
 pub mod gaps;
+pub mod inspect;
 pub mod observe;
 pub mod project;
 pub mod replay;

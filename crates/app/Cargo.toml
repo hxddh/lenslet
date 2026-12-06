@@ -48,6 +48,10 @@ service-com-amazonaws-cloudwatch-graniteserviceversion20100801 = { path = "../..
 service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810" }
 service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-cognitoidentityprovider-awscognitoidentityproviderservice" }
 service-com-amazonaws-firehose-firehose-20150804 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-firehose-firehose-20150804" }
+service-com-amazonaws-apigateway-backplanecontrolservice = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-apigateway-backplanecontrolservice" }
+service-com-amazonaws-apigatewayv2-apigatewayv2 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-apigatewayv2-apigatewayv2" }
+service-com-amazonaws-ses-simpleemailservice = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-ses-simpleemailservice" }
+service-com-amazonaws-sesv2-simpleemailservice-v2 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-sesv2-simpleemailservice-v2" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "=0.7.2", default-features = false, features = ["highlight", "svg"] }

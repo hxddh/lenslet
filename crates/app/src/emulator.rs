@@ -33,6 +33,9 @@ pub const SERVICES: &[&str] = &[
     "monitoring",
     "cognito-idp",
     "firehose",
+    "apigateway",
+    "execute-api",
+    "ses",
 ];
 
 #[derive(Clone)]
@@ -48,6 +51,11 @@ impl Emulator {
             router: Arc::new(RwLock::new(build())),
             endpoint: endpoint.into(),
         }
+    }
+
+    /// The loopback endpoint address this emulator's URLs name.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     /// A new, empty engine, not yet serving (building it takes a moment).
@@ -78,7 +86,7 @@ impl Emulator {
     /// `ReceiveMessage`, so none is hidden, counted as received, or moved
     /// to a dead-letter queue by looking. The first `most`, oldest first,
     /// and whether more remain.
-    pub fn peek(&self, queue: &str, most: usize) -> (Vec<Peeked>, bool) {
+    pub fn peek(&self, queue: &str, region: &str, most: usize) -> (Vec<Peeked>, bool) {
         /// Cap each peeked body while holding the SQS lock so large queues
         /// never stall concurrent requests with multi-megabyte copies.
         const MAX_PEEK_BODY: usize = 16 * 1024;
@@ -102,7 +110,7 @@ impl Emulator {
         let mut items: Vec<Peeked> = state
             .queues
             .values()
-            .filter(|q| q.name == queue && q.region == crate::engine::REGION)
+            .filter(|q| q.name == queue && q.region == region)
             .flat_map(|q| q.messages.iter())
             .take(most.saturating_add(1))
             .map(|m| {
@@ -138,7 +146,7 @@ impl Emulator {
     /// How many items a DynamoDB table holds, read directly from engine
     /// state so inventory refreshes never consume read capacity or pollute
     /// CloudWatch `ConsumedReadCapacityUnits`.
-    pub fn table_item_count(&self, table: &str) -> Option<u64> {
+    pub fn table_item_count(&self, table: &str, region: &str) -> Option<u64> {
         let engine = self
             .router
             .read()
@@ -150,9 +158,107 @@ impl Emulator {
         let state = state.lock();
         state
             .regions
-            .get(crate::engine::REGION)
+            .get(region)
             .and_then(|tables| tables.get(table))
             .map(|t| t.items.len() as u64)
+    }
+
+    /// Emails accepted by SES (both v1 and v2), read directly from engine
+    /// state without mutating quotas or logs. When `identity` is `Some`,
+    /// filters to emails sent from that address or domain; newest first.
+    pub fn sent_emails(&self, identity: Option<&str>, most: usize) -> (Vec<SentEmail>, bool) {
+        const MAX_EMAIL_BODY: usize = 16 * 1024;
+        let clip = |s: &str| {
+            if s.len() > MAX_EMAIL_BODY {
+                let mut cut = MAX_EMAIL_BODY;
+                while !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}…", &s[..cut])
+            } else {
+                s.to_string()
+            }
+        };
+        let matches_identity = |from: &str| -> bool {
+            let Some(id) = identity else { return true };
+            if from.eq_ignore_ascii_case(id) {
+                return true;
+            }
+            // Domain identity matches `user@domain`.
+            !id.contains('@')
+                && from
+                    .rsplit_once('@')
+                    .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(id))
+        };
+        let engine = self
+            .router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .engine
+            .clone();
+        let now = std::time::SystemTime::now();
+        let ago = |at: std::time::SystemTime| {
+            now.duration_since(at)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        };
+        let mut items: Vec<(std::time::SystemTime, SentEmail)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(state) =
+            service_com_amazonaws_sesv2_simpleemailservice_v2::state::service_state(&*engine)
+        {
+            let state = state.lock();
+            for m in &state.sent_messages {
+                let from = m.from.as_deref().unwrap_or_default();
+                if !matches_identity(from) || !seen.insert(m.message_id.clone()) {
+                    continue;
+                }
+                let to: Vec<String> = m.recipients().cloned().collect();
+                let body = m
+                    .body
+                    .as_deref()
+                    .or(m.body_html.as_deref())
+                    .map(&clip)
+                    .unwrap_or_default();
+                items.push((
+                    m.sent_at,
+                    SentEmail {
+                        id: m.message_id.clone(),
+                        from: from.to_string(),
+                        to,
+                        subject: m.subject.clone().unwrap_or_default(),
+                        body,
+                        age_ms: ago(m.sent_at),
+                    },
+                ));
+            }
+        }
+        if let Some(state) =
+            service_com_amazonaws_ses_simpleemailservice::state::service_state(&*engine)
+        {
+            let state = state.lock();
+            for m in &state.sent_messages {
+                if !matches_identity(&m.source) || !seen.insert(m.message_id.clone()) {
+                    continue;
+                }
+                items.push((
+                    m.sent_at,
+                    SentEmail {
+                        id: m.message_id.clone(),
+                        from: m.source.clone(),
+                        to: m.destinations.clone(),
+                        subject: m.subject.clone().unwrap_or_default(),
+                        body: m.body.as_deref().map(&clip).unwrap_or_default(),
+                        age_ms: ago(m.sent_at),
+                    },
+                ));
+            }
+        }
+        // Newest first.
+        items.sort_by(|a, b| b.0.cmp(&a.0));
+        let truncated = items.len() > most;
+        items.truncate(most);
+        (items.into_iter().map(|(_, e)| e).collect(), truncated)
     }
 
     /// Serve `router` from now on, if `commit` (run while no call can reach
@@ -253,6 +359,9 @@ const URL_FIELDS: &[&str] = &[
     "userinfo_endpoint",
     "revocation_endpoint",
     "end_session_endpoint",
+    // API Gateway v2: HTTP and WebSocket API endpoints.
+    "ApiEndpoint",
+    "apiEndpoint",
 ];
 
 /// The emulator names only `https://` URLs: [`UNSERVED_URL_BASE`] when
@@ -420,6 +529,17 @@ pub enum MessageState {
     Delayed,
 }
 
+/// An email accepted by SES (v1 or v2), read directly from engine state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SentEmail {
+    pub id: String,
+    pub from: String,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub age_ms: u64,
+}
+
 fn build() -> Built {
     std::thread::Builder::new()
         .name("lenslet-emulator-build".into())
@@ -451,6 +571,10 @@ fn build() -> Built {
                 service_com_amazonaws_dynamodbstreams_dynamodbstreams_20120810,
                 service_com_amazonaws_cognitoidentityprovider_awscognitoidentityproviderservice,
                 service_com_amazonaws_firehose_firehose_20150804,
+                service_com_amazonaws_apigateway_backplanecontrolservice,
+                service_com_amazonaws_apigatewayv2_apigatewayv2,
+                service_com_amazonaws_ses_simpleemailservice,
+                service_com_amazonaws_sesv2_simpleemailservice_v2,
             );
             // Any credentials work: Lenslet is local, and keys that change on
             // every fresh start would break the code pointed at it.

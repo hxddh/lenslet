@@ -1,3 +1,45 @@
+diff --git a/vendor/build-support/src/lib.rs b/vendor/build-support/src/lib.rs
+index 1af90c202..37a736a58 100644
+--- a/vendor/build-support/src/lib.rs
++++ b/vendor/build-support/src/lib.rs
+@@ -34,15 +34,11 @@ fn check_test_layout(manifest_dir: &Path) {
+     // directory's mtime) and when `all.rs` itself is edited (which does not). Both are
+     // needed: the first catches a new suite, the second catches a DELETED `mod` line,
+     // and watching only the directories would let the orphan rule go quietly stale.
+-    println!("cargo::rerun-if-changed={}", tests_dir.display());
+-    println!(
+-        "cargo::rerun-if-changed={}",
+-        tests_dir.join("all.rs").display()
+-    );
+-    println!(
+-        "cargo::rerun-if-changed={}",
+-        tests_dir.join("all").display()
+-    );
++    for path in [&tests_dir, &tests_dir.join("all.rs"), &tests_dir.join("all")] {
++        if path.exists() {
++            println!("cargo::rerun-if-changed={}", path.display());
++        }
++    }
+ 
+     for violation in service_test_layout_violations(&tests_dir) {
+         let lines: Vec<&str> = violation.iter().map(String::as_str).collect();
+@@ -253,11 +249,11 @@ fn suites_under_all(all_dir: &Path) -> Vec<String> {
+ pub fn check_router_test_layout() {
+     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+     let tests_dir = manifest_dir.join("tests");
+-    println!("cargo::rerun-if-changed={}", tests_dir.display());
+-    println!(
+-        "cargo::rerun-if-changed={}",
+-        tests_dir.join("all").display()
+-    );
++    for path in [&tests_dir, &tests_dir.join("all")] {
++        if path.exists() {
++            println!("cargo::rerun-if-changed={}", path.display());
++        }
++    }
+     // The vendored suite skips some checks unless this is set, as the core library sets it.
+     println!("cargo::rustc-check-cfg=cfg(emulator_full_security_suite)");
+ 
 diff --git a/vendor/smithy-server-runtime/src/lib.rs b/vendor/smithy-server-runtime/src/lib.rs
 index 43f7aafbb..43e37c174 100644
 --- a/vendor/smithy-server-runtime/src/lib.rs

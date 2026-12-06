@@ -135,6 +135,18 @@ async fn handle(
             )))
             .expect("static response"));
     }
+    // Local read-only inspection API (`/_lenslet/v1/...`), never forwarded to
+    // the emulator and never recorded as an AWS call.
+    if crate::inspect::is_inspect_path(request.uri().path()) {
+        return Ok(crate::inspect::handle(
+            request.method(),
+            request.uri(),
+            request.headers(),
+            &emulator,
+            &session,
+        )
+        .await);
+    }
     // A browser or a readiness check, not an AWS SDK: say what this is.
     if request.method() == http::Method::GET
         && request.uri().path() == "/"
@@ -247,8 +259,7 @@ async fn handle(
                     let (emulator, session) = (emulator.clone(), session.clone());
                     tokio::spawn(async move {
                         for fix in fixes {
-                            let (_, op) = operation(&fix.method, &fix.uri, &fix.headers, &fix.body);
-                            let Some(setting) = crate::session::fix_setting(&op) else {
+                            let Some(setting) = fix.fix_setting() else {
                                 continue;
                             };
                             crate::replay::when_ready_while(&emulator, &fix, || {

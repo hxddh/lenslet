@@ -85,6 +85,7 @@ pub async fn watch(emulator: Emulator, session: Session) {
     struct Pending {
         seq: usize,
         execution: String,
+        region: String,
         at_ms: u64,
         generation: u64,
         /// When to look again, and how long it waited last.
@@ -105,6 +106,10 @@ pub async fn watch(emulator: Emulator, session: Session) {
                 pending.push(Pending {
                     seq: call.seq,
                     execution,
+                    region: call
+                        .region
+                        .clone()
+                        .unwrap_or_else(|| crate::engine::REGION.to_string()),
                     at_ms: call.at_ms,
                     generation: call.generation,
                     next_ms: 0,
@@ -117,7 +122,6 @@ pub async fn watch(emulator: Emulator, session: Session) {
         }
         let generation = session.generation();
         let now = crate::session::now_ms();
-        let ask = Ask::new(&emulator);
         let mut still = Vec::new();
         for mut p in pending {
             if p.generation != generation
@@ -129,6 +133,7 @@ pub async fn watch(emulator: Emulator, session: Session) {
                 still.push(p);
                 continue;
             }
+            let ask = Ask::for_region(&emulator, &p.region);
             let arn = json!({ "executionArn": p.execution });
             let Some(description) = ask
                 .json(

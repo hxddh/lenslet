@@ -40,7 +40,8 @@ impl Refresher {
             tokio::time::sleep(SETTLE).await;
             let generation = session.generation();
             let started = std::time::Instant::now();
-            let groups = inventory(&emulator).await;
+            let regions = session.regions();
+            let groups = inventory_in(&emulator, &regions).await;
             // A fresh start during the refresh makes these stale.
             if session.generation() == generation {
                 session.set_resources(groups);
@@ -60,6 +61,8 @@ pub const LISTED: &[&str] = &[
     "sqs",
     "sns",
     "lambda",
+    "apigateway",
+    "ses",
     "logs",
     "secretsmanager",
     "ssm",
@@ -74,19 +77,24 @@ pub const LISTED: &[&str] = &[
 ];
 
 pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
-    let ask = Ask { emulator };
-    let mut groups = Vec::new();
-    let mut add = |service: &'static str, items: Vec<Resource>| {
-        if !items.is_empty() {
-            groups.push(Group { service, items });
-        }
-    };
+    let default = [crate::engine::REGION.to_string()];
+    inventory_in(emulator, &default).await
+}
 
-    // S3: buckets and how many objects each holds.
+/// Inventory across every active region in `regions` (default region first).
+/// Global services (S3, IAM, SES identities) are listed once; regional
+/// services are merged across active regions with a subtle ` (region)` suffix
+/// on non-default regions.
+pub async fn inventory_in(emulator: &Emulator, regions: &[String]) -> Vec<Group> {
+    let mut by_service: std::collections::HashMap<&'static str, Vec<Resource>> =
+        std::collections::HashMap::new();
+    let default_ask = Ask::new(emulator);
+
+    // S3: buckets and how many objects each holds (global namespace).
     let mut buckets = Vec::new();
-    if let Some(xml) = ask.rest("s3", "GET", "/").await {
+    if let Some(xml) = default_ask.rest("s3", "GET", "/").await {
         for name in tags(&xml, "Name").into_iter().take(MAX_ITEMS) {
-            let count = ask
+            let count = default_ask
                 .rest("s3", "GET", &format!("/{name}?list-type=2&max-keys=1000"))
                 .await
                 .and_then(|xml| tags(&xml, "KeyCount").first()?.parse::<u64>().ok());
@@ -98,7 +106,124 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
             });
         }
     }
-    add("s3", buckets);
+    if !buckets.is_empty() {
+        by_service.insert("s3", buckets);
+    }
+
+    // IAM: roles (global service).
+    if let Some(xml) = default_ask
+        .query("iam", "Action=ListRoles&Version=2010-05-08")
+        .await
+    {
+        let roles: Vec<Resource> = tags(&xml, "RoleName")
+            .into_iter()
+            .take(MAX_ITEMS)
+            .map(|n| Resource {
+                id: n.clone(),
+                name: n,
+                count: None,
+                ..Default::default()
+            })
+            .collect();
+        if !roles.is_empty() {
+            by_service.insert("iam", roles);
+        }
+    }
+
+    // SES: identities (shared across v1 and v2 in the emulator) + sent emails.
+    let (sent, _) = emulator.sent_emails(None, 500);
+    let mut ses_items = Vec::new();
+    let mut matched_email_ids = std::collections::HashSet::new();
+    if let Some(v) = default_ask
+        .rest_json("ses", "GET", "/v2/email/identities")
+        .await
+    {
+        for item in v["EmailIdentities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(MAX_ITEMS)
+        {
+            let Some(name) = item["IdentityName"].as_str() else {
+                continue;
+            };
+            let count = sent
+                .iter()
+                .filter(|m| {
+                    let hit = m.from.eq_ignore_ascii_case(name)
+                        || (!name.contains('@')
+                            && m.from
+                                .rsplit_once('@')
+                                .is_some_and(|(_, d)| d.eq_ignore_ascii_case(name)));
+                    if hit {
+                        matched_email_ids.insert(m.id.clone());
+                    }
+                    hit
+                })
+                .count() as u64;
+            ses_items.push(Resource {
+                id: name.to_string(),
+                name: name.to_string(),
+                count: (count > 0).then_some(count),
+                ..Default::default()
+            });
+        }
+    }
+    let unmatched = sent
+        .iter()
+        .filter(|m| !matched_email_ids.contains(&m.id))
+        .count() as u64;
+    if unmatched > 0 || (ses_items.is_empty() && !sent.is_empty()) {
+        ses_items.push(Resource {
+            id: "*".to_string(),
+            name: "Sent emails".to_string(),
+            count: Some(sent.len() as u64),
+            ..Default::default()
+        });
+    }
+    if !ses_items.is_empty() {
+        by_service.insert("ses", ses_items);
+    }
+
+    // Regional services across every active region.
+    let active: Vec<&str> = if regions.is_empty() {
+        vec![crate::engine::REGION]
+    } else {
+        regions.iter().map(String::as_str).collect()
+    };
+    for region in active {
+        let regional = inventory_region(emulator, region).await;
+        let non_default = region != crate::engine::REGION;
+        for (service, mut items) in regional {
+            if non_default {
+                for r in &mut items {
+                    r.region = Some(region.to_string());
+                    r.name = format!("{} ({region})", r.name);
+                }
+            }
+            by_service.entry(service).or_default().extend(items);
+        }
+    }
+
+    let mut groups = Vec::new();
+    for &service in LISTED {
+        if let Some(items) = by_service.remove(service)
+            && !items.is_empty()
+        {
+            groups.push(Group { service, items });
+        }
+    }
+    groups
+}
+
+async fn inventory_region(emulator: &Emulator, region: &str) -> Vec<(&'static str, Vec<Resource>)> {
+    let ask = Ask::for_region(emulator, region);
+    let mut groups: Vec<(&'static str, Vec<Resource>)> = Vec::new();
+    let mut add = |service: &'static str, items: Vec<Resource>| {
+        if !items.is_empty() {
+            groups.push((service, items));
+        }
+    };
 
     // DynamoDB: tables and their item counts (read directly from state so
     // background refreshes never consume read capacity or pollute CloudWatch).
@@ -119,7 +244,7 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
             if tables.len() >= MAX_ITEMS {
                 break;
             }
-            let count = emulator.table_item_count(&name);
+            let count = emulator.table_item_count(&name, region);
             tables.push(Resource {
                 id: name.clone(),
                 name,
@@ -456,24 +581,53 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
             })
             .unwrap_or_default(),
     );
-    add(
-        "iam",
-        ask.query("iam", "Action=ListRoles&Version=2010-05-08")
-            .await
-            .map(|xml| {
-                tags(&xml, "RoleName")
-                    .into_iter()
-                    .take(MAX_ITEMS)
-                    .map(|n| Resource {
-                        id: n.clone(),
-                        name: n,
-                        count: None,
-                        ..Default::default()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-    );
+    // API Gateway: v1 REST APIs and v2 HTTP/WebSocket APIs.
+    let mut apis = Vec::new();
+    if let Some(v) = ask.rest_json("apigateway", "GET", "/restapis").await {
+        for api in v["item"]
+            .as_array()
+            .or_else(|| v["items"].as_array())
+            .into_iter()
+            .flatten()
+            .take(MAX_ITEMS)
+        {
+            let Some(id) = api["id"].as_str() else {
+                continue;
+            };
+            let name = api["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id);
+            apis.push(Resource {
+                name: name.to_string(),
+                id: format!("v1:{id}"),
+                count: None,
+                ..Default::default()
+            });
+        }
+    }
+    if let Some(v) = ask.rest_json("apigateway", "GET", "/v2/apis").await {
+        for api in v["Items"]
+            .as_array()
+            .or_else(|| v["items"].as_array())
+            .into_iter()
+            .flatten()
+            .take(MAX_ITEMS)
+        {
+            let Some(id) = api["ApiId"].as_str().or_else(|| api["apiId"].as_str()) else {
+                continue;
+            };
+            let name = api["Name"]
+                .as_str()
+                .or_else(|| api["name"].as_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(id);
+            apis.push(Resource {
+                name: name.to_string(),
+                id: format!("v2:{id}"),
+                count: None,
+                ..Default::default()
+            });
+        }
+    }
+    add("apigateway", apis);
     groups
 }
 
@@ -535,9 +689,13 @@ pub enum Chart {
 
 /// What `resource` of `service` holds.
 pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -> Contents {
-    let ask = Ask { emulator };
+    let region = resource.region.as_deref().unwrap_or(crate::engine::REGION);
+    let ask = Ask::for_region(emulator, region);
     let id = resource.id.as_str();
     let mut out = Contents::default();
+    if let Some(r) = &resource.region {
+        out.fields.push(("Region".into(), r.clone()));
+    }
     match service {
         "s3" => {
             if let Some(xml) = ask
@@ -715,7 +873,7 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 // What it holds, looked at where the engine keeps it: a
                 // peek receives nothing.
                 let name = id.trim_end_matches('/').rsplit('/').next().unwrap_or(id);
-                let (held, truncated) = emulator.peek(name, MAX_ROWS);
+                let (held, truncated) = emulator.peek(name, region, MAX_ROWS);
                 if !held.is_empty() {
                     out.truncated = truncated;
                     out.columns = vec![
@@ -1251,6 +1409,183 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 }
             }
         }
+        "apigateway" => {
+            if let Some(api_id) = id.strip_prefix("v1:") {
+                out.fields.push(("API ID".into(), api_id.to_string()));
+                out.fields.push(("Protocol".into(), "REST (v1)".into()));
+                if let Some(v) = ask
+                    .rest_json("apigateway", "GET", &format!("/restapis/{api_id}"))
+                    .await
+                {
+                    push_str(&mut out.fields, "Name", &v["name"]);
+                    push_str(&mut out.fields, "Description", &v["description"]);
+                }
+                if let Some(v) = ask
+                    .rest_json("apigateway", "GET", &format!("/restapis/{api_id}/stages"))
+                    .await
+                {
+                    let stages: Vec<String> = v["item"]
+                        .as_array()
+                        .or_else(|| v["items"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s["stageName"].as_str().map(str::to_string))
+                        .collect();
+                    if !stages.is_empty() {
+                        out.fields.push(("Stages".into(), stages.join(", ")));
+                        let base = emulator.endpoint();
+                        let urls: Vec<String> = stages
+                            .iter()
+                            .map(|st| format!("{base}/_aws/execute-api/{api_id}/{st}"))
+                            .collect();
+                        out.fields.push(("Endpoint".into(), urls.join("  ·  ")));
+                    }
+                }
+                if let Some(v) = ask
+                    .rest_json(
+                        "apigateway",
+                        "GET",
+                        &format!("/restapis/{api_id}/resources"),
+                    )
+                    .await
+                {
+                    out.columns = vec!["Path".into(), "Methods".into(), "Resource ID".into()];
+                    for r in v["item"]
+                        .as_array()
+                        .or_else(|| v["items"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .take(MAX_ROWS)
+                    {
+                        let path = r["path"].as_str().unwrap_or("/").to_string();
+                        let mut methods: Vec<&str> = r["resourceMethods"]
+                            .as_object()
+                            .map(|m| m.keys().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        methods.sort_unstable();
+                        out.rows.push(vec![
+                            path,
+                            methods.join(", "),
+                            r["id"].as_str().unwrap_or_default().to_string(),
+                        ]);
+                    }
+                }
+            } else if let Some(api_id) = id.strip_prefix("v2:") {
+                out.fields.push(("API ID".into(), api_id.to_string()));
+                if let Some(v) = ask
+                    .rest_json("apigateway", "GET", &format!("/v2/apis/{api_id}"))
+                    .await
+                {
+                    push_str(&mut out.fields, "Name", &v["Name"]);
+                    push_str(&mut out.fields, "Protocol", &v["ProtocolType"]);
+                    push_str(&mut out.fields, "Description", &v["Description"]);
+                }
+                let base = emulator.endpoint();
+                out.fields.push((
+                    "Endpoint".into(),
+                    format!("{base}/_aws/execute-api/{api_id}"),
+                ));
+                if let Some(v) = ask
+                    .rest_json("apigateway", "GET", &format!("/v2/apis/{api_id}/stages"))
+                    .await
+                {
+                    let stages: Vec<String> = v["Items"]
+                        .as_array()
+                        .or_else(|| v["items"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| {
+                            s["StageName"]
+                                .as_str()
+                                .or_else(|| s["stageName"].as_str())
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    if !stages.is_empty() {
+                        out.fields.push(("Stages".into(), stages.join(", ")));
+                    }
+                }
+                if let Some(v) = ask
+                    .rest_json("apigateway", "GET", &format!("/v2/apis/{api_id}/routes"))
+                    .await
+                {
+                    out.columns = vec!["Route".into(), "Target".into(), "Route ID".into()];
+                    for r in v["Items"]
+                        .as_array()
+                        .or_else(|| v["items"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .take(MAX_ROWS)
+                    {
+                        out.rows.push(vec![
+                            r["RouteKey"]
+                                .as_str()
+                                .or_else(|| r["routeKey"].as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            r["Target"]
+                                .as_str()
+                                .or_else(|| r["target"].as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            r["RouteId"]
+                                .as_str()
+                                .or_else(|| r["routeId"].as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                        ]);
+                    }
+                }
+            }
+        }
+        "ses" => {
+            let filter = (id != "*").then_some(id);
+            if let Some(identity) = filter {
+                out.fields.push(("Identity".into(), identity.to_string()));
+                if let Some(v) = ask
+                    .rest_json(
+                        "ses",
+                        "GET",
+                        &format!("/v2/email/identities/{}", encode_path(identity)),
+                    )
+                    .await
+                {
+                    push_str(&mut out.fields, "Type", &v["IdentityType"]);
+                    push_str(&mut out.fields, "Status", &v["VerificationStatus"]);
+                    if let Some(verified) = v["VerifiedForSendingStatus"].as_bool() {
+                        out.fields.push((
+                            "Verified".into(),
+                            if verified { "yes" } else { "no" }.into(),
+                        ));
+                    }
+                }
+            }
+            let (sent, truncated) = emulator.sent_emails(filter, MAX_ROWS);
+            if !sent.is_empty() {
+                out.truncated = truncated;
+                out.columns = vec![
+                    "From".into(),
+                    "To".into(),
+                    "Subject".into(),
+                    "Body".into(),
+                    "Age".into(),
+                    "Message ID".into(),
+                ];
+                out.rows = sent
+                    .into_iter()
+                    .map(|m| {
+                        vec![
+                            m.from,
+                            m.to.join(", "),
+                            m.subject,
+                            m.body,
+                            crate::functions::ms_label(m.age_ms as f64),
+                            m.id,
+                        ]
+                    })
+                    .collect();
+            }
+        }
         _ => {}
     }
     out.fields.retain(|(_, v)| !v.is_empty());
@@ -1265,7 +1600,7 @@ pub async fn grant(
     role: &str,
     accesses: &[lenslet_core::access::Access],
 ) -> Result<Sent, String> {
-    let ask = Ask { emulator };
+    let ask = Ask::new(emulator);
     // One inline policy per action, so different grants add up.
     let name = accesses
         .first()
@@ -1316,7 +1651,7 @@ pub async fn own_policies_allow(
     if accesses.is_empty() {
         return false;
     }
-    let ask = Ask { emulator };
+    let ask = Ask::new(emulator);
     let q = |action: &str, rest: String| format!("Action={action}&Version=2010-05-08&{rest}");
     let mut documents = Vec::new();
     let mut marker: Option<String> = None;
@@ -1464,7 +1799,7 @@ fn glob(pattern: &str, text: &str) -> bool {
 /// Take Lenslet's inline policy `policy` off the role: your code allows it
 /// all now.
 pub async fn take_back(emulator: &Emulator, role: &str, policy: &str) {
-    let ask = Ask { emulator };
+    let ask = Ask::new(emulator);
     let _ = ask
         .query(
             "iam",
@@ -1486,7 +1821,7 @@ pub fn denied_role(message: &str) -> Option<String> {
 
 /// An S3 object's text, when it is text.
 pub async fn object_text(emulator: &Emulator, bucket: &str, key: &str) -> Option<String> {
-    let ask = Ask { emulator };
+    let ask = Ask::new(emulator);
     let path = format!("/{bucket}/{}", encode_path(key));
     let body = ask.rest("s3", "GET", &path).await?;
     Some(pretty_text(&body))
@@ -1494,6 +1829,7 @@ pub async fn object_text(emulator: &Emulator, bucket: &str, key: &str) -> Option
 
 pub(crate) struct Ask<'a> {
     emulator: &'a Emulator,
+    region: &'a str,
 }
 
 fn query_request() -> http::request::Builder {
@@ -1504,9 +1840,14 @@ fn query_request() -> http::request::Builder {
 }
 
 impl<'a> Ask<'a> {
-    /// Ask `emulator`, in-process (never a call of the session's).
+    /// Ask `emulator` in the default region, in-process (never a call of the session's).
     pub(crate) fn new(emulator: &'a Emulator) -> Self {
-        Ask { emulator }
+        Self::for_region(emulator, crate::engine::REGION)
+    }
+
+    /// Ask `emulator` in `region`, in-process (never a call of the session's).
+    pub(crate) fn for_region(emulator: &'a Emulator, region: &'a str) -> Self {
+        Ask { emulator, region }
     }
 
     pub(crate) fn request(
@@ -1514,9 +1855,18 @@ impl<'a> Ask<'a> {
         request: http::request::Builder,
         body: String,
     ) -> Option<http::Request<Bytes>> {
-        // Auth is off; the credential scope only tells the router the service.
+        Self::request_in(service, crate::engine::REGION, request, body)
+    }
+
+    pub(crate) fn request_in(
+        service: &str,
+        region: &str,
+        request: http::request::Builder,
+        body: String,
+    ) -> Option<http::Request<Bytes>> {
+        // Auth is off; the credential scope tells the router the region and service.
         let scope = format!(
-            "AWS4-HMAC-SHA256 Credential=lenslet/20260101/us-east-1/{service}/aws4_request, SignedHeaders=host, Signature=0"
+            "AWS4-HMAC-SHA256 Credential=lenslet/20260101/{region}/{service}/aws4_request, SignedHeaders=host, Signature=0"
         );
         request
             .header("authorization", scope)
@@ -1531,7 +1881,7 @@ impl<'a> Ask<'a> {
         request: http::request::Builder,
         body: String,
     ) -> Option<String> {
-        let request = Self::request(service, request, body)?;
+        let request = Self::request_in(service, self.region, request, body)?;
         let response = self.emulator.handle(request).await;
         if !response.status().is_success() {
             return None;

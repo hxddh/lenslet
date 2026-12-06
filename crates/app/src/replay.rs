@@ -350,6 +350,28 @@ pub fn issued_ids(operation: &str, request: &[u8], response: &[u8]) -> Vec<Strin
             .as_str()
             .map(|arn| vec![arn.to_string()])
             .unwrap_or_default(),
+        // API Gateway v1 & v2 minted identifiers (short 10-char IDs, not UUIDs).
+        "CreateRestApi" | "CreateResource" | "CreateDeployment" | "CreateAuthorizer" => {
+            let v = json();
+            v["id"]
+                .as_str()
+                .or_else(|| v["AuthorizerId"].as_str())
+                .or_else(|| v["DeploymentId"].as_str())
+                .map(|id| vec![id.to_string()])
+                .unwrap_or_default()
+        }
+        "CreateApi" => json()["ApiId"]
+            .as_str()
+            .map(|id| vec![id.to_string()])
+            .unwrap_or_default(),
+        "CreateIntegration" => json()["IntegrationId"]
+            .as_str()
+            .map(|id| vec![id.to_string()])
+            .unwrap_or_default(),
+        "CreateRoute" => json()["RouteId"]
+            .as_str()
+            .map(|id| vec![id.to_string()])
+            .unwrap_or_default(),
         "ReceiveMessage" if text.starts_with('<') => tags("ReceiptHandle"),
         "ReceiveMessage" => json()["Messages"]
             .as_array()
@@ -491,11 +513,11 @@ async fn send_again(
         if let Some(target) = sent.created() {
             // If the code's own create call already satisfies a standing fix,
             // do not overwrite it with Lenslet's old fix.
-            fixes.retain(|((t, op), fix)| {
+            fixes.retain(|((t, _), fix)| {
                 if *t != target {
                     return true;
                 }
-                let Some(setting) = crate::session::fix_setting(op) else {
+                let Some(setting) = fix.fix_setting() else {
                     return true;
                 };
                 let Some(val) = fix.setting_value(setting) else {
@@ -508,9 +530,8 @@ async fn send_again(
             }
             made.insert(target);
         } else if let Some(target) = sent.changed() {
-            fixes.retain(|((t, op), _)| {
-                *t != target
-                    || !crate::session::fix_setting(op).is_some_and(|s| sent.sets_setting(s))
+            fixes.retain(|((t, _), fix)| {
+                *t != target || !fix.fix_setting().is_some_and(|s| sent.sets_setting(s))
             });
         } else if let Some(target) = sent.deleted() {
             made.remove(&target);

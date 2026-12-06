@@ -3,8 +3,8 @@
 **A local AWS account in a window.**
 
 Lenslet is a desktop app with AWS inside it. Open it and you have an empty
-AWS account on `http://127.0.0.1:4510`: S3, DynamoDB, SQS, SNS, Lambda, IAM
-and twelve more services, emulated in-process by
+AWS account on `http://127.0.0.1:4510`: S3, DynamoDB, SQS, SNS, Lambda, IAM,
+API Gateway, SES and fourteen more services, emulated in-process by
 [AWS Emulator](https://github.com/aws/aws-emulator), and a terminal already
 pointed at it. Run your code there, and Lenslet shows what happened, including
 inside AWS:
@@ -105,12 +105,25 @@ Started from the home folder or a launcher, it keeps `<data>/account.json`,
 where every account was kept before 20.0. Save Account and Export Session
 write their files the same way: whole or not at all, readable by you alone.
 
-Lenslet's own changes (Allow for a role, a raised timeout, a table billed
-per request, a longer visibility timeout) are listed in the run's summary as
-**active local fixes**, each with the code that makes it yours and **Take
-Back**. When your code sets the same thing itself, or gives the role a
-policy of its own that allows the same, Lenslet's change retires and says
-so.
+Lenslet's own changes (Allow for a role, a raised timeout or memory size, a
+table billed per request, a longer visibility timeout) are listed in the
+run's summary as **active local fixes**, each with the code that makes it
+yours and **Take Back**. When your code sets the same thing itself, or gives
+the role a policy of its own that allows the same, Lenslet's change retires
+and says so.
+
+You can also pass a project directory (`lenslet ./my-app`) or inspect a
+running Lenslet window from another shell or coding agent without opening
+any extra UI:
+
+```bash
+lenslet status                  # active regions, call counts, latest run, active fixes
+lenslet diagnosis               # root-cause chain, error, and Lambda logs (--json)
+lenslet calls --failed          # recent AWS calls (--service, --region, --limit, --json)
+lenslet call 12                 # full request/response + Lambda logs for call #12
+lenslet policy                  # compiled least-privilege IAM policy JSON
+lenslet resources               # current local AWS inventory
+```
 
 Every command is in the menu bar (macOS) or the main menu (☰), with its
 shortcut, and on the context menu of what it acts on: Find (⌘F), Clear Calls
@@ -122,11 +135,14 @@ and the rest still reach your shell.
 
 ## Services
 
-S3, DynamoDB, DynamoDB Streams, SQS, SNS, STS, IAM, KMS, Lambda, Secrets
-Manager, SSM Parameter Store, EventBridge, CloudWatch (metrics and alarms),
-CloudWatch Logs, Step Functions, Kinesis, Firehose and Cognito user pools.
+S3, DynamoDB, DynamoDB Streams, SQS, SNS, STS, IAM, KMS, Lambda, API
+Gateway (REST v1 and HTTP/WebSocket v2), SES (v1 and v2, with sent-email
+peek), Secrets Manager, SSM Parameter Store, EventBridge, CloudWatch
+(metrics and alarms), CloudWatch Logs, Step Functions, Kinesis, Firehose
+and Cognito user pools.
 
-The account is `000000000000` in `us-east-1`. It lives in memory; Lenslet
+The account is `000000000000`, defaulting to `us-east-1` and automatically
+following any additional regions your code calls. It lives in memory; Lenslet
 also keeps it in a file of its own as it changes (readable by you only),
 and offers it back (never opens it unasked) the next time it starts. Starting a new empty account
 throws it away, unless you save it (File → Save Account). Request signatures are not checked, so any

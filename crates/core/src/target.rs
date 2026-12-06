@@ -126,6 +126,21 @@ pub fn summary(trace: &Trace) -> Option<String> {
                 return Some(lg.to_string());
             }
         }
+        "execute-api" => {
+            if let Some(summary) = execute_api_target(trace) {
+                return Some(summary);
+            }
+        }
+        "apigateway" | "apigatewayv2" => {
+            if let Some(summary) = apigateway_target(trace, json.as_ref()) {
+                return Some(summary);
+            }
+        }
+        "ses" | "sesv2" | "email" => {
+            if let Some(summary) = ses_target(trace, json.as_ref(), body_text) {
+                return Some(summary);
+            }
+        }
         "bedrock" | "bedrock-runtime" => {
             let bare = trace.path.split('?').next().unwrap_or(&trace.path);
             let segs: Vec<&str> = bare.split('/').filter(|s| !s.is_empty()).collect();
@@ -399,6 +414,90 @@ fn form_param(body: &str, key: &str) -> Option<String> {
     wire::form_field(body, key).filter(|s| !s.is_empty())
 }
 
+/// An API Gateway data-plane invoke: `api/{id} · GET /prod/orders`.
+fn execute_api_target(trace: &Trace) -> Option<String> {
+    let bare = trace.path.split('?').next().unwrap_or(&trace.path);
+    let (api_id, route) = if let Some(rest) = bare.strip_prefix("/_aws/execute-api/") {
+        match rest.split_once('/') {
+            Some((id, tail)) if !id.is_empty() => (id.to_string(), format!("/{tail}")),
+            None if !rest.is_empty() => (rest.to_string(), "/".to_string()),
+            _ => return None,
+        }
+    } else if let Some(rest) = bare.strip_prefix("/_aws/") {
+        let (host_seg, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let (id, _) = host_seg.split_once(".execute-api.")?;
+        if id.is_empty() {
+            return None;
+        }
+        (id.to_string(), format!("/{tail}"))
+    } else if let Some((id, _)) = wire::strip_port(&trace.host).split_once(".execute-api.") {
+        if id.is_empty() {
+            return None;
+        }
+        (id.to_string(), bare.to_string())
+    } else {
+        return None;
+    };
+    let method = if trace.method.is_empty() {
+        "GET"
+    } else {
+        trace.method.as_str()
+    };
+    Some(format!("api/{api_id} · {method} {route}"))
+}
+
+/// An API Gateway control-plane call: `api/{id}` or `api/{name}`.
+fn apigateway_target(trace: &Trace, json: Option<&Value>) -> Option<String> {
+    let bare = trace.path.split('?').next().unwrap_or(&trace.path);
+    let segs: Vec<&str> = bare.split('/').filter(|s| !s.is_empty()).collect();
+    match segs.as_slice() {
+        ["restapis", id, ..] | ["v2", "apis", id, ..] => {
+            return Some(format!("api/{}", wire::percent_decode_path(id)));
+        }
+        _ => {}
+    }
+    json.and_then(|j| {
+        j.get("name")
+            .or_else(|| j.get("Name"))
+            .and_then(Value::as_str)
+    })
+    .filter(|n| !n.is_empty())
+    .map(|name| format!("api/{name}"))
+}
+
+/// An SES v1 or v2 call: `identity/{addr}` or `email/{to}`.
+fn ses_target(trace: &Trace, json: Option<&Value>, body_text: &str) -> Option<String> {
+    let bare = trace.path.split('?').next().unwrap_or(&trace.path);
+    let segs: Vec<&str> = bare.split('/').filter(|s| !s.is_empty()).collect();
+    if let ["v2", "email", "identities", id, ..] = segs.as_slice() {
+        return Some(format!("identity/{}", wire::percent_decode_path(id)));
+    }
+    if let Some(j) = json {
+        if let Some(id) = j.get("EmailIdentity").and_then(Value::as_str) {
+            return Some(format!("identity/{id}"));
+        }
+        let to = j
+            .pointer("/Destination/ToAddresses/0")
+            .and_then(Value::as_str);
+        let from = j.get("FromEmailAddress").and_then(Value::as_str);
+        if let Some(to) = to {
+            return Some(format!("email/{to}"));
+        }
+        if let Some(from) = from {
+            return Some(format!("email/{from}"));
+        }
+    }
+    if let Some(to) = form_param(body_text, "Destination.ToAddresses.member.1") {
+        return Some(format!("email/{to}"));
+    }
+    for key in ["EmailAddress", "Domain", "Identity"] {
+        if let Some(id) = form_param(body_text, key) {
+            return Some(format!("identity/{id}"));
+        }
+    }
+    form_param(body_text, "Source").map(|from| format!("email/{from}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +592,73 @@ mod tests {
             ..Trace::default()
         };
         assert_eq!(summary(&bare), None);
+
+        // API Gateway data plane & control plane
+        let apigw_invoke = Trace {
+            method: "POST".into(),
+            path: "/_aws/execute-api/abc123def0/prod/orders?limit=5".into(),
+            service: "execute-api".into(),
+            ..Trace::default()
+        };
+        assert_eq!(
+            summary(&apigw_invoke).as_deref(),
+            Some("api/abc123def0 · POST /prod/orders")
+        );
+        let apigw_host = Trace {
+            method: "GET".into(),
+            host: "abc123def0.execute-api.localhost:4510".into(),
+            path: "/prod/health".into(),
+            service: "execute-api".into(),
+            ..Trace::default()
+        };
+        assert_eq!(
+            summary(&apigw_host).as_deref(),
+            Some("api/abc123def0 · GET /prod/health")
+        );
+        let apigw_ctrl = Trace {
+            method: "POST".into(),
+            path: "/v2/apis/http99/routes".into(),
+            service: "apigateway".into(),
+            ..Trace::default()
+        };
+        assert_eq!(summary(&apigw_ctrl).as_deref(), Some("api/http99"));
+
+        // SES v1 & v2
+        let ses_v2 = Trace {
+            method: "POST".into(),
+            path: "/v2/email/outbound-emails".into(),
+            service: "ses".into(),
+            request: Message {
+                body: Some(BodyTrace {
+                    text: Some(
+                        r#"{"FromEmailAddress":"no-reply@example.com","Destination":{"ToAddresses":["alice@example.com"]}}"#
+                            .into(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Trace::default()
+        };
+        assert_eq!(summary(&ses_v2).as_deref(), Some("email/alice@example.com"));
+        let ses_v1 = Trace {
+            method: "POST".into(),
+            path: "/".into(),
+            service: "ses".into(),
+            request: Message {
+                body: Some(BodyTrace {
+                    text: Some(
+                        "Action=VerifyEmailIdentity&EmailAddress=no-reply%40example.com".into(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Trace::default()
+        };
+        assert_eq!(
+            summary(&ses_v1).as_deref(),
+            Some("identity/no-reply@example.com")
+        );
     }
 }

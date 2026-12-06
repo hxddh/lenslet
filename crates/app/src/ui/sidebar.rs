@@ -32,6 +32,8 @@ pub fn service_title(service: &str) -> String {
         "monitoring" => "CloudWatch",
         "cognito-idp" => "Cognito",
         "firehose" => "Firehose",
+        "apigateway" | "execute-api" => "API Gateway",
+        "ses" => "SES",
         "aws" => "AWS",
         other => return other.to_uppercase(),
     }
@@ -44,6 +46,7 @@ fn count_label(service: &str, n: u64) -> String {
         "dynamodb" => ("item", "items", "项"),
         "sqs" => ("message", "messages", "条消息"),
         "cognito-idp" => ("user", "users", "个用户"),
+        "ses" => ("email", "emails", "封邮件"),
         _ => return n.to_string(),
     };
     if super::lang().get() == super::Lang::Zh {

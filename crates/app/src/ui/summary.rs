@@ -1673,6 +1673,17 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                     format!("{function} ran out of time: its timeout is {timeout_s} s.")
                 }
             }
+            Some(Cause::OutOfMemory {
+                function,
+                memory_mb,
+                ..
+            }) => {
+                if zh {
+                    format!("{function} 内存不足：它的内存上限是 {memory_mb} MB。")
+                } else {
+                    format!("{function} ran out of memory: its limit is {memory_mb} MB.")
+                }
+            }
             Some(Cause::Throttled { table, .. }) => {
                 if zh {
                     format!("{table} 的预置写入容量用完了，SDK 重试后放弃。")
@@ -1703,7 +1714,9 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
         push_button(move || label(), move || on_press())
     };
     let fix_of = move || match cause() {
-        Some(Cause::TimedOut { fix, .. }) | Some(Cause::Throttled { fix, .. }) => Some(fix),
+        Some(Cause::TimedOut { fix, .. })
+        | Some(Cause::OutOfMemory { fix, .. })
+        | Some(Cause::Throttled { fix, .. }) => Some(fix),
         Some(Cause::Visibility { fix }) => fix,
         _ => None,
     };
@@ -1746,7 +1759,9 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                     Box::new(move || fix_of().map(|f| f.label()).unwrap_or_default()),
                     Box::new(move || {
                         if let Some(fix) = fix_of() {
-                            let done = super::engine().fix(fix);
+                            let region = summary
+                                .with_untracked(|s| s.diagnosis.as_ref().and_then(|d| d.region.clone()));
+                            let done = super::engine().fix_in(fix, region);
                             ui.spawn(async move {
                                 match done.await {
                                     Ok(()) => ui.say(t(
