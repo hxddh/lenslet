@@ -344,8 +344,8 @@ pub fn call_menu(ui: Ui, call: &Call) -> Vec<MenuItem> {
             service_title(&call.service)
         ))
         .on_select(move || {
-            ui.service.set(Some(service.clone()));
             ui.show_calls();
+            ui.service.set(Some(service.clone()));
         }),
     );
     if let Some(page) = ui

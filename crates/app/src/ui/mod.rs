@@ -584,7 +584,9 @@ impl Ui {
         self.show_call(failed[next]);
     }
 
-    /// Show the calls (of the run on show, else of everything).
+    /// Show the calls (of the run on show, else of everything). From a
+    /// resource's page this opens all activity, which starts unfiltered: set
+    /// a filter after it, not before.
     pub fn show_calls(&self) {
         if let Page::Resource(..) = self.page.get_untracked() {
             self.open(Page::Activity);
@@ -1705,8 +1707,8 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                 }),
             MenuItem::separator(),
             check("All Calls", "全部调用", filter == Filter::All).on_select(move || {
-                ui.filter.set(Filter::All);
                 ui.show_calls();
+                ui.filter.set(Filter::All);
             }),
             key(
                 check("Failed Calls", "失败的调用", filter == Filter::Failed),
@@ -1714,8 +1716,8 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                 None,
             )
             .on_select(move || {
-                ui.filter.set(Filter::Failed);
                 ui.show_calls();
+                ui.filter.set(Filter::Failed);
             }),
             check(
                 "Not Emulated",
@@ -1723,13 +1725,13 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                 filter == Filter::NotEmulated,
             )
             .on_select(move || {
-                ui.filter.set(Filter::NotEmulated);
                 ui.show_calls();
+                ui.filter.set(Filter::NotEmulated);
             }),
             check("Retried Calls", "重试过的调用", filter == Filter::Retried).on_select(
                 move || {
-                    ui.filter.set(Filter::Retried);
                     ui.show_calls();
+                    ui.filter.set(Filter::Retried);
                 },
             ),
             MenuItem::separator(),
