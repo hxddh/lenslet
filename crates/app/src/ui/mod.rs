@@ -68,6 +68,9 @@ pub fn ts(en: &'static str, zh: &'static str) -> String {
 /// A resource page's label (a field's, a column's) in the window's
 /// language. The names AWS gives its own fields stay as AWS spells them.
 pub fn label(en: &str) -> String {
+    if let Some((_, en, zh)) = QUEUE.iter().find(|q| q.0 == en) {
+        return t(en, zh).to_string();
+    }
     if lang().get() != Lang::Zh {
         return en.to_string();
     }
@@ -271,6 +274,9 @@ pub struct Ui {
     pub summary: Memo<summary::Summary>,
     pub view: Signal<View>,
     pub preview: Signal<Option<Preview>>,
+    /// Whether the work has little room beside the details: its list then
+    /// leaves out what the strip above says too.
+    pub narrow: Signal<bool>,
     pub palette: Signal<bool>,
     pub sidebar: Signal<bool>,
     pub inspector: Signal<bool>,
@@ -371,6 +377,7 @@ impl Ui {
             summary,
             view: signal(View::Calls),
             preview: signal(None),
+            narrow: signal(false),
             palette: signal(false),
             sidebar: signal(true),
             inspector: signal(true),
@@ -465,6 +472,19 @@ impl Ui {
     pub fn pick(&self, seq: usize) {
         self.preview.set(None);
         self.selected.set(Some(seq));
+    }
+
+    /// Pick the call after the one on show (`by` 1), or before it.
+    pub fn step(&self, by: isize) {
+        let shown = self.shown.get_untracked();
+        let next = self.visible.with_untracked(|rows| {
+            let at = rows.iter().position(|r| Some(r.call.seq) == shown);
+            let to = at.map_or(0, |at| at.saturating_add_signed(by));
+            rows.get(to).map(|r| r.call.seq)
+        });
+        if let Some(seq) = next {
+            self.pick(seq);
+        }
     }
 
     /// Have the terminal run `command`.
@@ -879,6 +899,79 @@ fn replayed(what: &str, r: &crate::replay::Replayed) -> String {
         (Lang::En, 0) => format!("{what}: {} calls replayed", r.sent),
         (Lang::En, bad) => format!("{what}: {} calls replayed, {bad} failed", r.sent),
     }
+}
+
+/// A queue's attributes as SQS names them, in the order they are asked about,
+/// and what each is called here.
+pub const QUEUE: [(&str, &str, &str); 17] = [
+    ("ApproximateNumberOfMessages", "Visible", "可见"),
+    (
+        "ApproximateNumberOfMessagesNotVisible",
+        "In flight",
+        "处理中",
+    ),
+    ("ApproximateNumberOfMessagesDelayed", "Delayed", "延迟"),
+    (
+        "VisibilityTimeout",
+        "Visibility timeout (s)",
+        "可见性超时（秒）",
+    ),
+    ("RedrivePolicy", "Redrive policy", "死信策略"),
+    (
+        "RedriveAllowPolicy",
+        "Redrive allowed from",
+        "允许的死信来源",
+    ),
+    (
+        "ReceiveMessageWaitTimeSeconds",
+        "Receive wait (s)",
+        "接收等待（秒）",
+    ),
+    ("DelaySeconds", "Delay (s)", "投递延迟（秒）"),
+    ("MessageRetentionPeriod", "Retention (s)", "保留（秒）"),
+    (
+        "MaximumMessageSize",
+        "Largest message (bytes)",
+        "消息上限（字节）",
+    ),
+    ("FifoQueue", "FIFO", "FIFO"),
+    (
+        "ContentBasedDeduplication",
+        "Deduplicated by content",
+        "按内容去重",
+    ),
+    ("SqsManagedSseEnabled", "Encrypted by SQS", "SQS 加密"),
+    ("Policy", "Policy", "策略"),
+    ("CreatedTimestamp", "Created", "创建时间"),
+    ("LastModifiedTimestamp", "Last modified", "修改时间"),
+    ("QueueArn", "ARN", "ARN"),
+];
+
+/// A value as it reads: a time AWS writes out (`2026-12-23T06:26:46.353+0000`)
+/// to the second, where the window is; anything else as it came.
+pub fn legible(value: &str) -> String {
+    use chrono::{DateTime, Local};
+    let bytes = value.as_bytes();
+    if !(20..=35).contains(&bytes.len()) || bytes[4] != b'-' || bytes[10] != b'T' {
+        return value.to_string();
+    }
+    DateTime::parse_from_rfc3339(value)
+        .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .map_or_else(|_| value.to_string(), |at| stamp(at.with_timezone(&Local)))
+}
+
+/// The value of the field `name`: [`legible`], and a time in seconds as one.
+pub fn field_value(name: &str, value: &str) -> String {
+    use chrono::{Local, TimeZone};
+    name.ends_with("Timestamp")
+        .then(|| value.parse().ok())
+        .flatten()
+        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+        .map_or_else(|| legible(value), stamp)
+}
+
+fn stamp(at: chrono::DateTime<chrono::Local>) -> String {
+    at.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
 /// `14:03`, where the window is; of another day, with the day.
@@ -1731,4 +1824,27 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
         ],
     ));
     menus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_read_as_times_and_the_rest_as_it_came() {
+        // Whichever zone this runs in, the same instant reads the same.
+        let at = legible("2026-12-23T06:26:46.353+0000");
+        assert_eq!(at.len(), "2026-12-23 06:26:46".len(), "{at}");
+        assert_eq!(at, legible("2026-12-23T06:26:46Z"));
+        assert_eq!(at, field_value("CreatedTimestamp", "1798007206"));
+        for plain in [
+            "",
+            "345600",
+            "2026-12-23Tnot a time at all",
+            "日期日期日期日期日期",
+        ] {
+            assert_eq!(legible(plain), plain);
+            assert_eq!(field_value("MessageRetentionPeriod", plain), plain);
+        }
+    }
 }

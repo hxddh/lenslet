@@ -219,7 +219,14 @@ pub fn resource(ui: Ui) -> AnyElement {
             let fetch = engine().contents(service, resource);
             let fetch_seq = fetch_seq.clone();
             ui.spawn(async move {
-                let contents_of = fetch.await;
+                let mut contents_of = fetch.await;
+                // A queue's in the order they are asked about, its address first.
+                contents_of.fields.sort_by_key(|(name, _)| {
+                    super::QUEUE
+                        .iter()
+                        .position(|q| q.0 == name)
+                        .map(|at| at + 1)
+                });
                 // The page may have closed meanwhile (its memo gone with it).
                 if fetch_seq.get() == seq && untracked(|| which.try_get()) == Some(asked) {
                     contents.set(Some(contents_of));
@@ -407,20 +414,26 @@ pub fn resource(ui: Ui) -> AnyElement {
             move || fetch(),
         ));
 
-    let fields = each(
-        move || contents.with(|c| c.as_ref().map(|c| c.fields.clone()).unwrap_or_default()),
-        |f: &(String, String)| f.0.clone(),
-        move |field, _| {
-            let (label, _) = field.get_untracked();
-            let label = move || super::label(&label);
-            view()
-                .flex_row()
-                .gap(px(12.0))
-                .py(px(3.0))
-                .child(note(label).w(px(150.0)).flex_shrink_0().text_color(ink3()))
-                .child(mono(move || field.get().1).flex_1().selectable(true))
-        },
-    );
+    let fields = move || {
+        each(
+            move || contents.with(|c| c.as_ref().map(|c| c.fields.clone()).unwrap_or_default()),
+            |f: &(String, String)| f.0.clone(),
+            move |field, _| {
+                let (label, _) = field.get_untracked();
+                let label = move || super::label(&label);
+                view()
+                    .flex_row()
+                    .gap(px(12.0))
+                    .py(px(3.0))
+                    .child(note(label).w(px(164.0)).flex_shrink_0().text_color(ink3()))
+                    .child(
+                        mono(move || field.with(|(name, value)| super::field_value(name, value)))
+                            .flex_1()
+                            .selectable(true),
+                    )
+            },
+        )
+    };
     let value = when(
         move || contents.with(|c| c.as_ref().is_some_and(|c| c.text.is_some())),
         move || {
@@ -508,7 +521,9 @@ pub fn resource(ui: Ui) -> AnyElement {
                             for i in 0..c.columns.len() {
                                 rows = rows.texts(
                                     &format!("c{i}"),
-                                    c.rows.iter().map(|r| r.get(i).cloned().unwrap_or_default()),
+                                    c.rows.iter().map(|r| {
+                                        r.get(i).map(|v| super::legible(v)).unwrap_or_default()
+                                    }),
                                 );
                             }
                             rows
@@ -643,10 +658,19 @@ pub fn resource(ui: Ui) -> AnyElement {
                         })
                     },
                 ))
-                .child(super::charts::charts(move || {
-                    contents.with(|c| c.as_ref().map(|c| c.charts.clone()).unwrap_or_default())
-                }))
-                .child(view().child(fields))
+                .child(when(
+                    move || contents.with(|c| c.as_ref().is_some_and(|c| !c.charts.is_empty())),
+                    move || {
+                        super::charts::charts(move || {
+                            contents
+                                .with(|c| c.as_ref().map(|c| c.charts.clone()).unwrap_or_default())
+                        })
+                    },
+                ))
+                .child(when(
+                    move || contents.with(|c| c.as_ref().is_some_and(|c| !c.fields.is_empty())),
+                    move || view().child(fields()),
+                ))
                 .child(value)
                 .child(rows_table)
                 .child(super::charts::more(move || {

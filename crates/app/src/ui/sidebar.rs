@@ -121,19 +121,23 @@ fn row(ui: Ui, page: Page, high: f32) -> View {
         .px(px(8.0))
         .h(px(high))
         .rounded(radius())
-        .border_1()
-        .border_color(move || if on.get() { line() } else { clear() })
-        .bg(move || if on.get() { raised() } else { clear() })
         .transition_colors()
         .duration(quick())
         .ease_out()
-        .hover(move |s| {
-            if on.get_untracked() {
-                s
-            } else {
-                s.bg(hover_bg())
-            }
-        })
+        .hover(|s| s.bg(hover_bg()))
+        // Over the hover's own fill, not in its place.
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .rounded(radius())
+                .border_1()
+                .border_color(move || if on.get() { line() } else { clear() })
+                .bg(move || if on.get() { raised() } else { clear() }),
+        )
 }
 
 /// The fill of the row on show: a pane's own, so it reads as the tab of it.

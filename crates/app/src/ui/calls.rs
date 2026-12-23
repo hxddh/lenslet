@@ -215,7 +215,7 @@ pub fn row(
         .flex_row()
         .items_center()
         .flex_1()
-        .flex_grow(1.15)
+        .flex_grow(move || if ui.narrow.get() { 2.2_f32 } else { 1.15 })
         .child(guides)
         .child(icon_of(move || service.get(), 16.0, move || tint(ink2())))
         .child(
@@ -255,7 +255,17 @@ pub fn row(
     .gap(px(14.0))
     .h(px(ROW))
     .px(px(10.0))
-    .bg(move || if on.get() { selected_bg() } else { clear() })
+    // Over the hover's own fill, not in its place.
+    .child(
+        view()
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .rounded(radius())
+            .bg(move || if on.get() { selected_bg() } else { clear() }),
+    )
     .child(operation)
     .child(
         mono(say(about))
@@ -263,19 +273,22 @@ pub fn row(
             .truncate()
             .text_color(move || tint(ink2())),
     )
-    .child(
-        view()
-            .flex_1()
-            .flex_grow(0.8)
-            .min_w(px(80.0))
-            .child(track(move || {
-                row.with(|r| {
-                    r.as_ref()
-                        .map(|r| (scale().bar(&r.call), Kind::of(&r.call)))
-                        .unwrap_or((Default::default(), Kind::Ok))
-                })
-            })),
-    )
+    .child(when(
+        move || !ui.narrow.get(),
+        move || {
+            view()
+                .flex_1()
+                .flex_grow(0.8)
+                .min_w(px(80.0))
+                .child(track(move || {
+                    row.with(|r| {
+                        r.as_ref()
+                            .map(|r| (scale().bar(&r.call), Kind::of(&r.call)))
+                            .unwrap_or((Default::default(), Kind::Ok))
+                    })
+                }))
+        },
+    ))
     .child(
         note(say(|c| ms_label(c.ms as f64)))
             .w(px(58.0))
@@ -364,7 +377,13 @@ pub fn resource_page(call: &Call, resources: &[crate::session::Group]) -> Option
 pub fn finder(ui: Ui) -> impl IntoElement {
     let field = element_ref();
     effect(move || {
-        if ui.focus_search.get() > 0 {
+        if ui.focus_search.get() == 0 {
+            return;
+        }
+        // With no room for the field, the palette looks in the calls too.
+        if ui.narrow.get_untracked() {
+            ui.palette.set(true);
+        } else {
             field.focus();
         }
     });
@@ -372,74 +391,81 @@ pub fn finder(ui: Ui) -> impl IntoElement {
         ui.filter.get() != Filter::All
             || ui.service.with(|s| s.is_some())
             || ui.order.get() != Order::AsItWent
+            || (ui.narrow.get() && ui.query.with(|q| !q.is_empty()))
     };
     // What the menu chose, said where it can be taken back.
-    let chosen = when(sifting, move || {
-        pressable(move || {
-            ui.filter.set(Filter::All);
-            ui.service.set(None);
-            ui.order.set(Order::AsItWent);
-        })
-        .gap(px(4.0))
-        .h(px(24.0))
-        .pl(px(8.0))
-        .pr(px(5.0))
-        .bg(selected_bg())
-        .label(move || SharedString::from(ts("Show all calls again", "恢复显示全部调用")))
-        .child(
-            note(move || {
-                let mut parts = Vec::new();
-                match ui.filter.get() {
-                    Filter::All => {}
-                    Filter::Failed => parts.push(ts("Failed", "失败")),
-                    Filter::NotEmulated => parts.push(ts("Not emulated", "未模拟")),
-                    Filter::Retried => parts.push(ts("Retried", "重试过")),
-                }
-                parts.extend(ui.service.get().map(|s| service_title(&s)));
-                match ui.order.get() {
-                    Order::AsItWent => {}
-                    Order::Slowest => parts.push(ts("Slowest first", "最慢在前")),
-                    Order::Service => parts.push(ts("By service", "按服务")),
-                }
-                parts.join(" · ")
+    let chosen = when(
+        move || sifting() && !ui.narrow.get(),
+        move || {
+            pressable(move || {
+                ui.filter.set(Filter::All);
+                ui.service.set(None);
+                ui.order.set(Order::AsItWent);
             })
-            .text_color(accent()),
-        )
-        .child(icon_in(Icon::Close, 12.0, accent))
-    });
+            .gap(px(4.0))
+            .h(px(24.0))
+            .pl(px(8.0))
+            .pr(px(5.0))
+            .bg(selected_bg())
+            .label(move || SharedString::from(ts("Show all calls again", "恢复显示全部调用")))
+            .child(
+                note(move || {
+                    let mut parts = Vec::new();
+                    match ui.filter.get() {
+                        Filter::All => {}
+                        Filter::Failed => parts.push(ts("Failed", "失败")),
+                        Filter::NotEmulated => parts.push(ts("Not emulated", "未模拟")),
+                        Filter::Retried => parts.push(ts("Retried", "重试过")),
+                    }
+                    parts.extend(ui.service.get().map(|s| service_title(&s)));
+                    match ui.order.get() {
+                        Order::AsItWent => {}
+                        Order::Slowest => parts.push(ts("Slowest first", "最慢在前")),
+                        Order::Service => parts.push(ts("By service", "按服务")),
+                    }
+                    parts.join(" · ")
+                })
+                .text_color(accent()),
+            )
+            .child(icon_in(Icon::Close, 12.0, accent))
+        },
+    );
     view()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .flex_shrink_0()
         .child(chosen)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .w(px(168.0))
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(radius())
-                .bg(sink())
-                .child(icon_in(Icon::Search, 14.0, ink3))
-                .child(
-                    nsh_base::input()
-                        .element_ref(&field)
-                        .flex_1()
-                        .text_size(px(12.0))
-                        .value(move || ui.query.get())
-                        .on_change(move |v: &str| ui.query.set(v.to_owned()))
-                        .on_key_press(move |k: &str| {
-                            if k == "Escape" {
-                                ui.query.set(String::new());
-                            }
-                        })
-                        .placeholder(move || ts("Filter calls", "筛选调用"))
-                        .return_key_type(ReturnKeyType::Search),
-                ),
-        )
+        .child(when(
+            move || !ui.narrow.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .w(px(168.0))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(radius())
+                    .bg(sink())
+                    .child(icon_in(Icon::Search, 14.0, ink3))
+                    .child(
+                        nsh_base::input()
+                            .element_ref(&field)
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .value(move || ui.query.get())
+                            .on_change(move |v: &str| ui.query.set(v.to_owned()))
+                            .on_key_press(move |k: &str| {
+                                if k == "Escape" {
+                                    ui.query.set(String::new());
+                                }
+                            })
+                            .placeholder(move || ts("Filter calls", "筛选调用"))
+                            .return_key_type(ReturnKeyType::Search),
+                    )
+            },
+        ))
         .child(tool_button(
             Icon::Filter,
             || ts("Filter and order", "筛选与排序"),
@@ -486,7 +512,12 @@ fn sift_menu(ui: Ui) -> Vec<MenuItem> {
             .on_select(move || ui.service.set(Some(s.clone())))
     }));
     vec![
-        filter(ts("All Calls", "全部调用"), None, Filter::All),
+        MenuItem::new(ts("All Calls", "全部调用"))
+            .checked(ui.filter.get_untracked() == Filter::All)
+            .on_select(move || {
+                ui.filter.set(Filter::All);
+                ui.query.set(String::new());
+            }),
         filter(ts("Failed", "失败"), Some(tally.failed), Filter::Failed),
         filter(
             ts("Not Emulated", "未模拟"),

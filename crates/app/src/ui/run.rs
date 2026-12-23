@@ -9,6 +9,7 @@ use nsh_core::{
         desktop::{MenuItem, popup_menu},
     },
     geometry::relative,
+    keymap::When,
     prelude::*,
 };
 
@@ -104,7 +105,9 @@ pub fn work(ui: Ui) -> AnyElement {
                 if !(first + 1..end.max(1)).contains(&(at + 1)) {
                     list_ref.scroll_to_index(
                         at as u32 + 1,
-                        Percentage(50.0),
+                        // Near the edge it is past: a step at a time
+                        // stays a step.
+                        Percentage(if at < first { 0.2 } else { 0.9 }),
                         px(0.0),
                         !reduce_motion(),
                     );
@@ -165,7 +168,35 @@ pub fn work(ui: Ui) -> AnyElement {
         shown.set(v.viewable.unwrap_or((0, usize::MAX)));
     })
     .flex_1();
-    view().flex_1().child(list).into_element()
+    // The arrows move from call to call, but for what is typed in: the
+    // terminal and the fields keep theirs.
+    effect(move || {
+        if ui.palette.get() || ui.view.get() != Tab::Calls {
+            return;
+        }
+        for (key, by) in [("up", -1), ("down", 1)] {
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::NotEditing,
+                    repeat: true,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |_| ui.step(by),
+            );
+        }
+    });
+    view()
+        .flex_1()
+        .on_layout(move |frame: &Bounds<Points>| {
+            let narrow = frame.size.width.0 < 520.0;
+            if ui.narrow.get_untracked() != narrow {
+                ui.narrow.set(narrow);
+            }
+        })
+        .child(list)
+        .into_element()
 }
 
 /// What stands above the calls.
@@ -870,6 +901,7 @@ fn tabs(ui: Ui) -> impl IntoElement {
             .child(
                 note(move || match ui.summary.with(n) {
                     0 => String::new(),
+                    _ if ui.narrow.get() && which != Tab::Calls => String::new(),
                     n => n.to_string(),
                 })
                 .text_color(ink3()),
@@ -894,7 +926,7 @@ fn tabs(ui: Ui) -> impl IntoElement {
             .child(
                 nsh_base::tabs()
                     .flex_row()
-                    .gap(px(20.0))
+                    .gap(move || px(if ui.narrow.get() { 13.0 } else { 20.0 }))
                     .flex_1()
                     .child(tab(Tab::Calls, || ts("Calls", "调用"), |s| s.calls))
                     .child(tab(Tab::Time, || ts("Time", "耗时"), |_| 0))

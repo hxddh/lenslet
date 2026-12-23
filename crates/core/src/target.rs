@@ -88,7 +88,8 @@ pub fn summary(trace: &Trace) -> Option<String> {
                         .and_then(|e| e.get("EventBusName"))
                         .and_then(Value::as_str)
                         .unwrap_or("default");
-                    return Some(format!("bus/{bus} · {} events", entries.len()));
+                    let many = if entries.len() == 1 { "" } else { "s" };
+                    return Some(format!("bus/{bus} · {} event{many}", entries.len()));
                 }
                 if let Some(rule) = j
                     .get("Name")
