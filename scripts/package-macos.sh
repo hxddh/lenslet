@@ -40,6 +40,33 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# The app's binary is the `lenslet` command too: this puts it on PATH. A
+# script, not a link: started through a link, the app would not find its bundle.
+cat > "$app/Contents/Resources/install-cli.sh" <<'CLI'
+#!/bin/sh
+# Install the `lenslet` command (`lenslet diagnosis`, `lenslet DIR`) into
+# /usr/local/bin, or the folder given.
+set -eu
+app="$(cd "$(dirname "$0")/../.." && pwd -P)"
+bin="${1:-/usr/local/bin}"
+new="$(mktemp)"
+trap 'rm -f "$new"' EXIT
+printf '#!/bin/sh\nexec "%s/Contents/MacOS/lenslet" "$@"\n' "$app" > "$new"
+if mkdir -p "$bin" 2>/dev/null && [ -w "$bin" ]; then
+  install -m 755 "$new" "$bin/lenslet"
+elif [ -t 0 ]; then
+  sudo sh -c 'mkdir -p "$1" && install -m 755 "$2" "$1/lenslet"' sh "$bin" "$new"
+else
+  # From a menu: macOS asks for the password.
+  osascript - "$bin" "$new" <<'ASK'
+on run {bin, new}
+  do shell script "mkdir -p " & quoted form of bin & " && install -m 755 " & quoted form of new & " " & quoted form of (bin & "/lenslet") with administrator privileges
+end run
+ASK
+fi
+echo "Installed $bin/lenslet"
+CLI
+chmod 755 "$app/Contents/Resources/install-cli.sh"
 codesign --force --deep --sign - "$app"
 ln -s /Applications "$work/Applications"
 rm -rf "$iconset"

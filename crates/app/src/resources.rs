@@ -83,8 +83,8 @@ pub async fn inventory(emulator: &Emulator) -> Vec<Group> {
 
 /// Inventory across every active region in `regions` (default region first).
 /// Global services (S3, IAM, SES identities) are listed once; regional
-/// services are merged across active regions with a subtle ` (region)` suffix
-/// on non-default regions.
+/// services are merged across active regions, each resource saying its own
+/// when it is not the default.
 pub async fn inventory_in(emulator: &Emulator, regions: &[String]) -> Vec<Group> {
     let mut by_service: std::collections::HashMap<&'static str, Vec<Resource>> =
         std::collections::HashMap::new();
@@ -150,11 +150,7 @@ pub async fn inventory_in(emulator: &Emulator, regions: &[String]) -> Vec<Group>
             let count = sent
                 .iter()
                 .filter(|m| {
-                    let hit = m.from.eq_ignore_ascii_case(name)
-                        || (!name.contains('@')
-                            && m.from
-                                .rsplit_once('@')
-                                .is_some_and(|(_, d)| d.eq_ignore_ascii_case(name)));
+                    let hit = crate::emulator::sent_from(&m.from, name);
                     if hit {
                         matched_email_ids.insert(m.id.clone());
                     }
@@ -198,7 +194,6 @@ pub async fn inventory_in(emulator: &Emulator, regions: &[String]) -> Vec<Group>
             if non_default {
                 for r in &mut items {
                     r.region = Some(region.to_string());
-                    r.name = format!("{} ({region})", r.name);
                 }
             }
             by_service.entry(service).or_default().extend(items);
@@ -1643,10 +1638,13 @@ pub async fn grant(
 /// Whether the role's own policies allow everything in `accesses`: its
 /// inline policies but Lenslet's, and the customer managed ones attached to
 /// it. AWS's managed policies are not counted: they are not your code's.
+/// `regions` are the ones it needs them in: a policy naming one Region does
+/// not allow the same in another.
 pub async fn own_policies_allow(
     emulator: &Emulator,
     role: &str,
     accesses: &[lenslet_core::access::Access],
+    regions: &[String],
 ) -> bool {
     if accesses.is_empty() {
         return false;
@@ -1734,22 +1732,25 @@ pub async fn own_policies_allow(
         .iter()
         .flat_map(|d| lenslet_core::policy::allowed(d))
         .collect();
-    accesses.iter().all(|need| {
+    let allowed_in = |need: &lenslet_core::access::Access, region: &str| {
         own.iter().any(|has| {
             glob(
                 &has.action.to_ascii_lowercase(),
                 &need.action.to_ascii_lowercase(),
-            ) && arn_allows(&has.resource, &need.resource)
+            ) && arn_allows(&has.resource, &need.resource, region)
         })
-    })
+    };
+    accesses
+        .iter()
+        .all(|need| regions.iter().all(|region| allowed_in(need, region)))
 }
 
 /// Whether a policy statement's `Resource` (`has`) covers a Footprint ARN
-/// (`need`). Footprint ARNs leave region and account as `*` (e.g.
+/// (`need`) in `region`. Footprint ARNs leave region and account as `*` (e.g.
 /// `arn:aws:dynamodb:*:*:table/orders`), whereas real least-privilege user
 /// policies name the account's concrete region and account id
 /// (`arn:aws:dynamodb:us-east-1:000000000000:table/orders`).
-fn arn_allows(has: &str, need: &str) -> bool {
+fn arn_allows(has: &str, need: &str, region: &str) -> bool {
     if glob(has, need) {
         return true;
     }
@@ -1768,7 +1769,7 @@ fn arn_allows(has: &str, need: &str) -> bool {
     let (Some(h), Some(n)) = (split(has), split(need)) else {
         return false;
     };
-    let region_ok = glob(h[3], n[3]) || (n[3] == "*" && glob(h[3], crate::engine::REGION));
+    let region_ok = glob(h[3], n[3]) || (n[3] == "*" && glob(h[3], region));
     let account_ok = glob(h[4], n[4]) || (n[4] == "*" && glob(h[4], crate::engine::ACCOUNT));
     glob(h[1], n[1]) && glob(h[2], n[2]) && region_ok && account_ok && glob(h[5], n[5])
 }
@@ -2244,20 +2245,31 @@ mod tests {
     fn concrete_local_arns_satisfy_footprint_wildcard_arns() {
         assert!(arn_allows(
             "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
-            "arn:aws:dynamodb:*:*:table/orders"
+            "arn:aws:dynamodb:*:*:table/orders",
+            "us-east-1"
         ));
         assert!(arn_allows(
             "arn:aws:s3:::demo-bucket/*",
-            "arn:aws:s3:::demo-bucket/*"
+            "arn:aws:s3:::demo-bucket/*",
+            "us-east-1"
         ));
         assert!(!arn_allows(
             "arn:aws:dynamodb:eu-west-1:000000000000:table/orders",
-            "arn:aws:dynamodb:*:*:table/orders"
+            "arn:aws:dynamodb:*:*:table/orders",
+            "us-east-1"
         ));
         assert!(!arn_allows(
             "arn:aws:dynamodb:us-east-1:111111111111:table/orders",
-            "arn:aws:dynamodb:*:*:table/orders"
+            "arn:aws:dynamodb:*:*:table/orders",
+            "us-east-1"
         ));
+            // Denied in Ireland: a policy for there allows it, one for Virginia
+        // does not.
+        let need = "arn:aws:dynamodb:*:*:table/orders";
+        let ireland = "arn:aws:dynamodb:eu-west-1:000000000000:table/orders";
+        let virginia = "arn:aws:dynamodb:us-east-1:000000000000:table/orders";
+        assert!(arn_allows(ireland, need, "eu-west-1"));
+        assert!(!arn_allows(virginia, need, "eu-west-1"));
     }
 
     #[test]

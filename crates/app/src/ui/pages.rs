@@ -228,17 +228,15 @@ fn table_of(
 
 pub fn resource(ui: Ui) -> AnyElement {
     let which = computed(move || match ui.page.get() {
-        Page::Resource(service, name) => Some((service, name)),
+        Page::Resource(id) => Some(id),
         _ => None,
     });
     let holder = computed(move || {
-        let (service, name) = which.get()?;
+        let id = which.get()?;
         ui.snap.with(|s| {
-            s.resources
-                .iter()
-                .find(|g| g.service == service)
-                .and_then(|g| g.items.iter().find(|r| r.name == name).cloned())
-                .map(|r| (service, r))
+            let group = s.resources.iter().find(|g| g.service == id.service)?;
+            let held = group.items.iter().find(|r| r.key(group.service) == id)?;
+            Some((group.service, held.clone()))
         })
     });
     let contents = signal(None::<Contents>);
@@ -295,14 +293,14 @@ pub fn resource(ui: Ui) -> AnyElement {
         }
     });
     let touched = computed(move || {
-        let Some((service, name)) = which.get() else {
+        let Some(id) = which.get() else {
             return Vec::new();
         };
         ui.snap.with(|s| {
             s.calls
                 .iter()
                 .rev()
-                .filter(|c| c.touches(service, &name))
+                .filter(|c| c.touches(&id))
                 .take(200)
                 .map(|c| {
                     (
@@ -319,11 +317,11 @@ pub fn resource(ui: Ui) -> AnyElement {
 
     // How it is doing, from the calls that touched it.
     let health = computed(move || {
-        let Some((service, name)) = which.get() else {
+        let Some(id) = which.get() else {
             return super::health::Health::default();
         };
         ui.snap
-            .with(|s| super::health::of(&s.calls, &s.resources, service, &name))
+            .with(|s| super::health::of(&s.calls, &s.resources, &id))
     });
     let link = move |label: Box<dyn Fn(&super::health::Health) -> String>,
                      on_press: Box<dyn Fn(&super::health::Health)>| {
@@ -366,7 +364,13 @@ pub fn resource(ui: Ui) -> AnyElement {
                     }),
                     Box::new(move |h| {
                         if let Some(name) = h.queue.as_ref().and_then(|q| pick(q).get(i).cloned()) {
-                            ui.page.set(Page::Resource(service, name));
+                            // In the queue's own Region.
+                            let region = which.get_untracked().and_then(|id| id.region);
+                            ui.page.set(Page::Resource(crate::session::ResourceId::new(
+                                service,
+                                region.as_deref(),
+                                name,
+                            )));
                         }
                     }),
                 )
@@ -496,14 +500,14 @@ pub fn resource(ui: Ui) -> AnyElement {
         .items_center()
         .gap(px(10.0))
         .child(dynamic(move || {
-            let service = which.get().map(|w| w.0).unwrap_or("s3");
+            let service = which.get().map_or("s3".to_string(), |id| id.service);
             icon_colored(Icon::of_service(service), 26.0, accent())
         }))
         .child(
             view()
                 .flex_1()
                 .child(
-                    text(move || which.get().map(|w| w.1).unwrap_or_default())
+                    text(move || which.get().map(|id| id.label()).unwrap_or_default())
                         .text_size(px(18.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .selectable(true),
@@ -597,7 +601,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                 .child(
                     view()
                         .flex_row()
-                        .child(section(move || match which.get().map(|w| w.0) {
+                        .child(section(move || match which.get().as_ref().map(|id| id.service.as_str()) {
                             Some("s3") => ts("Objects", "对象"),
                             Some("dynamodb") => ts("Items", "表项"),
                             Some("logs") => ts("Log events", "日志事件"),

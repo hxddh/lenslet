@@ -3,7 +3,10 @@
 //! made up swapped for the new account's, at the pace what it set off needs,
 //! and Lenslet's grants sent with their roles.
 
-use crate::{emulator::Emulator, session::Sent};
+use crate::{
+    emulator::Emulator,
+    session::{ResourceId, Sent},
+};
 
 /// What a rewind sent again: the calls that made the account (Lenslet's own
 /// grants, sent with their roles, are not among them), and how many failed.
@@ -66,69 +69,142 @@ const MAX_PACE: std::time::Duration = std::time::Duration::from_secs(3);
 /// What set off is over once AWS has done nothing for this long.
 const QUIET: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// Build an account from `log` on a new engine of its own, not yet serving:
-/// the engine, what sending the calls again did, and the history as the new
-/// account has it. That history names the ids the new engine made up (its
-/// calls rewritten, each call's own made-up ids the new ones), so the calls
-/// made after it, which name those, rebuild again: a rewind after a rewind,
-/// a save after an open. `progress` says how far it is while it builds.
-pub(crate) async fn rebuild(
-    emulator: &Emulator,
-    log: &[Sent],
-    progress: &Progress,
-) -> Result<(Emulator, Replayed, Vec<Sent>), String> {
-    let router = tokio::task::spawn_blocking(Emulator::build)
-        .await
-        .map_err(|_| "could not start a new engine".to_string())?;
-    let built = emulator.offline(router);
-    let rebuild = crate::observe::Rebuild::start(built.identity());
-    let total = log
-        .iter()
-        .filter(|s| s.granted().is_none() && s.fix.is_none())
-        .count();
-    set(progress, Some((0, total)));
-    let (replayed, history) = send_again(&built, &rebuild, log, progress).await;
-    set(progress, None);
-    Ok((built, replayed, history))
+/// An account being built on a new engine of its own, not yet serving, from
+/// the calls that made it. What it is sent first is the account's history;
+/// then, round after round, what your code sent to the account in use
+/// meanwhile, until nothing is left and the two change places.
+pub(crate) struct Replay {
+    pub built: Emulator,
+    /// Tells the observer that this engine's calls are not news.
+    rebuild: crate::observe::Rebuild,
+    progress: Progress,
+    pub replayed: Replayed,
+    /// The history as the new account has it. It names the ids the new
+    /// engine made up (its calls rewritten, each call's own made-up ids the
+    /// new ones), so the calls made after it, which name those, rebuild
+    /// again: a rewind after a rewind, a save after an open.
+    pub history: Vec<Sent>,
+    issued: Issued,
+    /// What Lenslet allowed roles, and the roles the new account has: a grant
+    /// is sent once its role exists, and once more each time it is created.
+    standing: Vec<((String, String), Sent)>,
+    roles: std::collections::HashSet<String>,
+    /// The same for Lenslet's fixes and the resources they are to.
+    fixes: Vec<((ResourceId, &'static str), Sent)>,
+    made: std::collections::HashSet<ResourceId>,
+    /// When the last call sent was first made.
+    previous: Option<u64>,
+    /// How much longer calls may wait for what they name to appear, once the
+    /// history is sent (what your code did meanwhile can name what a rewind
+    /// took back, and would each wait in vain).
+    patience: Option<std::time::Duration>,
 }
 
-fn progress_total(progress: &Progress) -> usize {
-    progress
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .map_or(0, |(_, total)| total)
+impl Replay {
+    /// A new, empty engine for the account `emulator` serves.
+    pub async fn start(emulator: &Emulator, progress: &Progress) -> Result<Replay, String> {
+        let router = tokio::task::spawn_blocking(Emulator::build)
+            .await
+            .map_err(|_| "could not start a new engine".to_string())?;
+        let built = emulator.offline(router);
+        Ok(Replay {
+            rebuild: crate::observe::Rebuild::start(built.identity()),
+            built,
+            progress: progress.clone(),
+            replayed: Replayed::default(),
+            history: Vec::new(),
+            issued: Issued::default(),
+            standing: Vec::new(),
+            roles: Default::default(),
+            fixes: Vec::new(),
+            made: Default::default(),
+            previous: None,
+            patience: None,
+        })
+    }
+
 }
 
-fn set(progress: &Progress, to: Option<(usize, usize)>) {
+pub(crate) fn set(progress: &Progress, to: Option<(usize, usize)>) {
     *progress.lock().unwrap_or_else(|e| e.into_inner()) = to;
 }
 
 /// The ids the first account made up, and the new account's for them.
 #[derive(Default)]
-struct Issued(Vec<(String, String)>);
+struct Issued {
+    new: std::collections::HashMap<String, String>,
+    /// How long the ids beginning with these bytes are, longest first: a
+    /// text is looked through once, however many ids there are.
+    starts: std::collections::HashMap<[u8; ID_START], Vec<usize>>,
+}
+
+/// No made-up id is shorter: API Gateway's of a resource, a route.
+const ID_START: usize = 6;
+/// An id shorter than this is any word's length: only API Gateway's own
+/// calls are looked through for one.
+const SHORT_ID: usize = 8;
+/// An id shorter than this counts only on its own, not inside a longer word.
+const WORD_ID: usize = 16;
 
 impl Issued {
-    /// `text` naming the new ids, if it named any of the old ones.
-    fn swap(&self, text: &str) -> Option<String> {
-        self.0
-            .iter()
-            .any(|(old, _)| text.contains(old.as_str()))
-            .then(|| {
-                self.0.iter().fold(text.to_string(), |t, (old, new)| {
-                    t.replace(old.as_str(), new)
-                })
-            })
+    fn add(&mut self, old: String, new: String) {
+        let Some(start) = old.as_bytes().first_chunk::<ID_START>() else {
+            return;
+        };
+        let lengths = self.starts.entry(*start).or_default();
+        if let Err(at) = lengths.binary_search_by(|len| old.len().cmp(len)) {
+            lengths.insert(at, old.len());
+        }
+        self.new.insert(old, new);
+    }
+
+    /// The id `text` has at `at`, and the new one for it.
+    fn at(&self, text: &str, at: usize, short: bool) -> Option<(usize, &str)> {
+        let bytes = text.as_bytes();
+        let lengths = self.starts.get(bytes[at..].first_chunk::<ID_START>()?)?;
+        lengths.iter().find_map(|&len| {
+            // `get`: an id never ends inside a character.
+            let new = self.new.get(text.get(at..at + len)?)?;
+            let word = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+            let inside = word(at.checked_sub(1).map(|i| &bytes[i])) || word(bytes.get(at + len));
+            ((short || len >= SHORT_ID) && (len >= WORD_ID || !inside)).then_some((len, new.as_str()))
+        })
+    }
+
+    /// `text` naming the new ids, if it named any of the old ones; `short`
+    /// ones too, when it is of a call to API Gateway.
+    fn swap(&self, text: &str, short: bool) -> Option<String> {
+        let mut out = String::new();
+        let (mut at, mut done) = (0, 0);
+        while at + ID_START <= text.len() {
+            match self.at(text, at, short) {
+                Some((len, new)) => {
+                    out.push_str(&text[done..at]);
+                    out.push_str(new);
+                    at += len;
+                    done = at;
+                }
+                None => at += 1,
+            }
+        }
+        (done > 0).then(|| {
+            out.push_str(&text[done..]);
+            out
+        })
     }
 
     /// `sent` naming the new account's ids instead of the first one's: in its
     /// address, and in its body as its protocol writes it.
     fn apply<'a>(&self, sent: &'a Sent) -> std::borrow::Cow<'a, Sent> {
-        if self.0.is_empty() {
+        if self.new.is_empty() {
             return std::borrow::Cow::Borrowed(sent);
         }
-        let uri = self.uri(&sent.uri);
-        let body = self.body(sent);
-        let headers = self.headers(&sent.headers);
+        let path = sent.uri.path_and_query().map_or("/", |p| p.as_str());
+        let service = lenslet_core::wire::wire_info(&sent.headers, path).service;
+        let short = matches!(service.as_str(), "apigateway" | "execute-api");
+        let uri = self.uri(&sent.uri, short);
+        let body = self.body(sent, &service, short);
+        let headers = self.headers(&sent.headers, short);
         if uri.is_none() && body.is_none() && headers.is_none() {
             return std::borrow::Cow::Borrowed(sent);
         }
@@ -149,7 +225,7 @@ impl Issued {
     /// The headers with the new ids: a KMS key named for S3's encryption
     /// (`x-amz-server-side-encryption-aws-kms-key-id`) and the like. The
     /// signature's own headers are left as they are.
-    fn headers(&self, headers: &http::HeaderMap) -> Option<http::HeaderMap> {
+    fn headers(&self, headers: &http::HeaderMap, short: bool) -> Option<http::HeaderMap> {
         let mut changed = false;
         let mut out = headers.clone();
         for (name, value) in headers {
@@ -159,7 +235,7 @@ impl Issued {
             ) {
                 continue;
             }
-            let Some(text) = value.to_str().ok().and_then(|v| self.swap(v)) else {
+            let Some(text) = value.to_str().ok().and_then(|v| self.swap(v, short)) else {
                 continue;
             };
             if let Ok(value) = http::HeaderValue::from_str(&text) {
@@ -172,9 +248,10 @@ impl Issued {
 
     /// The address with the new ids, each part of it read percent-decoded
     /// (a receipt handle's `+`, `/` and `=` travel as `%2B`, `%2F`, `%3D`).
-    fn uri(&self, uri: &http::Uri) -> Option<http::Uri> {
+    fn uri(&self, uri: &http::Uri, short: bool) -> Option<http::Uri> {
         let mut changed = false;
-        let mut swap = |part: &str| match self.swap(&lenslet_core::wire::percent_decode_path(part))
+        let mut swap = |part: &str| match self
+            .swap(&lenslet_core::wire::percent_decode_path(part), short)
         {
             Some(new) => {
                 changed = true;
@@ -200,16 +277,13 @@ impl Issued {
     /// The body with the new ids, unframed and inflated: CBOR rewritten item
     /// for item, a Query form field by field, JSON and XML as text. An S3
     /// body is an object's data (S3's ids are in the address): never touched.
-    fn body(&self, sent: &Sent) -> Option<Vec<u8>> {
+    fn body(&self, sent: &Sent, service: &str, short: bool) -> Option<Vec<u8>> {
         if sent.body.is_empty() {
             return None;
         }
-        let path = sent.uri.path_and_query().map_or("/", |p| p.as_str());
         // An S3 object's data is the code's own. A bucket's configuration
         // (its encryption naming a KMS key, its notifications) is not.
-        if lenslet_core::wire::wire_info(&sent.headers, path).service == "s3"
-            && !bucket_configuration(&sent.uri)
-        {
+        if service == "s3" && !bucket_configuration(&sent.uri) {
             return None;
         }
         let payload = lenslet_core::body::decode(&sent.headers, &sent.body).bytes;
@@ -219,7 +293,7 @@ impl Issued {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         if kind.contains("cbor") {
-            let out = lenslet_core::cbor::map_text(&payload, &|text| self.swap(text))?;
+            let out = lenslet_core::cbor::map_text(&payload, &|text| self.swap(text, short))?;
             return (out != *payload).then_some(out);
         }
         let text = std::str::from_utf8(&payload).ok()?;
@@ -231,7 +305,7 @@ impl Issued {
                 .split('&')
                 .map(|pair| {
                     let swapped = pair.split_once('=').and_then(|(key, value)| {
-                        let new = self.swap(&lenslet_core::wire::percent_decode_query(value))?;
+                        let new = self.swap(&lenslet_core::wire::percent_decode_query(value), short)?;
                         Some(format!("{key}={}", encode(&new)))
                     });
                     changed |= swapped.is_some();
@@ -240,7 +314,7 @@ impl Issued {
                 .collect();
             return changed.then(|| form.join("&").into_bytes());
         }
-        self.swap(text).map(String::into_bytes)
+        self.swap(text, short).map(String::into_bytes)
     }
 }
 
@@ -350,28 +424,23 @@ pub fn issued_ids(operation: &str, request: &[u8], response: &[u8]) -> Vec<Strin
             .as_str()
             .map(|arn| vec![arn.to_string()])
             .unwrap_or_default(),
-        // API Gateway v1 & v2 minted identifiers (short 10-char IDs, not UUIDs).
-        "CreateRestApi" | "CreateResource" | "CreateDeployment" | "CreateAuthorizer" => {
+        // API Gateway's are no UUIDs: ten letters and digits, six for what is
+        // in a REST API. v1 says `id`, v2 `apiId` or `ApiId` and the like.
+        _ if minted_by_gateway(operation).is_some() => {
             let v = json();
-            v["id"]
-                .as_str()
-                .or_else(|| v["AuthorizerId"].as_str())
-                .or_else(|| v["DeploymentId"].as_str())
-                .map(|id| vec![id.to_string()])
-                .unwrap_or_default()
+            let field = |name: &str| {
+                v.as_object()?.iter().find_map(|(key, value)| {
+                    key.eq_ignore_ascii_case(name)
+                        .then(|| value.as_str().map(str::to_string))?
+                })
+            };
+            minted_by_gateway(operation)
+                .into_iter()
+                .flatten()
+                .find_map(|name| field(name))
+                .into_iter()
+                .collect()
         }
-        "CreateApi" => json()["ApiId"]
-            .as_str()
-            .map(|id| vec![id.to_string()])
-            .unwrap_or_default(),
-        "CreateIntegration" => json()["IntegrationId"]
-            .as_str()
-            .map(|id| vec![id.to_string()])
-            .unwrap_or_default(),
-        "CreateRoute" => json()["RouteId"]
-            .as_str()
-            .map(|id| vec![id.to_string()])
-            .unwrap_or_default(),
         "ReceiveMessage" if text.starts_with('<') => tags("ReceiptHandle"),
         "ReceiveMessage" => json()["Messages"]
             .as_array()
@@ -399,8 +468,42 @@ pub fn issued_ids(operation: &str, request: &[u8], response: &[u8]) -> Vec<Strin
             }
         }
     }
+    // After the rest: an account saved before these were kept has the ones
+    // before them, in the same places.
+    let later = match operation {
+        // The resource every other hangs under.
+        "CreateRestApi" => json()["rootResourceId"].as_str().map(str::to_string),
+        // A secret's ARN ends in letters of its own.
+        "CreateSecret" => json()["ARN"].as_str().map(str::to_string),
+        _ => None,
+    };
+    ids.extend(later);
     // Short ids would match more than themselves.
-    ids.into_iter().filter(|id| id.len() >= 8).collect()
+    let shortest = if minted_by_gateway(operation).is_some() {
+        ID_START
+    } else {
+        SHORT_ID
+    };
+    ids.into_iter().filter(|id| id.len() >= shortest).collect()
+}
+
+/// The fields of API Gateway's answer to `operation` that name what it made,
+/// v2's own first; `None` for an operation that makes nothing with an id.
+fn minted_by_gateway(operation: &str) -> Option<&'static [&'static str]> {
+    Some(match operation {
+        "CreateRestApi" | "ImportRestApi" | "CreateResource" | "CreateUsagePlan"
+        | "CreateApiKey" | "CreateRequestValidator" => &["id"],
+        "CreateDeployment" => &["deploymentId", "id"],
+        "CreateAuthorizer" => &["authorizerId", "id"],
+        "CreateVpcLink" => &["vpcLinkId", "id"],
+        "CreateModel" => &["modelId", "id"],
+        "CreateApi" | "ImportApi" => &["apiId"],
+        "CreateIntegration" => &["integrationId"],
+        "CreateIntegrationResponse" => &["integrationResponseId"],
+        "CreateRoute" => &["routeId"],
+        "CreateRouteResponse" => &["routeResponseId"],
+        _ => return None,
+    })
 }
 
 /// The UUIDs (`8-4-4-4-12` hex digits) in `text`, in order.
@@ -432,129 +535,137 @@ fn uuids(text: &str) -> Vec<String> {
     found
 }
 
-/// Send `log` to the engine being built, in order, each call once what the
-/// one before set off is over, then let what they set off finish.
-async fn send_again(
-    emulator: &Emulator,
-    rebuild: &crate::observe::Rebuild,
-    log: &[Sent],
-    progress: &Progress,
-) -> (Replayed, Vec<Sent>) {
-    let mut replayed = Replayed::default();
-    let mut issued = Issued::default();
-    // The history as the new account has it.
-    let mut history: Vec<Sent> = Vec::with_capacity(log.len());
-    // What Lenslet allowed roles, and the roles the new account has: a grant
-    // is sent once its role exists, and once more each time it is created.
-    let mut standing: Vec<((String, String), &Sent)> = Vec::new();
-    let mut roles = std::collections::HashSet::new();
-    // The same for Lenslet's fixes and the resources they are to.
-    let mut fixes: Vec<((String, String), &Sent)> = Vec::new();
-    let mut made = std::collections::HashSet::new();
-    let mut previous = None;
-    for sent in log {
-        if let Some(target) = sent.fix.clone() {
-            let (_, operation) =
-                crate::server::operation(&sent.method, &sent.uri, &sent.headers, &sent.body);
-            let key = (target.clone(), operation);
-            fixes.retain(|(k, _)| *k != key);
-            if made.contains(&target) {
-                when_ready(emulator, &issued.apply(sent)).await;
-            }
-            fixes.push((key, sent));
-            history.push(issued.apply(sent).into_owned());
-            continue;
+impl Replay {
+    /// Send the account's history to the engine being built, in order, each
+    /// call once what the one before set off is over, then let what they set
+    /// off finish.
+    pub async fn history(&mut self, log: &[Sent]) {
+        self.send(log).await;
+        // Until AWS has been quiet a moment, for at most a while.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        self.settle(
+            std::time::Duration::from_millis(1500),
+            std::time::Duration::from_secs(20),
+        )
+        .await;
+    }
+
+    /// Send what your code sent to the account in use meanwhile.
+    pub async fn meanwhile(&mut self, sent: &[Sent]) {
+        self.patience.get_or_insert(APPEAR_WAIT);
+        self.send(sent).await;
+        self.settle(QUIET, MAX_PACE).await;
+    }
+
+    async fn settle(&self, quiet: std::time::Duration, most: std::time::Duration) {
+        let deadline = std::time::Instant::now() + most;
+        while !self.rebuild.settled(quiet.as_millis() as u64)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        if let Some(key) = sent.granted() {
-            standing.retain(|(k, _)| *k != key);
-            let rewritten = issued.apply(sent);
-            if roles.contains(&key.0) {
-                let _ = send_one(emulator, rebuild, &rewritten).await;
+    }
+
+    async fn send(&mut self, log: &[Sent]) {
+        let theirs = |s: &&Sent| s.granted().is_none() && s.fix.is_none();
+        let total = self.replayed.sent + log.iter().filter(theirs).count();
+        set(&self.progress, Some((self.replayed.sent, total)));
+        for sent in log {
+            let appear = self.patience.unwrap_or(APPEAR_WAIT);
+            if let Some(key) = sent.fix_key() {
+                self.fixes.retain(|(k, _)| *k != key);
+                let rewritten = self.issued.apply(sent).into_owned();
+                if self.made.contains(&key.0) {
+                    when_ready(&self.built, &rewritten).await;
+                }
+                self.fixes.push((key, sent.clone()));
+                self.history.push(rewritten);
+                continue;
             }
-            standing.push((key, sent));
-            history.push(rewritten.into_owned());
-            continue;
-        }
-        // Not the session's pace (the time the code's author took between
-        // commands): only until what the call before set off (a delivery, a
-        // function's run) is over, and never longer than that call waited.
-        if let Some(previous) = previous.replace(sent.at_ms) {
-            let gap = std::time::Duration::from_millis(sent.at_ms.saturating_sub(previous));
-            let deadline = std::time::Instant::now() + gap.min(MAX_PACE);
-            while !rebuild.settled(QUIET.as_millis() as u64) && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Some(key) = sent.granted() {
+                self.standing.retain(|(k, _)| *k != key);
+                let rewritten = self.issued.apply(sent).into_owned();
+                if self.roles.contains(&key.0) {
+                    let _ = send_one(&self.built, &self.rebuild, &rewritten, appear).await;
+                }
+                self.standing.push((key, sent.clone()));
+                self.history.push(rewritten);
+                continue;
             }
-        }
-        replayed.sent += 1;
-        set(progress, Some((replayed.sent, progress_total(progress))));
-        let sent = issued.apply(sent);
-        let Some(response) = send_one(emulator, rebuild, &sent).await else {
-            replayed.failed += 1;
-            // Kept as it was: what it would have made is not in the account.
-            history.push(sent.into_owned());
-            continue;
-        };
-        let mut kept = sent.clone().into_owned();
-        if !sent.issued.is_empty() {
-            let (_, operation) =
-                crate::server::operation(&sent.method, &sent.uri, &sent.headers, &sent.body);
-            let request = lenslet_core::body::decode(&sent.headers, &sent.body).bytes;
-            let new = issued_ids(&operation, &request, response.body());
-            issued
-                .0
-                .extend(sent.issued.iter().cloned().zip(new.iter().cloned()));
-            // What this account made up, for the next rebuild to follow.
-            if !new.is_empty() {
-                kept.issued = new;
+            // Not the session's pace (the time the code's author took between
+            // commands): only until what the call before set off (a delivery, a
+            // function's run) is over, and never longer than that call waited.
+            if let Some(previous) = self.previous.replace(sent.at_ms) {
+                let gap = std::time::Duration::from_millis(sent.at_ms.saturating_sub(previous));
+                self.settle(QUIET, gap.min(MAX_PACE)).await;
             }
+            self.replayed.sent += 1;
+            set(&self.progress, Some((self.replayed.sent, total)));
+            let sent = self.issued.apply(sent).into_owned();
+            let started = std::time::Instant::now();
+            let Some(response) = send_one(&self.built, &self.rebuild, &sent, appear).await else {
+                self.replayed.failed += 1;
+                match &mut self.patience {
+                    // Kept as it was: what it would have made is not in the account.
+                    None => self.history.push(sent),
+                    // It never was in this one.
+                    Some(left) => *left = left.saturating_sub(started.elapsed()),
+                }
+                continue;
+            };
+            let mut kept = sent.clone();
+            if !sent.issued.is_empty() {
+                let (_, operation) =
+                    crate::server::operation(&sent.method, &sent.uri, &sent.headers, &sent.body);
+                let request = lenslet_core::body::decode(&sent.headers, &sent.body).bytes;
+                let new = issued_ids(&operation, &request, response.body());
+                for (old, new) in sent.issued.iter().zip(&new) {
+                    self.issued.add(old.clone(), new.clone());
+                }
+                // What this account made up, for the next rebuild to follow.
+                if !new.is_empty() {
+                    kept.issued = new;
+                }
+            }
+            self.history.push(kept);
+            self.follow(&sent, appear).await;
         }
-        history.push(kept);
+    }
+
+    /// After your code's call `sent`: what Lenslet changed of the resource
+    /// or the role it made is made again, and what it took over is not.
+    async fn follow(&mut self, sent: &Sent, appear: std::time::Duration) {
         if let Some(target) = sent.created() {
             // If the code's own create call already satisfies a standing fix,
             // do not overwrite it with Lenslet's old fix.
-            fixes.retain(|((t, _), fix)| {
-                if *t != target {
-                    return true;
-                }
-                let Some(setting) = fix.fix_setting() else {
-                    return true;
-                };
-                let Some(val) = fix.setting_value(setting) else {
-                    return true;
-                };
-                !sent.created_satisfies(setting, &val)
+            self.fixes.retain(|((t, setting), fix)| {
+                *t != target
+                    || !fix
+                        .setting_value(setting)
+                        .is_some_and(|value| sent.created_satisfies(setting, &value))
             });
-            for (_, fix) in fixes.iter().filter(|((t, _), _)| *t == target) {
-                when_ready(emulator, &issued.apply(fix)).await;
+            for (_, fix) in self.fixes.iter().filter(|((t, _), _)| *t == target) {
+                when_ready(&self.built, &self.issued.apply(fix)).await;
             }
-            made.insert(target);
+            self.made.insert(target);
         } else if let Some(target) = sent.changed() {
-            fixes.retain(|((t, _), fix)| {
-                *t != target || !fix.fix_setting().is_some_and(|s| sent.sets_setting(s))
-            });
+            self.fixes
+                .retain(|((t, setting), _)| *t != target || !sent.sets_setting(setting));
         } else if let Some(target) = sent.deleted() {
-            made.remove(&target);
+            self.made.remove(&target);
         }
         if let Some(role) = sent.created_role() {
-            for (_, grant) in standing.iter().filter(|((r, _), _)| *r == role) {
-                let _ = send_one(emulator, rebuild, &issued.apply(grant)).await;
+            for (_, grant) in self.standing.iter().filter(|((r, _), _)| *r == role) {
+                let grant = self.issued.apply(grant);
+                let _ = send_one(&self.built, &self.rebuild, &grant, appear).await;
             }
-            roles.insert(role);
+            self.roles.insert(role);
         } else if let Some(role) = sent.deleted_role() {
-            roles.remove(&role);
+            self.roles.remove(&role);
         } else if let Some(key) = sent.deleted_policy() {
-            standing.retain(|(k, _)| *k != key);
+            self.standing.retain(|(k, _)| *k != key);
         }
     }
-    // Let what the calls set off (deliveries, functions) finish: until AWS
-    // has been quiet a moment, for at most a while.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    while !rebuild.settled(1500) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    (replayed, history)
 }
 
 /// Whether an S3 call sets a bucket's configuration that can name a made-up
@@ -613,6 +724,7 @@ async fn send_one(
     emulator: &Emulator,
     rebuild: &crate::observe::Rebuild,
     sent: &Sent,
+    appear: std::time::Duration,
 ) -> Option<http::Response<bytes::Bytes>> {
     let started = std::time::Instant::now();
     loop {
@@ -641,7 +753,8 @@ async fn send_one(
                 // Something still under way may be making it; else it has a few
                 // seconds to appear.
                 Retry::Missing => {
-                    waited < READY_WAIT && (!rebuild.settled(500) || waited < APPEAR_WAIT)
+                    waited < READY_WAIT
+                        && (waited < appear || (appear == APPEAR_WAIT && !rebuild.settled(500)))
                 }
                 Retry::Never => false,
             };
@@ -656,9 +769,119 @@ async fn send_one(
 mod tests {
     use super::*;
 
+    fn issued_as(ids: &[(&str, &str)]) -> Issued {
+        let mut issued = Issued::default();
+        for (old, new) in ids {
+            issued.add(old.to_string(), new.to_string());
+        }
+        issued
+    }
+
+    #[test]
+    fn a_rest_apis_ids_are_followed_into_the_calls_that_name_them() {
+        let old = issued_ids(
+            "CreateRestApi",
+            b"{}",
+            br#"{"id":"abc123def0","name":"shop","rootResourceId":"r00t01"}"#,
+        );
+        assert_eq!(old, ["abc123def0", "r00t01"]);
+        assert_eq!(
+            issued_ids("CreateResource", b"{}", br#"{"id":"res001"}"#),
+            ["res001"]
+        );
+        // v2 as the wire has it, in either case.
+        assert_eq!(
+            issued_ids("CreateApi", b"{}", br#"{"apiId":"api45678"}"#),
+            ["api45678"]
+        );
+        assert_eq!(
+            issued_ids("CreateRoute", b"{}", br#"{"RouteId":"rte4567"}"#),
+            ["rte4567"]
+        );
+        let issued = issued_as(&[
+            ("abc123def0", "new456ghi7"),
+            ("r00t01", "t00r99"),
+            ("res001", "res999"),
+        ]);
+        let scoped = |service: &str, uri: &str, body: &str| {
+            request(
+                &[("authorization", &scope(service))],
+                uri,
+                body.as_bytes().to_vec(),
+            )
+        };
+        let put = scoped(
+            "apigateway",
+            "/restapis/abc123def0/resources/res001/methods/GET",
+            r#"{"parentId":"r00t01"}"#,
+        );
+        let swapped = issued.apply(&put);
+        assert_eq!(
+            swapped.uri.path(),
+            "/restapis/new456ghi7/resources/res999/methods/GET"
+        );
+        assert_eq!(&swapped.body[..], br#"{"parentId":"t00r99"}"#);
+        // The API's id in a function's permission; a word as short as a
+        // resource's id is your data anywhere else, and so is an id that is
+        // only part of a longer word.
+        let allow = scoped(
+            "lambda",
+            "/2015-03-31/functions/f/policy",
+            r#"{"SourceArn":"arn:aws:execute-api:us-east-1:0:abc123def0/*","Sid":"res001 xabc123def0"}"#,
+        );
+        assert_eq!(
+            std::str::from_utf8(&issued.apply(&allow).body).unwrap(),
+            r#"{"SourceArn":"arn:aws:execute-api:us-east-1:0:new456ghi7/*","Sid":"res001 xabc123def0"}"#
+        );
+    }
+
+    #[test]
+    fn a_secrets_arn_is_followed_after_the_ids_older_accounts_kept() {
+        let version = "1234abcd-12ab-34cd-56ef-1234567890ab";
+        let arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:db-AbCdEf";
+        assert_eq!(
+            issued_ids(
+                "CreateSecret",
+                br#"{"Name":"db"}"#,
+                format!(r#"{{"ARN":"{arn}","VersionId":"{version}"}}"#).as_bytes()
+            ),
+            [version, arn]
+        );
+    }
+
+    #[test]
+    fn many_ids_are_followed_in_one_look_through() {
+        // An id another begins with, and one that is new for another's old:
+        // each is swapped once, the longest that fits.
+        let issued = issued_as(&[
+            ("handle-one", "handle-two"),
+            ("handle-two", "handle-three"),
+            ("handle-one-long", "x"),
+        ]);
+        assert_eq!(
+            issued
+                .swap("é handle-one, handle-two; handle-one-long", false)
+                .as_deref(),
+            Some("é handle-two, handle-three; x")
+        );
+        assert_eq!(issued.swap("handle-o", false), None);
+        // As many as a session can hold, over as many calls.
+        let mut issued = Issued::default();
+        for i in 0..20_000 {
+            issued.add(format!("AQEB{i:0>40}"), format!("AQEN{i:0>40}"));
+        }
+        let started = std::time::Instant::now();
+        for i in 0..20_000 {
+            let body = format!(r#"{{"QueueUrl":"q","ReceiptHandle":"AQEB{i:0>40}"}}"#);
+            assert!(issued.swap(&body, false).unwrap().contains("AQEN"));
+        }
+        // Each id tried on each call took minutes.
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
+
     #[test]
     fn follows_made_up_ids_into_headers_and_bucket_configuration() {
-        let issued = Issued(vec![("key-old".into(), "key-new".into())]);
+        let issued = issued_as(&[("key-old", "key-new")]);
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "x-amz-server-side-encryption-aws-kms-key-id",
@@ -667,7 +890,7 @@ mod tests {
                 .unwrap(),
         );
         headers.insert("authorization", "Credential=key-old".parse().unwrap());
-        let swapped = issued.headers(&headers).unwrap();
+        let swapped = issued.headers(&headers, false).unwrap();
         assert!(
             swapped["x-amz-server-side-encryption-aws-kms-key-id"]
                 .to_str()
@@ -741,7 +964,7 @@ mod tests {
         );
         assert!(uuids("x1234abcd-12ab-34cd-56ef-1234567890abz").len() == 1);
         assert!(uuids("01234abcd-12ab-34cd-56ef-1234567890ab").is_empty());
-        let issued = Issued(vec![("old-upload-1".into(), "new-upload-9".into())]);
+        let issued = issued_as(&[("old-upload-1", "new-upload-9")]);
         let part = sent("/b/k?partNumber=1&uploadId=old-upload-1", "data");
         assert_eq!(
             issued.apply(&part).uri.to_string(),
@@ -785,7 +1008,7 @@ mod tests {
 
     #[test]
     fn new_ids_are_written_as_each_encoding_writes_them() {
-        let issued = Issued(vec![(OLD.into(), NEW.into())]);
+        let issued = issued_as(&[(OLD, NEW)]);
         let sqs = scope("sqs");
 
         // Smithy RPCv2 CBOR: valid CBOR, the new handle at its own length.
@@ -883,10 +1106,7 @@ mod tests {
 
     #[test]
     fn rewrites_made_up_ids_inside_standing_grants() {
-        let issued = Issued(vec![(
-            "us-east-1_oldPool".into(),
-            "us-east-1_newPool".into(),
-        )]);
+        let issued = issued_as(&[("us-east-1_oldPool", "us-east-1_newPool")]);
         let doc = encode(
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"cognito-idp:AdminGetUser","Resource":"arn:aws:cognito-idp:us-east-1:000000000000:userpool/us-east-1_oldPool"}]}"#,
         );

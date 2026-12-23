@@ -206,7 +206,7 @@ pub enum Page {
     /// One command run in the terminal, by its id.
     Run(u64),
     /// One resource: its service and name.
-    Resource(&'static str, String),
+    Resource(crate::session::ResourceId),
 }
 
 /// Which calls the list shows.
@@ -449,11 +449,11 @@ impl Ui {
         // On a resource's page, the failed calls that touched it; else the
         // failed calls the list shows.
         let failed: Vec<usize> = match self.page.get_untracked() {
-            Page::Resource(service, name) => self.snap.with_untracked(|s| {
+            Page::Resource(id) => self.snap.with_untracked(|s| {
                 s.calls
                     .iter()
                     .rev()
-                    .filter(|c| c.failed() && !c.unsupported && c.touches(service, &name))
+                    .filter(|c| c.failed() && !c.unsupported && c.touches(&id))
                     .map(|c| c.seq)
                     .collect()
             }),
@@ -1167,14 +1167,14 @@ fn toolbar(ui: Ui) -> impl IntoElement {
                 .map(|r| r.command.clone())
                 .unwrap_or_default()
         }),
-        Page::Resource(_, name) => name,
+        Page::Resource(id) => id.label(),
     };
     let subtitle = move || match ui.page.get() {
         Page::Activity | Page::Run(_) => {
             let shown = ui.visible.with(|v| v.len());
             format!("{shown} {}", t("calls", "次调用"))
         }
-        Page::Resource(service, _) => sidebar::service_title(service),
+        Page::Resource(id) => sidebar::service_title(&id.service),
     };
     // nsh's TitleBar keeps the bar clear of the window's controls where it
     // meets them: past the sidebar it needs no room for them, alone at the

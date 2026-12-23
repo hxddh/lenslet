@@ -554,7 +554,9 @@ fn summary(ui: Ui, call: Held) -> impl IntoElement {
                 },
                 move || {
                     if let Some(role) = blocking_role() {
-                        ui.page.set(super::Page::Resource("iam", role));
+                        ui.page.set(super::Page::Resource(
+                            crate::session::ResourceId::new("iam", None, role),
+                        ));
                     }
                 },
             ))

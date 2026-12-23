@@ -74,7 +74,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
             let mut present = std::collections::HashSet::new();
             for g in groups.iter() {
                 for r in &g.items {
-                    let key = format!("{}/{}", g.service, r.name);
+                    let key = format!("{}/{}", g.service, r.label());
                     seen.entry(key.clone()).or_insert(t);
                     present.insert(key);
                 }
@@ -426,11 +426,11 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                 )
                 .child(each(
                     move || group.get().items,
-                    |r: &Resource| r.name.clone(),
+                    |r: &Resource| r.label(),
                     move |resource, _| {
                         let r = resource.get_untracked();
-                        let name = r.name.clone();
-                        let key = format!("{service}/{name}");
+                        let label = r.label();
+                        let key = format!("{service}/{label}");
                         let is_new = move || {
                             let t = now.get();
                             first_seen.with(|s| {
@@ -439,12 +439,11 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
                                 })
                             })
                         };
-                        let name_for_label = name.clone();
                         resource_row(
                             ui,
                             service,
-                            name.clone(),
-                            Box::new(move || name_for_label.clone()),
+                            r.key(service),
+                            Box::new(move || label.clone()),
                             Box::new(move || {
                                 resource
                                     .get()
@@ -533,12 +532,12 @@ fn row(
 fn resource_row(
     ui: Ui,
     service: &'static str,
-    name: String,
+    id: crate::session::ResourceId,
     label: Box<dyn Fn() -> String>,
     count: Box<dyn Fn() -> String>,
     is_new: Box<dyn Fn() -> bool>,
 ) -> impl IntoElement {
-    let page = Page::Resource(service, name);
+    let page = Page::Resource(id);
     let target = page.clone();
     let selected = move || ui.page.get() == page;
     nsh_base::button()

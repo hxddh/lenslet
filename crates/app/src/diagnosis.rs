@@ -12,7 +12,7 @@ use lenslet_core::{access::Access, problem::Denial};
 
 use crate::{
     fixes::Fix,
-    session::{Call, Group, Run},
+    session::{Call, Group, ResourceId, Run},
 };
 
 /// A failed run, explained.
@@ -63,6 +63,12 @@ pub enum Cause {
     /// A queue's visibility timeout is shorter than the function that would
     /// take its messages may run.
     Visibility { fix: Option<Fix> },
+    /// Your own API answered with an error: the function or integration
+    /// behind its route chose the status.
+    YourApi { status: u16 },
+    /// API Gateway refused the request before your integration saw it: no
+    /// such route, or its authorizer said no.
+    ApiGateway { status: u16 },
     /// AWS Emulator does not serve this.
     NotEmulated,
     /// AWS Emulator is known to differ from AWS here, with this very error.
@@ -74,15 +80,17 @@ pub enum Cause {
 /// Why what a call named is not there.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Missing {
-    /// Its name, as the call gave it.
+    /// Its name, as the call gave it: an object's is its key.
     pub name: String,
+    /// The bucket, when what is not there is an object in it.
+    pub bucket: Option<String>,
     /// The call that deleted it, and the command that made that call.
     pub deleted_by: Option<(usize, Option<String>)>,
     /// The call that made it in an account since replaced (a rewind, a new
     /// account).
     pub made_before: Option<usize>,
     /// Resources of the same kind with names like it.
-    pub like: Vec<String>,
+    pub like: Vec<ResourceId>,
 }
 
 /// Why the calls of `run` (or every call) failed: the first failure the run
@@ -200,14 +208,30 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
             denial => Cause::KeptFromRole { role, denial },
         };
     }
+    if call.service == "execute-api" {
+        // The statuses are the API's, not AWS's: a 404 is a route's answer.
+        let status = call.status;
+        return if call
+            .response
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-amzn-errortype"))
+        {
+            Cause::ApiGateway { status }
+        } else {
+            Cause::YourApi { status }
+        };
+    }
     if MISSING.contains(&code) {
         return Cause::Missing(missing(call, calls, runs, resources));
     }
-    if let Some(timed_out) = timed_out(call) {
-        return timed_out;
-    }
+    // Memory first: a function short of it is slow too, and more time would
+    // not help it.
     if let Some(oom) = out_of_memory(call) {
         return oom;
+    }
+    if let Some(timed_out) = timed_out(call) {
+        return timed_out;
     }
     if call.throttled()
         && call.service == "dynamodb"
@@ -237,52 +261,154 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
 }
 
 /// The resource a call named, from its target (`table/orders · id="1"`,
-/// `s3://assets/a.txt`, `fn/resize:live`).
+/// `s3://assets/a.txt`, `fn/resize:live`, `param/shop/db/url`): its whole
+/// name, slashes and all. `None` when it names none, or several.
 pub fn name_of(call: &Call) -> Option<String> {
     let target = call.target.as_deref()?.split(" · ").next()?.trim();
-    let name = match target.strip_prefix("s3://") {
-        Some(rest) => rest.split('/').next()?,
-        None => {
-            let rest = target.split_once('/').map_or(target, |(_, rest)| rest);
-            rest.split('/').next()?.split(':').next()?
+    // Several (`tables: a, b`), a statement, a count.
+    if target.contains(char::is_whitespace) && !target.starts_with("s3://") {
+        return None;
+    }
+    let first = |rest: &str, end: char| rest.split(end).next().unwrap_or(rest).to_string();
+    let name = if let Some(rest) = target.strip_prefix("s3://") {
+        first(rest, '/')
+    } else if target.starts_with('/') {
+        // A log group, which is its own name (`/aws/lambda/resize`).
+        target.to_string()
+    } else {
+        match target.split_once('/') {
+            Some(("table" | "stream", rest)) => first(rest, '/'),
+            Some(("fn", rest)) => first(rest, ':'),
+            // A name with a path begins with a slash the target leaves out.
+            Some(("param", rest)) if rest.contains('/') => format!("/{rest}"),
+            Some((_, rest)) => rest.to_string(),
+            None => first(target, ':'),
         }
     };
-    (!name.is_empty()).then(|| name.to_string())
+    (!name.is_empty()).then_some(name)
+}
+
+/// The bucket and key of the object a call named.
+fn object_of(call: &Call) -> Option<(String, String)> {
+    let (bucket, key) = call
+        .target
+        .as_deref()
+        .filter(|_| call.service == "s3")?
+        .strip_prefix("s3://")?
+        .split_once('/')?;
+    (!key.is_empty()).then(|| (bucket.to_string(), key.to_string()))
+}
+
+/// What a call made or deleted whole, by its operation's name: a
+/// `DeleteItem` leaves its table there, a `DeleteObject` its bucket.
+fn whole(call: &Call, verb: &str) -> bool {
+    let operation = call.operation.as_str();
+    let what = match call.service.as_str() {
+        "s3" => "Bucket",
+        "dynamodb" => "Table",
+        "sqs" => "Queue",
+        "sns" => "Topic",
+        "lambda" => "Function",
+        "kinesis" => "Stream",
+        "logs" => "LogGroup",
+        "states" => "StateMachine",
+        "secretsmanager" => "Secret",
+        "ssm" if verb == "Create" => return operation == "PutParameter",
+        "events" if verb == "Create" && operation == "PutRule" => return true,
+        _ => return operation.starts_with(verb),
+    };
+    operation.strip_prefix(verb) == Some(what)
 }
 
 fn missing(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) -> Missing {
     let Some(name) = name_of(call) else {
         return Missing::default();
     };
-    let ok = |c: &&Arc<Call>| c.seq < call.seq && !c.failed() && c.touches(&call.service, &name);
-    let deleted_by = calls
-        .iter()
-        .filter(ok)
-        .filter(|c| c.operation.starts_with("Delete") && c.generation == call.generation)
+    let earlier = || calls.iter().filter(|c| c.seq < call.seq && !c.failed());
+    let told = |c: &Arc<Call>| {
+        let command = c
+            .run
+            .and_then(|id| runs.iter().find(|r| r.id == id))
+            .map(|r| r.command.clone());
+        (c.seq, command)
+    };
+    // The bucket is there: what is not is the object.
+    let code = call.failure.as_ref().map_or("", |f| f.code.as_str());
+    let holds = |bucket: &str| {
+        resources
+            .iter()
+            .any(|g| g.service == "s3" && g.items.iter().any(|r| r.name == bucket))
+    };
+    if let Some((bucket, key)) = object_of(call)
+        && (code == "NoSuchKey" || (code != "NoSuchBucket" && holds(&bucket)))
+    {
+        let same = |c: &&Arc<Call>| {
+            object_of(c).is_some_and(|(b, k)| b == bucket && k == key)
+        };
+        let deletes = |c: &&Arc<Call>| {
+            (c.operation == "DeleteObject" && same(c))
+                || (c.operation == "DeleteObjects"
+                    && name_of(c).as_deref() == Some(&bucket)
+                    && c.request.body.contains(&format!("<Key>{key}</Key>")))
+        };
+        let puts = |c: &&Arc<Call>| {
+            matches!(
+                c.operation.as_str(),
+                "PutObject" | "CopyObject" | "CompleteMultipartUpload"
+            )
+        };
+        // Keys put in this bucket, near enough to be the one meant.
+        let mut like: Vec<ResourceId> = Vec::new();
+        for (b, k) in earlier()
+            .filter(|c| c.generation == call.generation)
+            .filter(puts)
+            .filter_map(|c| object_of(c))
+        {
+            let id = ResourceId::new("s3", None, k);
+            if b == bucket && id.name != key && alike(&id.name, &key) && !like.contains(&id) {
+                like.push(id);
+            }
+        }
+        like.truncate(3);
+        return Missing {
+            deleted_by: earlier()
+                .filter(|c| c.generation == call.generation)
+                .filter(deletes)
+                .last()
+                .map(told),
+            made_before: earlier()
+                .filter(|c| c.generation < call.generation)
+                .filter(puts)
+                .filter(same)
+                .last()
+                .map(|c| c.seq),
+            like,
+            name: key,
+            bucket: Some(bucket),
+        };
+    }
+    let id = ResourceId::of_call(call, &name);
+    let deleted_by = earlier()
+        .filter(|c| whole(c, "Delete") && c.generation == call.generation && c.touches(&id))
         .last()
-        .map(|c| {
-            let command = c
-                .run
-                .and_then(|id| runs.iter().find(|r| r.id == id))
-                .map(|r| r.command.clone());
-            (c.seq, command)
-        });
-    let made_before = calls
-        .iter()
-        .filter(ok)
-        .filter(|c| c.operation.starts_with("Create") && c.generation < call.generation)
+        .map(told);
+    let made_before = earlier()
+        .filter(|c| whole(c, "Create") && c.generation < call.generation && c.touches(&id))
         .last()
         .map(|c| c.seq);
-    let like = resources
+    // One of the same name in another Region is the likeliest of all: the
+    // code looks in the wrong one.
+    let mut like: Vec<ResourceId> = resources
         .iter()
         .filter(|g| g.service == call.service)
-        .flat_map(|g| g.items.iter())
-        .filter(|r| r.name != name && alike(&r.name, &name))
-        .take(3)
-        .map(|r| r.name.clone())
+        .flat_map(|g| g.items.iter().map(|r| r.key(g.service)))
+        .filter(|r| *r != id && alike(&r.name, &name))
         .collect();
+    like.sort_by_key(|r| (r.name != name, r.region != id.region));
+    like.truncate(3);
     Missing {
         name,
+        bucket: None,
         deleted_by,
         made_before,
         like,
@@ -320,13 +446,16 @@ fn alike(a: &str, b: &str) -> bool {
 fn timed_out(call: &Call) -> Option<Cause> {
     let report = call.function.as_ref()?;
     let failure = call.failure.as_ref()?;
+    // Lambda's own words only: a function whose code gave up on something
+    // else (`ConnectTimeoutError`), or failed late, was not cut off.
     let timed_out = failure.code == "Sandbox.Timedout"
-        || failure.code.contains("Timeout")
         || failure
             .message
             .as_deref()
-            .is_some_and(|m| m.contains("timed out"))
-        || report.near_timeout();
+            .is_some_and(|m| m.contains("Task timed out after"))
+        || report
+            .timeout_ms
+            .is_some_and(|t| t > 0 && report.duration_ms >= t as f64);
     if !timed_out {
         return None;
     }
@@ -356,9 +485,8 @@ fn out_of_memory(call: &Call) -> Option<Cause> {
     let msg = failure.message.as_deref().unwrap_or_default();
     let lower = msg.to_ascii_lowercase();
     let explicit_oom = failure.code.contains("OutOfMemory")
-        || lower.contains("out of memory")
-        || lower.contains("memory limit")
-        || lower.contains("oom");
+        || failure.code == "MemoryError"
+        || lower.contains("out of memory");
     let killed_near_limit = report.near_memory()
         && (failure.code == "Runtime.ExitError"
             || lower.contains("signal: killed")
@@ -394,22 +522,20 @@ fn visibility(call: &Call, message: &str, calls: &[Arc<Call>], resources: &[Grou
         .parse()
         .ok()?;
     let request: serde_json::Value = serde_json::from_str(&call.request.body).ok()?;
-    let queue = request["EventSourceArn"]
-        .as_str()?
-        .rsplit(':')
-        .next()?
-        .to_string();
+    let arn: Vec<&str> = request["EventSourceArn"].as_str()?.split(':').collect();
+    let queue = arn.last()?.to_string();
+    let id = ResourceId::new("sqs", arn.get(3).copied(), queue.clone());
     // The queue's URL as the inventory has it; before it has looked again (a
     // queue made a moment ago), as the call that made or named it was told.
     let url = resources
         .iter()
         .filter(|g| g.service == "sqs")
         .flat_map(|g| g.items.iter())
-        .find(|q| q.name == queue)
+        .find(|q| q.key("sqs") == id)
         .map(|q| q.id.clone())
         .or_else(|| {
             calls.iter().rev().find_map(|c| {
-                if c.service != "sqs" {
+                if c.service != "sqs" || ResourceId::of_call(c, &queue) != id {
                     return None;
                 }
                 let answer: serde_json::Value = serde_json::from_str(&c.response.body).ok()?;
@@ -518,10 +644,143 @@ mod tests {
             Cause::Missing(m) => {
                 assert_eq!(m.name, "orders");
                 assert_eq!(m.deleted_by, Some((1, Some("make clean".into()))));
-                assert_eq!(m.like, vec!["order".to_string()]);
+                assert_eq!(m.like, vec![ResourceId::new("dynamodb", None, "order")]);
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_missing_object_is_not_a_missing_bucket() {
+        let object = |seq, operation: &str, key: &str| {
+            let mut c = call(seq, seq as u64 + 1, None, "s3", operation);
+            c.target = Some(format!("s3://shop/{key}"));
+            c
+        };
+        let calls: Vec<Arc<Call>> = [
+            object(0, "PutObject", "in/1001.json"),
+            object(1, "PutObject", "in/1002.json"),
+            object(2, "DeleteObject", "in/1002.json"),
+            failed(object(3, "GetObject", "in/1002.json"), "NoSuchKey", ""),
+        ]
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        match diagnose(&calls, None, &[], &[]).unwrap().cause {
+            Cause::Missing(m) => {
+                assert_eq!(m.name, "in/1002.json");
+                assert_eq!(m.bucket.as_deref(), Some("shop"));
+                assert_eq!(m.deleted_by.map(|(seq, _)| seq), Some(2));
+                assert_eq!(m.like, vec![ResourceId::new("s3", None, "in/1001.json")]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Deleting something in the bucket did not delete the bucket.
+        let gone = failed(object(4, "PutObject", "a"), "NoSuchBucket", "");
+        match cause(&gone, &calls, &[], &[]) {
+            Cause::Missing(m) => {
+                assert_eq!((m.name.as_str(), m.bucket), ("shop", None));
+                assert_eq!(m.deleted_by, None);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn names_a_resource_whole_and_only_when_there_is_one() {
+        for (target, name) in [
+            ("table/orders · id=\"1\"", Some("orders")),
+            ("table/orders/index/by-day", Some("orders")),
+            ("fn/resize:live", Some("resize")),
+            ("s3://assets/a b/c.txt", Some("assets")),
+            ("param/shop/db/url", Some("/shop/db/url")),
+            ("param/flag", Some("flag")),
+            ("secret/shop/db", Some("shop/db")),
+            ("/aws/lambda/resize · 2026/01/01", Some("/aws/lambda/resize")),
+            ("role/service/worker", Some("service/worker")),
+            ("tables: carts, orders", None),
+            ("tables: carts, orders · tx 2 items", None),
+            ("tx 3 items", None),
+            ("params: /a, /b (2 total)", None),
+        ] {
+            let mut c = call(0, 1, None, "x", "Y");
+            c.target = Some(target.into());
+            assert_eq!(name_of(&c).as_deref(), name, "{target}");
+        }
+    }
+
+    #[test]
+    fn the_same_name_in_another_region_is_what_was_meant() {
+        let mut get = call(0, 1, None, "dynamodb", "GetItem");
+        get.target = Some("table/orders".into());
+        get.region = Some("eu-west-1".into());
+        let get = failed(get, "ResourceNotFoundException", "");
+        let resources = vec![Group {
+            service: "dynamodb",
+            items: vec![Resource {
+                name: "orders".into(),
+                ..Default::default()
+            }],
+        }];
+        match cause(&get, &[], &[], &resources) {
+            Cause::Missing(m) => {
+                assert_eq!(m.like, vec![ResourceId::new("dynamodb", None, "orders")]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_error_of_your_own_api_is_yours() {
+        let mut get = call(0, 1, None, "execute-api", "Invoke");
+        get.target = Some("api/abc · GET /prod/orders/9".into());
+        let mut get = failed(get, "NotFoundException", "no such order");
+        get.status = 404;
+        assert_eq!(cause(&get, &[], &[], &[]), Cause::YourApi { status: 404 });
+        get.status = 403;
+        get.response.headers = vec![(
+            "x-amzn-ErrorType".into(),
+            "MissingAuthenticationTokenException".into(),
+        )];
+        assert_eq!(cause(&get, &[], &[], &[]), Cause::ApiGateway { status: 403 });
+    }
+
+    #[test]
+    fn a_functions_own_error_is_neither_its_timeout_nor_its_memory() {
+        let invoke = |report: crate::functions::Report, code: &str, message: &str| {
+            let mut c = call(0, 1, None, "lambda", "Invoke");
+            c.target = Some("fn/resize".into());
+            c.request_id = Some("r".into());
+            c.function = Some(report);
+            cause(&failed(c, code, message), &[], &[], &[])
+        };
+        let late = crate::functions::Report {
+            duration_ms: 2700.0,
+            timeout_ms: Some(3000),
+            memory_mb: 128,
+            max_memory_mb: 60,
+            ..Default::default()
+        };
+        for (code, message) in [
+            ("ValueError", "bad order"),
+            ("ConnectTimeoutError", "Connect timed out: db.internal"),
+            ("KeyError", "'bathroom'"),
+            ("ValueError", "over the memory limit of the plan"),
+        ] {
+            assert_eq!(invoke(late.clone(), code, message), Cause::Other, "{code}");
+        }
+        // Out of memory, and cut off while it struggled: memory is the cause.
+        let full = crate::functions::Report {
+            duration_ms: 3000.0,
+            timeout_ms: Some(3000),
+            memory_mb: 128,
+            max_memory_mb: 128,
+            ..Default::default()
+        };
+        assert!(matches!(
+            invoke(full, "Runtime.ExitError", "signal: killed"),
+            Cause::OutOfMemory { .. }
+        ));
     }
 
     #[test]

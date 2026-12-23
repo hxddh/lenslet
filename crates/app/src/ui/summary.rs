@@ -13,7 +13,7 @@ use super::{Filter, Page, Ui, calls, sidebar::service_title, style::*, t, ts};
 use crate::{
     resources::clock,
     server::changes_resources,
-    session::{Call, Run},
+    session::{Call, ResourceId, Run},
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,7 +36,7 @@ struct Summary {
     groups: Vec<FailureGroup>,
     /// The dead-letter queues holding messages: each one's name, how many it
     /// holds, and how many came since the run started.
-    dead_letters: Vec<(String, u64, u64)>,
+    dead_letters: Vec<(ResourceId, u64, u64)>,
     /// Why it failed, and what to do.
     diagnosis: Option<crate::diagnosis::Diagnosis>,
     /// What each call of the diagnosis' chain was, by `seq`.
@@ -79,7 +79,10 @@ fn groups(scope: &[&Arc<Call>]) -> Vec<FailureGroup> {
 
 /// The dead-letter queues that hold messages, and how many came since
 /// `run` started (all of them, for no run).
-fn dead_letters(resources: &[crate::session::Group], run: Option<&Run>) -> Vec<(String, u64, u64)> {
+fn dead_letters(
+    resources: &[crate::session::Group],
+    run: Option<&Run>,
+) -> Vec<(ResourceId, u64, u64)> {
     resources
         .iter()
         .filter(|g| g.service == "sqs")
@@ -92,13 +95,13 @@ fn dead_letters(resources: &[crate::session::Group], run: Option<&Run>) -> Vec<(
                     let then = run
                         .dead_letters
                         .iter()
-                        .find(|(name, _)| *name == q.name)
+                        .find(|(id, _)| *id == q.key("sqs"))
                         .map_or(0, |(_, n)| *n);
                     now.saturating_sub(then)
                 }
                 None => now,
             };
-            (came > 0).then(|| (q.name.clone(), now, came))
+            (came > 0).then(|| (q.key("sqs"), now, came))
         })
         .collect()
 }
@@ -951,7 +954,7 @@ pub fn summary(ui: Ui) -> impl IntoElement {
                             }),
                             Box::new(move |s| {
                                 if let Some((name, ..)) = s.dead_letters.get(i) {
-                                    ui.page.set(Page::Resource("sqs", name.clone()));
+                                    ui.page.set(Page::Resource(name.clone()));
                                 }
                             }),
                         )
@@ -1654,10 +1657,11 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                     ));
                 }
                 if !m.like.is_empty() {
+                    let like: Vec<String> = m.like.iter().map(ResourceId::label).collect();
                     said.push_str(&if zh {
-                        format!(" 是不是指 {}？", m.like.join("、"))
+                        format!(" 是不是指 {}？", like.join("、"))
                     } else {
-                        format!(" Did you mean {}?", m.like.join(", "))
+                        format!(" Did you mean {}?", like.join(", "))
                     });
                 }
                 said
@@ -1695,6 +1699,20 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                 "The queue's visibility timeout is shorter than the function's timeout, so Lambda would not connect them.",
                 "队列的可见性超时短于函数的超时，所以 Lambda 拒绝把它们连接起来。",
             ),
+            Some(Cause::YourApi { status }) => {
+                if zh {
+                    format!("这是你自己的 API 返回的 {status}：由路由背后的函数或集成决定。")
+                } else {
+                    format!("Your own API answered {status}: the function or integration behind the route chose it.")
+                }
+            }
+            Some(Cause::ApiGateway { status }) => {
+                if zh {
+                    format!("API Gateway 直接拒绝了请求（{status}），没有到达你的集成：检查路由、方法和授权方。")
+                } else {
+                    format!("API Gateway refused the request ({status}) before your integration: check the route, its method and its authorizer.")
+                }
+            }
             Some(Cause::NotEmulated) => ts(
                 "AWS Emulator does not serve this operation.",
                 "AWS Emulator 不支持这个操作。",
@@ -1783,7 +1801,7 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
                     Box::new(|| ts("Show Role", "查看角色")),
                     Box::new(move || {
                         if let Some(Cause::KeptFromRole { role: Some(role), .. }) = cause() {
-                            ui.page.set(Page::Resource("iam", role));
+                            ui.page.set(Page::Resource(ResourceId::new("iam", None, role)));
                         }
                     }),
                 )
@@ -1818,35 +1836,22 @@ fn why(ui: Ui, summary: Memo<Summary>) -> impl IntoElement {
             },
         ))
         .child(when(
-            move || matches!(cause(), Some(Cause::Missing(m)) if !m.like.is_empty()),
+            move || matches!(cause(), Some(Cause::Missing(m)) if !m.like.is_empty() && m.bucket.is_none()),
             move || {
                 act(
                     Box::new(move || match cause() {
                         Some(Cause::Missing(m)) => m
                             .like
                             .first()
-                            .map(|name| format!("{} {name}", t("Open", "打开")))
+                            .map(|id| format!("{} {}", t("Open", "打开"), id.label()))
                             .unwrap_or_default(),
                         _ => String::new(),
                     }),
                     Box::new(move || {
-                        let service = summary.with_untracked(|s| {
-                            let root = s.diagnosis.as_ref()?.root;
-                            s.chain.iter().find(|c| c.0 == root)?;
-                            Some(root)
-                        });
-                        if let (Some(Cause::Missing(m)), Some(root)) = (cause(), service)
-                            && let Some(target) = m.like.first()
+                        if let Some(Cause::Missing(m)) = cause()
+                            && let Some(id) = m.like.first()
                         {
-                            let service = ui.snap.with_untracked(|s| {
-                                s.calls.iter().find(|c| c.seq == root).map(|c| c.service.clone())
-                            });
-                            let group = service.and_then(|service| {
-                                crate::resources::LISTED.iter().find(|l| **l == service).copied()
-                            });
-                            if let Some(group) = group {
-                                ui.page.set(Page::Resource(group, target.clone()));
-                            }
+                            ui.page.set(Page::Resource(id.clone()));
                         }
                     }),
                 )
@@ -2113,10 +2118,11 @@ mod tests {
             ],
         }];
         let mut r = run(1, "pytest");
-        r.dead_letters = vec![("orders-dlq".into(), 2), ("old-dlq".into(), 2)];
+        let id = |name: &str| ResourceId::new("sqs", None, name);
+        r.dead_letters = vec![(id("orders-dlq"), 2), (id("old-dlq"), 2)];
         assert_eq!(
             dead_letters(&resources, Some(&r)),
-            vec![("orders-dlq".to_string(), 5, 3)]
+            vec![(id("orders-dlq"), 5, 3)]
         );
         // Everything since Lenslet started: what each holds.
         assert_eq!(dead_letters(&resources, None).len(), 2);

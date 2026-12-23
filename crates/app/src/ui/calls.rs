@@ -489,8 +489,9 @@ pub fn resource_page(call: &Call, resources: &[crate::session::Group]) -> Option
         .and_then(|g| {
             g.items
                 .iter()
-                .find(|r| call.touches(&call.service, &r.name))
-                .map(|r| Page::Resource(g.service, r.name.clone()))
+                .map(|r| r.key(g.service))
+                .find(|id| call.touches(id))
+                .map(Page::Resource)
         })
 }
 

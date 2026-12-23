@@ -156,7 +156,7 @@ fn apigateway_ses_multiregion_and_local_inspect() {
         r.name == "orders" && r.region.is_none()
     });
     let jp_table = resource(&engine, "dynamodb", |r| {
-        r.name == "orders (ap-northeast-1)"
+        r.name == "orders"
             && r.region.as_deref() == Some("ap-northeast-1")
             && r.count == Some(1)
     });
