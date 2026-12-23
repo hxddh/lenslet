@@ -33,9 +33,7 @@ fn entries(ui: Ui, query: &str) -> Vec<Entry> {
     };
     let mut out = Vec::new();
     let most = if q.is_empty() { FEW } else { 30 };
-    let (runs, resources) = ui
-        .snap
-        .with(|s| (s.runs.clone(), s.resources.clone()));
+    let (runs, resources) = ui.snap.with(|s| (s.runs.clone(), s.resources.clone()));
     let group = ts("Runs", "运行");
     out.extend(
         runs.iter()
@@ -67,40 +65,69 @@ fn entries(ui: Ui, query: &str) -> Vec<Entry> {
     );
     let group = ts("Actions", "操作");
     let acts: [(&str, &str, Icon, fn(Ui)); 12] = [
-        ("All Activity", "全部活动", Icon::Calls, |ui| ui.open(Page::Activity)),
-        ("Next Failure", "下一个失败", Icon::Warning, |ui| ui.next_failure(false)),
-        ("Copy Environment", "复制环境变量", Icon::Parameter, |ui| ui.copy_env()),
+        ("All Activity", "全部活动", Icon::Calls, |ui| {
+            ui.open(Page::Activity)
+        }),
+        ("Next Failure", "下一个失败", Icon::Warning, |ui| {
+            ui.next_failure(false)
+        }),
+        (
+            "Copy Environment",
+            "复制环境变量",
+            Icon::Parameter,
+            |ui| ui.copy_env(),
+        ),
         ("Copy IAM Policy", "复制 IAM 策略", Icon::Role, |ui| {
             ui.copy(ui.policy(), "Copied the IAM policy", "已复制 IAM 策略")
         }),
-        ("Rewind and Run Again", "回到运行之前并再运行", Icon::Rewind, |ui| {
-            match ui.page.get_untracked() {
+        (
+            "Rewind and Run Again",
+            "回到运行之前并再运行",
+            Icon::Rewind,
+            |ui| match ui.page.get_untracked() {
                 Page::Run(id) if ui.snap.with_untracked(|s| s.can_rewind(id)) => {
                     ui.rewind(id, true)
                 }
                 _ => ui.say(t("Open a finished run first", "请先打开一次已结束的运行")),
-            }
+            },
+        ),
+        ("Save Account…", "保存账户…", Icon::Folder, |ui| {
+            ui.save_account()
         }),
-        ("Save Account…", "保存账户…", Icon::Folder, |ui| ui.save_account()),
-        ("Open Account…", "打开账户…", Icon::Folder, |ui| ui.open_account()),
-        ("New Empty Account…", "新建空账户…", Icon::Restart, |ui| ui.new_account()),
-        ("Export Session…", "导出会话…", Icon::Delivery, |ui| ui.export_session()),
+        ("Open Account…", "打开账户…", Icon::Folder, |ui| {
+            ui.open_account()
+        }),
+        (
+            "New Empty Account…",
+            "新建空账户…",
+            Icon::Restart,
+            |ui| ui.new_account(),
+        ),
+        (
+            "Export Session…",
+            "导出会话…",
+            Icon::Delivery,
+            |ui| ui.export_session(),
+        ),
         ("Clear Calls", "清空调用", Icon::Close, |ui| ui.clear()),
-        ("Refresh Resources", "刷新资源", Icon::Restart, |_| engine().refresh()),
-        ("Show or Hide Terminal", "显示或隐藏终端", Icon::Terminal, |ui| {
-            ui.terminal.update(|v| *v = !*v)
+        ("Refresh Resources", "刷新资源", Icon::Restart, |_| {
+            engine().refresh()
         }),
+        (
+            "Show or Hide Terminal",
+            "显示或隐藏终端",
+            Icon::Terminal,
+            |ui| ui.terminal.update(|v| *v = !*v),
+        ),
     ];
-    out.extend(
-        acts.into_iter()
-            .filter(|(en, zh, ..)| has(&[en, zh]))
-            .map(|(en, zh, icon, act)| Entry {
-                item: CommandItem::new(format!("act:{en}"), t_of(en, zh)).group(group.clone()),
-                icon,
-                note: String::new(),
-                does: Does::Act(act),
-            }),
-    );
+    out.extend(acts.into_iter().filter(|(en, zh, ..)| has(&[en, zh])).map(
+        |(en, zh, icon, act)| Entry {
+            item: CommandItem::new(format!("act:{en}"), t_of(en, zh)).group(group.clone()),
+            icon,
+            note: String::new(),
+            does: Does::Act(act),
+        },
+    ));
     if !q.is_empty() {
         let words = query.trim().to_string();
         out.push(Entry {
@@ -178,11 +205,13 @@ pub fn palette(ui: Ui) -> impl IntoElement {
                 .on_query_change(move |q: &SharedString| query.set(q.to_string()))
                 .on_select(choose)
                 .on_cancel(close)
-                .search_bar_class("h-[50px] px-[18px] flex-row items-center border-b")
+                .search_bar_class("h-[50px] px-[18px] flex-row items-center border-b border-border")
                 .search_class("flex-1 text-[15px]")
                 .list_class("px-[6px] pb-[6px]")
                 .group_class("px-[10px] pt-[10px] pb-[4px] text-[12px] text-muted-foreground")
-                .item_class("h-[34px] px-[10px] rounded-[7px] flex-row items-center focus:bg-accent")
+                .item_class(
+                    "h-[34px] px-[10px] rounded-[7px] flex-row items-center focus:bg-accent",
+                )
                 .render_item(move |e: &CommandEntry| {
                     let (picture, more) = look(&e.id);
                     let command = e.id.starts_with("run:");
@@ -200,7 +229,14 @@ pub fn palette(ui: Ui) -> impl IntoElement {
                         )
                         .child(note(more).text_color(ink3()))
                 })
-                .h(px(380.0));
+                .h(move || {
+                    // As tall as what it lists, up to eight or so.
+                    let found = entries(ui, &query.get());
+                    let mut groups: Vec<_> = found.iter().map(|e| e.item.group.clone()).collect();
+                    groups.dedup();
+                    let tall = 62.0 + 34.0 * found.len() as f32 + 32.0 * groups.len() as f32;
+                    px(tall.min(400.0))
+                });
             view()
                 .absolute()
                 .top(px(0.0))

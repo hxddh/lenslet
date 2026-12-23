@@ -130,7 +130,7 @@ pub fn welcome(ui: Ui) -> AnyElement {
         )
         .child(
             part(ts("From any other shell", "在其他终端里"))
-                .child(code_block(engine().env()))
+                .child(code_block(engine().env().trim_end().to_string()))
                 .child(
                     view()
                         .flex_row()
@@ -333,9 +333,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                     let row = std::mem::replace(&mut line, view());
                     // In the queue's own Region.
                     let id = ResourceId::new(service, region.as_deref(), name);
-                    line = row.child(link(label, move || {
-                        ui.open(Page::Resource(id.clone()))
-                    }));
+                    line = row.child(link(label, move || ui.open(Page::Resource(id.clone()))));
                 }
             };
             named(
@@ -371,7 +369,8 @@ pub fn resource(ui: Ui) -> AnyElement {
             view()
                 .flex_1()
                 .child(
-                    title(move || which.get().map(|id| id.name).unwrap_or_default()).selectable(true),
+                    title(move || which.get().map(|id| id.name).unwrap_or_default())
+                        .selectable(true),
                 )
                 .child(
                     note(move || {
@@ -379,9 +378,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                             .get()
                             .map(|(s, r)| {
                                 let mut parts = vec![service_title(s)];
-                                parts.extend(
-                                    r.count.map(|n| super::sidebar::count_label(s, n)),
-                                );
+                                parts.extend(r.count.map(|n| super::sidebar::count_label(s, n)));
                                 parts.extend(r.region.clone());
                                 if r.id != r.name && s != "monitoring" {
                                     parts.push(r.id);
@@ -431,14 +428,20 @@ pub fn resource(ui: Ui) -> AnyElement {
                 .gap(px(6.0))
                 .child(section(|| ts("Value", "值")))
                 .child(dynamic(move || {
-                    json_block(contents.with(|c| {
-                        c.as_ref().and_then(|c| c.text.clone()).unwrap_or_default()
-                    }))
+                    json_block(
+                        contents
+                            .with(|c| c.as_ref().and_then(|c| c.text.clone()).unwrap_or_default()),
+                    )
                 }))
         },
     );
     let rows_table = when(
-        move || contents.with(|c| c.as_ref().is_some_and(|c| !c.columns.is_empty())),
+        move || {
+            contents.with(|c| {
+                c.as_ref()
+                    .is_some_and(|c| !c.columns.is_empty() && !c.rows.is_empty())
+            })
+        },
         move || {
             let n = move || contents.with(|c| c.as_ref().map_or(0, |c| c.rows.len()));
             let preview_seq = preview_seq.clone();
@@ -447,19 +450,21 @@ pub fn resource(ui: Ui) -> AnyElement {
                 .child(
                     view()
                         .flex_row()
-                        .child(section(move || match which.get().as_ref().map(|id| id.service.as_str()) {
-                            Some("s3") => ts("Objects", "对象"),
-                            Some("dynamodb") => ts("Items", "表项"),
-                            Some("logs") => ts("Log events", "日志事件"),
-                            Some("sns") => ts("Subscriptions", "订阅"),
-                            Some("states") => ts("Executions", "执行"),
-                            Some("events") => ts("Targets", "目标"),
-                            Some("iam") => ts("Attached policies", "附加的策略"),
-                            Some("sqs") => {
-                                ts("Messages (peeked, none received)", "消息（仅查看，未接收）")
+                        .child(section(move || {
+                            match which.get().as_ref().map(|id| id.service.as_str()) {
+                                Some("s3") => ts("Objects", "对象"),
+                                Some("dynamodb") => ts("Items", "表项"),
+                                Some("logs") => ts("Log events", "日志事件"),
+                                Some("sns") => ts("Subscriptions", "订阅"),
+                                Some("states") => ts("Executions", "执行"),
+                                Some("events") => ts("Targets", "目标"),
+                                Some("iam") => ts("Attached policies", "附加的策略"),
+                                Some("sqs") => {
+                                    ts("Messages (peeked, none received)", "消息（仅查看，未接收）")
+                                }
+                                Some("monitoring") => ts("Datapoints", "数据点"),
+                                _ => ts("Contents", "内容"),
                             }
-                            Some("monitoring") => ts("Datapoints", "数据点"),
-                            _ => ts("Contents", "内容"),
                         }))
                         .child(view().flex_1())
                         .child(
@@ -598,16 +603,17 @@ pub fn resource(ui: Ui) -> AnyElement {
         },
     );
     // The calls that touched it, newest first, drawn as the list of calls is.
-    let scale = computed(move || {
-        touched.with(|t| Scale::slowest(t.iter().map(|r| r.call.as_ref())))
-    });
+    let scale =
+        computed(move || touched.with(|t| Scale::slowest(t.iter().map(|r| r.call.as_ref()))));
     let calls_list = each(
         move || touched.get(),
         |r: &calls::Row| r.call.seq,
         move |held, _| {
-            view()
-                .mx(px(-10.0))
-                .child(calls::row(ui, move || Some(held.get()), move || scale.get()))
+            view().mx(px(-10.0)).child(calls::row(
+                ui,
+                move || Some(held.get()),
+                move || scale.get(),
+            ))
         },
     );
     scroll()

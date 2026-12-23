@@ -175,7 +175,12 @@ fn head(ui: Ui) -> impl IntoElement {
         None => ts("All activity", "全部活动"),
         Some(id) => ui
             .snap
-            .with(|s| s.runs.iter().find(|r| r.id == id).map(|r| r.command.trim().to_string()))
+            .with(|s| {
+                s.runs
+                    .iter()
+                    .find(|r| r.id == id)
+                    .map(|r| r.command.trim().to_string())
+            })
             .unwrap_or_default(),
     };
     let mut heading = title_of(title, run.is_some());
@@ -412,10 +417,7 @@ fn asides(ui: Ui) -> impl IntoElement {
                 }
                 if run.cut {
                     said.push((
-                        ts(
-                            "Its first calls are no longer kept",
-                            "最早的调用已不再保留",
-                        ),
+                        ts("Its first calls are no longer kept", "最早的调用已不再保留"),
                         true,
                         To::Nothing,
                     ));
@@ -622,6 +624,8 @@ fn told(cause: &Cause, message: &str) -> String {
                 parts.join(t(" ", ""))
             }
         }
+        // The title says all of it; the message is beside.
+        Cause::NotAllowed { role: Some(_), .. } => String::new(),
         Cause::KnownGap { title, .. } => title.to_string(),
         Cause::YourApi { .. } => ts(
             "The function or integration behind the route chose this status.",
@@ -631,10 +635,7 @@ fn told(cause: &Cause, message: &str) -> String {
             "It never reached your integration: check the route, its method and its authorizer.",
             "请求没有到达你的集成：检查路由、方法和授权方。",
         ),
-        Cause::Throttled { .. } => ts(
-            "The SDK retried, then gave up.",
-            "SDK 重试之后放弃了。",
-        ),
+        Cause::Throttled { .. } => ts("The SDK retried, then gave up.", "SDK 重试之后放弃了。"),
         _ => message.to_string(),
     }
 }
@@ -741,11 +742,7 @@ fn why(ui: Ui) -> impl IntoElement {
 }
 
 /// What the failure asks for: the one thing to do first, then the others.
-fn acts(
-    ui: Ui,
-    diagnosis: &crate::diagnosis::Diagnosis,
-    rerun: bool,
-) -> Option<AnyElement> {
+fn acts(ui: Ui, diagnosis: &crate::diagnosis::Diagnosis, rerun: bool) -> Option<AnyElement> {
     let row = || view().flex_row().flex_wrap().gap(px(8.0));
     let run = ui.run();
     let region = diagnosis.region.clone();
@@ -798,9 +795,10 @@ fn acts(
         Cause::KeptFromRole {
             role: Some(role), ..
         } => row()
-            .child(main_button(ts("Show the Role", "查看角色"), move || {
-                ui.open(Page::Resource(ResourceId::new("iam", None, role.clone())))
-            }))
+            .child(main_button(
+                ts("Show the Role", "查看角色"),
+                move || ui.open(Page::Resource(ResourceId::new("iam", None, role.clone()))),
+            ))
             .into_element(),
         Cause::ResourcePolicy {
             statement: Some(statement),
@@ -839,9 +837,10 @@ fn acts(
             buttons.into_element()
         }
         Cause::KnownGap { url, .. } => row()
-            .child(push_button(ts("Open the Issue", "查看这个问题"), move || {
-                drop(open_url(&url))
-            }))
+            .child(push_button(
+                ts("Open the Issue", "查看这个问题"),
+                move || drop(open_url(&url)),
+            ))
             .into_element(),
         _ => return None,
     })
@@ -885,40 +884,44 @@ fn tabs(ui: Ui) -> impl IntoElement {
                     .bg(move || if on() { ink() } else { clear() }),
             )
     };
-    view()
-        .bg(pane())
-        .pb(px(6.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .px(px(EDGE))
-                .border_b_1()
-                .border_color(line())
-                .child(
-                    nsh_base::tabs()
-                        .flex_row()
-                        .gap(px(20.0))
-                        .flex_1()
-                        .child(tab(Tab::Calls, || ts("Calls", "调用"), |s| s.calls))
-                        .child(tab(Tab::Time, || ts("Time", "耗时"), |_| 0))
-                        .child(tab(Tab::Changes, || ts("Changes", "改动"), |s| {
-                            s.changed.len()
-                        }))
-                        .child(tab(Tab::Permissions, || ts("Permissions", "权限"), |s| {
-                            s.permissions.len()
-                        })),
-                )
-                .child(when(
-                    move || ui.view.get() == Tab::Calls,
-                    move || calls::finder(ui),
-                )),
-        )
+    view().bg(pane()).pb(px(6.0)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .px(px(EDGE))
+            .border_b_1()
+            .border_color(line())
+            .child(
+                nsh_base::tabs()
+                    .flex_row()
+                    .gap(px(20.0))
+                    .flex_1()
+                    .child(tab(Tab::Calls, || ts("Calls", "调用"), |s| s.calls))
+                    .child(tab(Tab::Time, || ts("Time", "耗时"), |_| 0))
+                    .child(tab(
+                        Tab::Changes,
+                        || ts("Changes", "改动"),
+                        |s| s.changed.len(),
+                    ))
+                    .child(tab(
+                        Tab::Permissions,
+                        || ts("Permissions", "权限"),
+                        |s| s.permissions.len(),
+                    )),
+            )
+            .child(when(
+                move || ui.view.get() == Tab::Calls,
+                move || calls::finder(ui),
+            )),
+    )
 }
 
 /// A group of what a tab shows.
 fn group(title: String) -> View {
-    view().px(px(10.0)).pt(px(16.0)).child(section(title).pb(px(6.0)))
+    view()
+        .px(px(10.0))
+        .pt(px(16.0))
+        .child(section(title).pb(px(6.0)))
 }
 
 /// Where the time went: in the command and in AWS, by service, in functions
@@ -938,7 +941,11 @@ fn time(ui: Ui) -> AnyElement {
                 let parts = [
                     (own, bar(), ts("Your code", "你的代码")),
                     (aws_ms, accent(), ts("Waiting on AWS", "等待 AWS")),
-                    (after, aws(), ts("AWS, after it ended", "结束后 AWS 仍在处理")),
+                    (
+                        after,
+                        aws(),
+                        ts("AWS, after it ended", "结束后 AWS 仍在处理"),
+                    ),
                 ];
                 let all = (own + aws_ms + after) as f32;
                 let mut whole = view()
@@ -972,7 +979,14 @@ fn time(ui: Ui) -> AnyElement {
                         .child(legend),
                 );
             }
-            let slowest = s.timing.services.iter().map(|x| x.max).max().unwrap_or(1).max(1);
+            let slowest = s
+                .timing
+                .services
+                .iter()
+                .map(|x| x.max)
+                .max()
+                .unwrap_or(1)
+                .max(1);
             let mut services = group(ts("By service", "按服务"));
             for x in &s.timing.services {
                 let name = x.name.clone();
@@ -1222,10 +1236,10 @@ fn permissions(ui: Ui) -> AnyElement {
         let page = view().pb(px(10.0));
         if needed.is_empty() {
             return page
-                .child(group(ts("IAM permissions", "IAM 权限")).child(nothing(ts(
-                    "None needed",
-                    "不需要权限",
-                ))))
+                .child(
+                    group(ts("IAM permissions", "IAM 权限"))
+                        .child(nothing(ts("None needed", "不需要权限"))),
+                )
                 .into_element();
         }
         let mut list = group(ts("What its calls needed", "这些调用需要的权限"));
@@ -1256,7 +1270,9 @@ fn permissions(ui: Ui) -> AnyElement {
                     .child(push_button(ts("Copy Policy", "复制策略"), move || {
                         ui.copy(ui.policy(), "Copied the IAM policy", "已复制 IAM 策略")
                     }))
-                    .child(push_button(ts("Save…", "保存…"), move || ui.save_policy())),
+                    .child(push_button(ts("Save…", "保存…"), move || {
+                        ui.save_policy()
+                    })),
             )
             .into_element()
     })

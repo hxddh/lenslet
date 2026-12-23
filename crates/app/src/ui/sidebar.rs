@@ -10,7 +10,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::{BAR, Page, Ui, engine, run::took, style::*, t, time_label, ts};
+use super::{BAR, GAP, Page, Ui, engine, run::took, style::*, t, time_label, ts};
 use crate::session::{Resource, Run, now_ms};
 
 /// A resource that just appeared stays marked this long.
@@ -68,7 +68,7 @@ pub fn count_label(service: &str, n: u64) -> String {
 pub fn sidebar(ui: Ui) -> impl IntoElement {
     // macOS's window controls sit at the top; elsewhere the app's name does.
     let header = view()
-        .h(px(BAR + 4.0))
+        .h(px(BAR + 2.0 * GAP))
         .px(px(18.0))
         .flex_row()
         .items_center()
@@ -127,7 +127,13 @@ fn row(ui: Ui, page: Page, high: f32) -> View {
         .transition_colors()
         .duration(quick())
         .ease_out()
-        .hover(move |s| if on.get_untracked() { s } else { s.bg(hover_bg()) })
+        .hover(move |s| {
+            if on.get_untracked() {
+                s
+            } else {
+                s.bg(hover_bg())
+            }
+        })
 }
 
 /// The fill of the row on show: a pane's own, so it reads as the tab of it.
@@ -177,10 +183,7 @@ fn runs(ui: Ui) -> impl IntoElement {
             row(ui, Page::Run(id), 46.0)
                 .on_context_menu(move |e: &ContextMenuEvent| {
                     ui.open(Page::Run(id));
-                    drop(popup_menu_at(
-                        super::run::run_menu(ui, id),
-                        e.page_position,
-                    ));
+                    drop(popup_menu_at(super::run::run_menu(ui, id), e.page_position));
                 })
                 .child(pip(state))
                 .child(
@@ -289,7 +292,16 @@ fn resources(ui: Ui) -> impl IntoElement {
             if headed && !g.items.is_empty() {
                 lines.push(Line::Service(g.service));
             }
-            lines.extend(g.items.iter().map(|r| Line::One(g.service, r.clone())));
+            // Every account has the roles AWS makes for itself; they are not
+            // what your code made.
+            let yours =
+                |r: &&Resource| !(g.service == "iam" && r.name.starts_with("AWSServiceRoleFor"));
+            lines.extend(
+                g.items
+                    .iter()
+                    .filter(yours)
+                    .map(|r| Line::One(g.service, r.clone())),
+            );
         }
         lines
     });

@@ -1016,7 +1016,7 @@ fn session_json(calls: &[Arc<Call>]) -> String {
 /// controls sit.
 pub const BAR: f32 = 48.0;
 /// What shows of the window's ground around the panes.
-const GAP: f32 = 8.0;
+pub const GAP: f32 = 8.0;
 
 #[component]
 pub fn App() -> impl IntoElement {
@@ -1038,7 +1038,7 @@ pub fn App() -> impl IntoElement {
     }
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
-    bar.height = Some(px(BAR));
+    bar.height = Some(px(BAR + 2.0 * GAP));
     let mut attributes = WindowAttributes::default();
     attributes.title_bar = Some(bar);
     // Room for the sidebar, the calls with their filters, the inspector and
@@ -1082,12 +1082,15 @@ fn cannot_start(error: String) -> AnyElement {
         .font_family(UI)
         .window_drag(true)
         .child(mark(56.0))
-        .child(heading(move || {
-            ts(
-                "Lenslet could not start its endpoint",
-                "Lenslet 无法启动本地端点",
-            )
-        }).pt(px(10.0)))
+        .child(
+            heading(move || {
+                ts(
+                    "Lenslet could not start its endpoint",
+                    "Lenslet 无法启动本地端点",
+                )
+            })
+            .pt(px(10.0)),
+        )
         .child(
             words(move || {
                 ts(
@@ -1146,12 +1149,7 @@ fn workbench() -> AnyElement {
         let key = ui.snap.with(|s| {
             // The session's version: a call found failed later (a function a
             // notification invoked) changes in place, and the list shows it.
-            (
-                s.version,
-                s.calls.len(),
-                s.calls.last().map(|c| c.seq),
-                run,
-            )
+            (s.version, s.calls.len(), s.calls.last().map(|c| c.seq), run)
         });
         if listed.replace(Some(key)) == Some(key) {
             return;
@@ -1255,7 +1253,8 @@ fn workbench() -> AnyElement {
         .child(
             nsh_base::v_resizable()
                 .flex_1()
-                .handle_class("h-2 bg-transparent")
+                .gap(px(GAP))
+                .handle_class("h-px bg-transparent")
                 .child(nsh_base::resizable_panel().child(work))
                 .child(
                     nsh_base::resizable_panel()
@@ -1347,13 +1346,7 @@ fn toolbar(ui: Ui) -> impl IntoElement {
         .gap(px(4.0))
         .child(tool_button(
             Icon::Sidebar,
-            move || {
-                format!(
-                    "{} ({})",
-                    t("Sidebar", "侧栏"),
-                    key_label(&sidebar_key())
-                )
-            },
+            move || format!("{} ({})", t("Sidebar", "侧栏"), key_label(&sidebar_key())),
             move || ui.sidebar.get(),
             move || ui.sidebar.update(|v| *v = !*v),
         ))
@@ -1367,13 +1360,7 @@ fn toolbar(ui: Ui) -> impl IntoElement {
         ))
         .child(tool_button(
             Icon::Inspector,
-            move || {
-                format!(
-                    "{} ({})",
-                    t("Details", "详情"),
-                    key_label(inspector_key())
-                )
-            },
+            move || format!("{} ({})", t("Details", "详情"), key_label(inspector_key())),
             move || ui.inspector.get(),
             move || ui.inspector.update(|v| *v = !*v),
         ))
@@ -1388,7 +1375,9 @@ fn toolbar(ui: Ui) -> impl IntoElement {
                 )
             },
         ));
-    nsh_base::title_bar().child(bar)
+    // The controls are centered in the window's bar, which this one, within
+    // the pane, is the middle of.
+    nsh_base::title_bar().min_h(px(BAR)).child(bar)
 }
 
 /// A failure that came after its run ended, with a way to it.

@@ -325,7 +325,8 @@ async fn answer(
                         let (emulator, session) = (emulator.clone(), session.clone());
                         tokio::spawn(async move {
                             for grant in grants {
-                                let crate::session::OverrideKind::Grant { role, allowed } = &grant.what
+                                let crate::session::OverrideKind::Grant { role, allowed } =
+                                    &grant.what
                                 else {
                                     continue;
                                 };
@@ -339,7 +340,11 @@ async fn answer(
                                     &session.regions_of(allowed),
                                 )
                                 .await
-                                    && session.retire_if_unchanged(&grant.key, grant.at_ms, generation)
+                                    && session.retire_if_unchanged(
+                                        &grant.key,
+                                        grant.at_ms,
+                                        generation,
+                                    )
                                 {
                                     let policy = grant.key.rsplit(':').next().unwrap_or_default();
                                     crate::resources::take_back(&emulator, role, policy).await;

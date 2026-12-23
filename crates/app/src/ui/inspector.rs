@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 
-use super::{CopyAs, Lang, Page, Preview, Ui, calls, engine, lang, run::took, sidebar::service_title, style::*, t, ts};
+use super::{
+    CopyAs, Lang, Page, Preview, Ui, calls, engine, lang, run::took, sidebar::service_title,
+    style::*, t, ts,
+};
 use crate::session::{Call, Exchange, ResourceId};
 
 /// A call held for the views, compared by identity (bodies are large).
@@ -56,9 +59,13 @@ fn preview(ui: Ui, p: Preview) -> View {
                 )),
         )
         .child(json_block(p.body))
-        .child(view().flex_row().child(push_button(ts("Copy", "复制"), move || {
-            ui.copy(copied.clone(), "Copied", "已复制")
-        })))
+        .child(
+            view()
+                .flex_row()
+                .child(push_button(ts("Copy", "复制"), move || {
+                    ui.copy(copied.clone(), "Copied", "已复制")
+                })),
+        )
 }
 
 /// A part under its title.
@@ -113,7 +120,52 @@ fn body(e: &Exchange) -> AnyElement {
             .unwrap_or(0);
         return code_block(format!("{}…", &e.body[..end])).into_element();
     }
+    let kind = e.content_type.as_deref().unwrap_or_default();
+    if kind.starts_with("application/x-www-form-urlencoded") {
+        return code_block(form_lines(&e.body)).into_element();
+    }
+    if e.body.trim_start().starts_with('<') {
+        return code_block(xml_lines(&e.body)).into_element();
+    }
     json_block(e.body.clone()).into_element()
+}
+
+/// A Query call's body, a parameter to a line, decoded.
+fn form_lines(body: &str) -> String {
+    body.split('&')
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let said = |s: &str| lenslet_core::wire::percent_decode_path(&s.replace('+', " "));
+            format!("{}: {}", said(name), said(value))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// XML on one line, an element to a line; as it is where it has lines.
+fn xml_lines(body: &str) -> String {
+    let body = body.trim();
+    if body.lines().count() > 3 {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len() * 2);
+    let mut depth = 0usize;
+    for (i, part) in body.replace("><", ">\n<").lines().enumerate() {
+        let closes = part.starts_with("</");
+        if closes {
+            depth = depth.saturating_sub(1);
+        }
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&"  ".repeat(depth));
+        out.push_str(part);
+        let alone = part.starts_with("<?") || part.ends_with("/>") || part.contains("</");
+        if !closes && !alone {
+            depth += 1;
+        }
+    }
+    out
 }
 
 // -- What came back -----------------------------------------------------------------------
@@ -137,15 +189,117 @@ fn returned(ui: Ui, call: &Arc<Call>) -> View {
         it = it.child(code_block(message));
     }
     if let Some(hint) = c.failure.as_ref().and_then(|f| f.hint.clone()) {
-        it = it.child(words(hint).pt(px(8.0)).text_color(ink2()).selectable(true));
+        it = it.child(
+            words(hint_said(&hint))
+                .pt(px(8.0))
+                .text_color(ink2())
+                .selectable(true),
+        );
     }
     if let Some(gap) = known_gap(c) {
         it = it.child(gap);
     }
     if let Some(ways) = ways(ui, call) {
-        it = it.child(view().flex_row().flex_wrap().gap(px(8.0)).pt(px(10.0)).child(ways));
+        it = it.child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .pt(px(10.0))
+                .child(ways),
+        );
     }
     it
+}
+
+/// A hint in the language of the window: the core writes them in English,
+/// for the command line too.
+fn hint_said(hint: &str) -> String {
+    if lang().get() == Lang::En {
+        return hint.to_string();
+    }
+    const ZH: &[(&str, &str)] = &[
+        (
+            "No policy of the caller's",
+            "调用者的策略都没有允许这个操作：给它的角色加上所需的权限即可。",
+        ),
+        (
+            "A policy of the caller's denies",
+            "调用者的策略明确拒绝了这个操作：要去掉那条 Deny，加 Allow 没有用。",
+        ),
+        (
+            "The session's own policy",
+            "担任角色时传入的会话策略没有包含这个操作：在那里允许它。",
+        ),
+        (
+            "The role's permissions boundary",
+            "角色的权限边界没有包含这个操作：在边界里允许它。",
+        ),
+        (
+            "The resource's own policy",
+            "资源自己的策略（存储桶、密钥、队列或函数的）不允许：在那里允许调用者。",
+        ),
+        (
+            "The function's own run failed",
+            "函数在被调用之后运行失败，它的输出就在下面。",
+        ),
+        (
+            "The execution failed",
+            "执行在启动之后失败：打开状态机查看它的历史。",
+        ),
+        (
+            "The function's own code failed",
+            "函数自己的代码出错了：这是它的运行时给出的错误，它的输出就在下面。",
+        ),
+        (
+            "API Gateway refused this",
+            "API Gateway 直接拒绝了请求，没有到达你的集成：检查路由、方法或授权方。",
+        ),
+        (
+            "Your own API answered",
+            "这是你自己的 API 的回答：状态码由路由背后的函数或集成决定。",
+        ),
+        (
+            "The SigV4 signature",
+            "SigV4 签名没有通过：请求在签名后被改过，或密钥不对。",
+        ),
+        (
+            "The emulator does not know these",
+            "模拟器不认识这组凭证。请用 Lenslet 终端里的变量（文件 → 复制环境变量），不要用真实的 AWS 密钥。",
+        ),
+        (
+            "Region mismatch",
+            "区域不一致：请求签名用的区域与资源所在的区域不同。",
+        ),
+        (
+            "Denied by the emulator's IAM",
+            "模拟器的 IAM 判定拒绝了这个调用者。",
+        ),
+        (
+            "The emulator does not implement",
+            "模拟器没有实现这个操作，或 SDK 发来了未知的操作。",
+        ),
+        (
+            "The resource does not exist",
+            "账户里没有这个资源。它是在这次运行、同一个区域里创建的吗？",
+        ),
+        (
+            "The resource already exists",
+            "资源已经存在，多半是之前的运行留下的。",
+        ),
+        ("Throttled.", "被限流了。退避后重试。"),
+        (
+            "The emulator rejected",
+            "请求参数没有通过校验，上面的信息指出了是哪个字段。",
+        ),
+        (
+            "The emulator failed internally",
+            "模拟器内部出错：是模拟器的缺陷或不支持的输入，不是你的错误。",
+        ),
+    ];
+    ZH.iter()
+        .find(|(start, _)| hint.starts_with(start))
+        .map_or_else(|| hint.to_string(), |(_, said)| said.to_string())
 }
 
 /// One button for what the failure asks for, where Lenslet can do it.
@@ -172,8 +326,7 @@ fn ways(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
         );
     }
     // A Deny, a boundary, the session's policy: the fix is on the role.
-    if let (Some(role), Some(Denial::Denied | Denial::Boundary | Denial::Session)) =
-        (role, denial)
+    if let (Some(role), Some(Denial::Denied | Denial::Boundary | Denial::Session)) = (role, denial)
     {
         return Some(
             push_button(format!("{} {role}", t("Show", "查看")), move || {
@@ -190,13 +343,16 @@ fn ways(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
     {
         let statement = lenslet_core::policy::resource_statement(&who, &call.access);
         return Some(
-            push_button(ts("Copy the Statement It Needs", "复制所需的语句"), move || {
-                ui.copy(
-                    statement.clone(),
-                    "Copied: add it to the resource's policy",
-                    "已复制：把它加入该资源的策略",
-                )
-            })
+            push_button(
+                ts("Copy the Statement It Needs", "复制所需的语句"),
+                move || {
+                    ui.copy(
+                        statement.clone(),
+                        "Copied: add it to the resource's policy",
+                        "已复制：把它加入该资源的策略",
+                    )
+                },
+            )
             .into_element(),
         );
     }
@@ -228,6 +384,11 @@ fn known_gap(c: &Call) -> Option<AnyElement> {
     let code = c.failure.as_ref().map(|f| f.code.clone());
     let k = crate::gaps::known(&c.service, &c.operation, code.as_deref())?;
     let (op, code) = (&c.operation, code.unwrap_or_default());
+    // IAM said why it refused: other differences there have no part in it.
+    let message = c.failure.as_ref().and_then(|f| f.message.as_deref());
+    if !k.exact && lenslet_core::problem::denial(&code, message.unwrap_or_default()).is_some() {
+        return None;
+    }
     // Only an operation the emulator does not do yet is surely its fault;
     // otherwise this is what it is known to get wrong there, for you to weigh.
     let missing = k.exact && code == "NotImplemented";
@@ -235,7 +396,10 @@ fn known_gap(c: &Call) -> Option<AnyElement> {
         (true, _, Lang::Zh) => format!("AWS Emulator 还没有实现这个操作：{}", k.title),
         (true, _, Lang::En) => format!("AWS Emulator does not do this yet: {}", k.title),
         (false, true, Lang::Zh) => {
-            format!("AWS Emulator 列出了 {op} 返回 {code} 时的已知差异：{}", k.title)
+            format!(
+                "AWS Emulator 列出了 {op} 返回 {code} 时的已知差异：{}",
+                k.title
+            )
         }
         (false, true, Lang::En) => format!(
             "AWS Emulator lists a known difference from AWS for {op} answering {code}: {}",
@@ -256,13 +420,10 @@ fn known_gap(c: &Call) -> Option<AnyElement> {
             .pt(px(8.0))
             .gap(px(2.0))
             .child(note(said).selectable(true))
-            .child(
-                view()
-                    .flex_row()
-                    .child(link(ts("Open the issue", "查看这个问题"), move || {
-                        drop(open_url(&url))
-                    })),
-            )
+            .child(view().flex_row().child(link(
+                ts("Open the issue", "查看这个问题"),
+                move || drop(open_url(&url)),
+            )))
             .into_element(),
     )
 }
@@ -330,8 +491,12 @@ fn origin(ui: Ui, call: &Arc<Call>) -> View {
                 .child(link(said, move || ui.show_call(seq)))
                 .into_element()
         }
-        None if c.internal => note(ts("AWS itself", "AWS 自身")).text_color(ink()).into_element(),
-        None => note(ts("Your code", "你的代码")).text_color(ink()).into_element(),
+        None if c.internal => note(ts("AWS itself", "AWS 自身"))
+            .text_color(ink())
+            .into_element(),
+        None => note(ts("Your code", "你的代码"))
+            .text_color(ink())
+            .into_element(),
     };
     it = it.child(field(ts("Because of", "起因"), because));
     let target = calls::target(c);
@@ -339,10 +504,7 @@ fn origin(ui: Ui, call: &Arc<Call>) -> View {
         // A link once the resource is listed: it shows up a moment after
         // the call that made it.
         let held = call.clone();
-        let page = computed(move || {
-            ui.snap
-                .with(|s| calls::resource_page(&held, &s.resources))
-        });
+        let page = computed(move || ui.snap.with(|s| calls::resource_page(&held, &s.resources)));
         it = it.child(field(
             ts("Resource", "资源"),
             dynamic(move || match page.get() {
@@ -369,7 +531,10 @@ fn origin(ui: Ui, call: &Arc<Call>) -> View {
         if r.near_memory() {
             line.push_str(t(" · near its memory size", " · 接近内存上限"));
         }
-        it = it.child(field(ts("Function", "函数"), note(line).text_color(ink()).selectable(true).into_element()));
+        it = it.child(field(
+            ts("Function", "函数"),
+            note(line).text_color(ink()).selectable(true).into_element(),
+        ));
     }
     let facts = [
         (ts("At", "时间"), Some(super::exact_time(c.at_ms))),
@@ -404,18 +569,16 @@ fn access(ui: Ui, call: &Arc<Call>) -> View {
                 .child(mono(a.resource.clone()).text_color(ink3()).selectable(true)),
         );
     }
-    it.child(
-        view()
-            .flex_row()
-            .pt(px(8.0))
-            .child(push_button(ts("Copy Policy", "复制策略"), move || {
-                ui.copy(
-                    lenslet_core::policy::compile(&accesses),
-                    "Copied the policy",
-                    "已复制策略",
-                )
-            })),
-    )
+    it.child(view().flex_row().pt(px(8.0)).child(push_button(
+        ts("Copy Policy", "复制策略"),
+        move || {
+            ui.copy(
+                lenslet_core::policy::compile(&accesses),
+                "Copied the policy",
+                "已复制策略",
+            )
+        },
+    )))
 }
 
 /// The rest, for when it is needed: the request line, the ids, the headers,
@@ -440,7 +603,9 @@ fn more(ui: Ui, call: &Arc<Call>) -> View {
     let mut http = part("HTTP".into())
         .child(field(
             ts("Request", "请求"),
-            mono(format!("{} {}", c.method, c.path)).selectable(true).into_element(),
+            mono(format!("{} {}", c.method, c.path))
+                .selectable(true)
+                .into_element(),
         ))
         .child(field(
             ts("Sizes", "大小"),
@@ -465,4 +630,19 @@ fn more(ui: Ui, call: &Arc<Call>) -> View {
         .child(http)
         .child(part(ts("Request headers", "请求头")).child(code_block(sent)))
         .child(part(ts("Response headers", "响应头")).child(code_block(got)))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bodies_are_laid_out_to_read() {
+        assert_eq!(
+            super::form_lines("Action=CreateRole&Doc=%7B%22a%22%3A+1%7D"),
+            "Action: CreateRole\nDoc: {\"a\": 1}"
+        );
+        assert_eq!(
+            super::xml_lines("<?xml version=\"1.0\"?><A><B>x</B><C/><D><E>y</E></D></A>"),
+            "<?xml version=\"1.0\"?>\n<A>\n  <B>x</B>\n  <C/>\n  <D>\n    <E>y</E>\n  </D>\n</A>"
+        );
+    }
 }

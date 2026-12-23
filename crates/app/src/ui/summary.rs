@@ -89,7 +89,10 @@ fn groups(scope: &[&Arc<Call>]) -> Vec<FailureGroup> {
 
 /// The dead-letter queues that hold messages, and how many came since
 /// `run` started (all of them, for no run).
-fn dead_letters(resources: &[crate::session::Group], run: Option<&Run>) -> Vec<(ResourceId, u64, u64)> {
+fn dead_letters(
+    resources: &[crate::session::Group],
+    run: Option<&Run>,
+) -> Vec<(ResourceId, u64, u64)> {
     resources
         .iter()
         .filter(|g| g.service == "sqs")

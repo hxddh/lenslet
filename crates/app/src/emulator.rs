@@ -179,9 +179,8 @@ impl Emulator {
                 s.to_string()
             }
         };
-        let matches_identity = |from: &str| -> bool {
-            identity.is_none_or(|id| sent_from(from, id))
-        };
+        let matches_identity =
+            |from: &str| -> bool { identity.is_none_or(|id| sent_from(from, id)) };
         let engine = self
             .router
             .read()

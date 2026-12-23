@@ -87,11 +87,7 @@ pub fn tree(calls: &[Arc<Call>], run: Option<u64>) -> Vec<Row> {
             depth,
         });
         if let Some(list) = children.remove(&call.id) {
-            todo.extend(
-                list.into_iter()
-                    .rev()
-                    .map(|c| (c, depth.saturating_add(1))),
-            );
+            todo.extend(list.into_iter().rev().map(|c| (c, depth.saturating_add(1))));
         }
     }
     out
@@ -156,7 +152,7 @@ pub fn target(call: &Call) -> String {
     match target.split_once('/') {
         Some((
             "table" | "fn" | "queue" | "topic" | "stream" | "secret" | "key" | "param" | "bus"
-            | "rule" | "sm" | "model" | "alarm" | "metric" | "api" | "identity" | "email",
+            | "rule" | "role" | "sm" | "model" | "alarm" | "metric" | "api" | "identity" | "email",
             rest,
         )) => rest.to_string(),
         _ => target.to_string(),
@@ -234,8 +230,7 @@ pub fn row(
             move || row.with(|r| r.as_ref().is_some_and(|r| r.call.is_retry())),
             move || {
                 note(say(|c| {
-                    format!("{} {}", t("try", "第"), c.attempt.unwrap_or(1))
-                        + t("", " 次")
+                    format!("{} {}", t("try", "第"), c.attempt.unwrap_or(1)) + t("", " 次")
                 }))
                 .pl(px(7.0))
                 .flex_shrink_0()
@@ -268,15 +263,19 @@ pub fn row(
             .truncate()
             .text_color(move || tint(ink2())),
     )
-    .child(view().flex_1().flex_grow(0.8).min_w(px(80.0)).child(track(
-        move || {
-            row.with(|r| {
-                r.as_ref()
-                    .map(|r| (scale().bar(&r.call), Kind::of(&r.call)))
-                    .unwrap_or((Default::default(), Kind::Ok))
-            })
-        },
-    )))
+    .child(
+        view()
+            .flex_1()
+            .flex_grow(0.8)
+            .min_w(px(80.0))
+            .child(track(move || {
+                row.with(|r| {
+                    r.as_ref()
+                        .map(|r| (scale().bar(&r.call), Kind::of(&r.call)))
+                        .unwrap_or((Default::default(), Kind::Ok))
+                })
+            })),
+    )
     .child(
         note(say(|c| ms_label(c.ms as f64)))
             .w(px(58.0))
@@ -341,8 +340,7 @@ pub fn call_menu(ui: Ui, call: &Call) -> Vec<MenuItem> {
         .with_untracked(|s| resource_page(call, &s.resources))
     {
         items.push(
-            MenuItem::new(t("Show Resource", "查看资源"))
-                .on_select(move || ui.open(page.clone())),
+            MenuItem::new(t("Show Resource", "查看资源")).on_select(move || ui.open(page.clone())),
         );
     }
     items
@@ -387,9 +385,7 @@ pub fn finder(ui: Ui) -> impl IntoElement {
         .pl(px(8.0))
         .pr(px(5.0))
         .bg(selected_bg())
-        .label(move || {
-            SharedString::from(ts("Show all calls again", "恢复显示全部调用"))
-        })
+        .label(move || SharedString::from(ts("Show all calls again", "恢复显示全部调用")))
         .child(
             note(move || {
                 let mut parts = Vec::new();
@@ -497,7 +493,11 @@ fn sift_menu(ui: Ui) -> Vec<MenuItem> {
             Some(tally.unsupported),
             Filter::NotEmulated,
         ),
-        filter(ts("Retried", "重试过"), Some(tally.retried), Filter::Retried),
+        filter(
+            ts("Retried", "重试过"),
+            Some(tally.retried),
+            Filter::Retried,
+        ),
         MenuItem::separator(),
         MenuItem::submenu(t("Service", "服务"), of_service),
         MenuItem::separator(),

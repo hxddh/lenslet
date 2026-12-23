@@ -648,8 +648,7 @@ impl Drop for Turn {
         self.session.give_up_rebuild();
         self.session.hold(false);
         crate::replay::set(&self.progress, None);
-        self.busy
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.busy.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

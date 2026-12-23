@@ -144,7 +144,18 @@ pub async fn make_in(emulator: &Emulator, fix: &Fix, region: &str) -> Result<Sen
     let request = fix.request(region).ok_or_else(failed)?;
     let mut sent = Sent::of(&request, crate::session::now_ms());
     sent.fix = Some(fix.resource(Some(region)));
-    let response = emulator.handle(request).await;
+    // A function or table still taking its last change (another fix, a
+    // moment ago) refuses the next one until it is done.
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let response = loop {
+        let response = emulator.handle(sent.request()).await;
+        let busy = String::from_utf8_lossy(response.body());
+        let busy = busy.contains("ResourceConflictException") || busy.contains("ResourceInUse");
+        if response.status().is_success() || !busy || tokio::time::Instant::now() > until {
+            break response;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     if response.status().is_success() {
         Ok(sent)
     } else {

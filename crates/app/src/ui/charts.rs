@@ -47,9 +47,7 @@ fn number(n: f64) -> String {
 }
 
 fn chart_view(chart: Chart) -> AnyElement {
-    let heading = note(label(name(&chart)))
-        .w(px(130.0))
-        .text_color(ink3());
+    let heading = note(label(name(&chart))).w(px(130.0)).text_color(ink3());
     let beside = view()
         .flex_row()
         .items_center()
@@ -227,12 +225,7 @@ fn chart_view(chart: Chart) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            note(label(&name))
-                                .w(px(150.0))
-                                .text_color(ink())
-                                .truncate(),
-                        )
+                        .child(note(label(&name)).w(px(150.0)).text_color(ink()).truncate())
                         .child(
                             view()
                                 .flex_row()
@@ -261,25 +254,26 @@ fn chart_view(chart: Chart) -> AnyElement {
                 0.0
             };
             let tint = if share >= 0.9 { orange() } else { bar() };
-            beside.child(
-                view()
-                    .flex_row()
-                    .w(px(WIDE))
-                    .h(px(8.0))
-                    .rounded(px(3.0))
-                    .overflow_hidden()
-                    .bg(sink())
-                    .child(view().flex_grow(share).bg(tint))
-                    .child(view().flex_grow(1.0 - share)),
-            )
-            .child(note(format!(
-                "{} / {} MB · {} {} MB",
-                number(used),
-                number(total),
-                ts("headroom", "余量"),
-                number((total - used).max(0.0))
-            )))
-            .into_element()
+            beside
+                .child(
+                    view()
+                        .flex_row()
+                        .w(px(WIDE))
+                        .h(px(8.0))
+                        .rounded(px(3.0))
+                        .overflow_hidden()
+                        .bg(sink())
+                        .child(view().flex_grow(share).bg(tint))
+                        .child(view().flex_grow(1.0 - share)),
+                )
+                .child(note(format!(
+                    "{} / {} MB · {} {} MB",
+                    number(used),
+                    number(total),
+                    ts("headroom", "余量"),
+                    number((total - used).max(0.0))
+                )))
+                .into_element()
         }
         Chart::Flow { parts, .. } => {
             let all: u64 = parts
@@ -305,7 +299,8 @@ fn chart_view(chart: Chart) -> AnyElement {
                 }
                 words.push(format!("{} {n}", label(name)));
             }
-            beside.child(strip)
+            beside
+                .child(strip)
                 .child(note(words.join(" · ")))
                 .into_element()
         }

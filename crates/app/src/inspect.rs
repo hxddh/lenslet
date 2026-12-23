@@ -205,20 +205,19 @@ pub async fn handle(
             )
         }
         "/_lenslet/v1/policy" => {
-            let accesses: Vec<lenslet_core::access::Access> =
-                if let Some(run) = selected_run {
-                    snap.calls
-                        .iter()
-                        .filter(|c| c.run == Some(run.id))
-                        .flat_map(|c| c.access.iter().cloned())
-                        .collect()
-                } else {
-                    session
-                        .permissions()
-                        .into_iter()
-                        .map(|p| p.access)
-                        .collect()
-                };
+            let accesses: Vec<lenslet_core::access::Access> = if let Some(run) = selected_run {
+                snap.calls
+                    .iter()
+                    .filter(|c| c.run == Some(run.id))
+                    .flat_map(|c| c.access.iter().cloned())
+                    .collect()
+            } else {
+                session
+                    .permissions()
+                    .into_iter()
+                    .map(|p| p.access)
+                    .collect()
+            };
             let policy_str = lenslet_core::policy::compile(&accesses);
             let body = Bytes::from(policy_str);
             Response::builder()
@@ -341,14 +340,23 @@ fn inspects(command: &str) -> bool {
     // `diagnosis && pytest` runs more than Lenslet.
     let more = ["&&", "||", ";"].iter().any(|sep| command.contains(sep));
     !more
-        && name.trim_end_matches(".exe").eq_ignore_ascii_case("lenslet")
-        && words.next().is_some_and(|w| {
-            SUBCOMMANDS.contains(&w) || w == "help" || w.starts_with('-')
-        })
+        && name
+            .trim_end_matches(".exe")
+            .eq_ignore_ascii_case("lenslet")
+        && words
+            .next()
+            .is_some_and(|w| SUBCOMMANDS.contains(&w) || w == "help" || w.starts_with('-'))
 }
 
 /// The command line's, which read a running session.
-const SUBCOMMANDS: &[&str] = &["status", "diagnosis", "calls", "call", "policy", "resources"];
+const SUBCOMMANDS: &[&str] = &[
+    "status",
+    "diagnosis",
+    "calls",
+    "call",
+    "policy",
+    "resources",
+];
 
 fn run_json(r: &Run) -> Value {
     json!({
@@ -788,11 +796,7 @@ fn exec_subcommand(cmd: &str, args: &[String]) -> i32 {
             })
             .collect::<String>()
     };
-    let (service, region, run) = (
-        service.map(encoded),
-        region.map(encoded),
-        run.map(encoded),
-    );
+    let (service, region, run) = (service.map(encoded), region.map(encoded), run.map(encoded));
     let path = match cmd {
         "status" => "/_lenslet/v1/status".to_string(),
         "diagnosis" => match run {
@@ -1103,7 +1107,8 @@ mod tests {
         let of = |param| resolve_run(&snap, Some(param)).map(|r| r.map(|r| r.id));
         assert_eq!(of("all"), Ok(None));
         assert_eq!(of("latest"), Ok(Some(id)));
-        assert_eq!(of(&id.to_string()), Ok(Some(id)));
+        let said = id.to_string();
+        assert_eq!(of(&said), Ok(Some(id)));
         assert!(of("99").unwrap_err().contains("no run #99"));
         assert!(of("lastest").unwrap_err().contains("'lastest'"));
     }

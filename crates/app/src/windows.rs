@@ -38,10 +38,7 @@ pub fn announce(base: &Path, window: &Window) -> std::io::Result<()> {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     crate::account::private_dir(&dir(base))?;
-    crate::account::write_private(
-        &dir(base).join(window.port.to_string()),
-        project.as_bytes(),
-    )
+    crate::account::write_private(&dir(base).join(window.port.to_string()), project.as_bytes())
 }
 
 /// The windows written down under `base`, closed ones among them.
@@ -74,8 +71,7 @@ pub fn ports(windows: &[Window], at: &Path) -> Vec<u16> {
     };
     let mut near: Vec<&Window> = windows.iter().collect();
     near.sort_by_key(|w| std::cmp::Reverse(depth(w)));
-    let (here, others): (Vec<&Window>, Vec<&Window>) =
-        near.into_iter().partition(|w| depth(w) > 0);
+    let (here, others): (Vec<&Window>, Vec<&Window>) = near.into_iter().partition(|w| depth(w) > 0);
     let mut ports: Vec<u16> = here.iter().map(|w| w.port).collect();
     for port in std::iter::once(crate::engine::DEFAULT_PORT).chain(others.iter().map(|w| w.port)) {
         if !ports.contains(&port) {

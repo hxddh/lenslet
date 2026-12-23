@@ -2263,7 +2263,7 @@ mod tests {
             "arn:aws:dynamodb:*:*:table/orders",
             "us-east-1"
         ));
-            // Denied in Ireland: a policy for there allows it, one for Virginia
+        // Denied in Ireland: a policy for there allows it, one for Virginia
         // does not.
         let need = "arn:aws:dynamodb:*:*:table/orders";
         let ireland = "arn:aws:dynamodb:eu-west-1:000000000000:table/orders";

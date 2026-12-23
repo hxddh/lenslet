@@ -81,7 +81,10 @@ mod tests {
         let here = ResourceId::new("dynamodb", None, "orders");
         let there = ResourceId::new("dynamodb", Some("ap-northeast-1"), "orders");
         assert_ne!(here, there);
-        assert_eq!(here, ResourceId::new("dynamodb", Some("us-east-1"), "orders"));
+        assert_eq!(
+            here,
+            ResourceId::new("dynamodb", Some("us-east-1"), "orders")
+        );
         assert_eq!(here.label(), "orders");
         assert_eq!(there.label(), "orders (ap-northeast-1)");
         // A bucket is the same one from any Region.

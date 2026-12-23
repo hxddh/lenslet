@@ -156,7 +156,10 @@ mod tests {
         assert_eq!(runs.p95_ms, 300.0);
         assert_eq!(runs.memory, Some((42, 128)));
         // Another function's page knows none of it.
-        assert_eq!(of(&calls, &[], &ResourceId::new("lambda", None, "other")).calls, 0);
+        assert_eq!(
+            of(&calls, &[], &ResourceId::new("lambda", None, "other")).calls,
+            0
+        );
     }
 
     #[test]
@@ -176,12 +179,20 @@ mod tests {
                 queue("jobs", None, &[]),
             ],
         }];
-        let orders = of(&[], &resources, &ResourceId::new("sqs", None, "orders")).queue.unwrap();
+        let orders = of(&[], &resources, &ResourceId::new("sqs", None, "orders"))
+            .queue
+            .unwrap();
         assert_eq!(orders.redrive.as_deref(), Some("orders-dlq"));
         assert_eq!(orders.consumers, vec!["worker".to_string()]);
-        let dlq = of(&[], &resources, &ResourceId::new("sqs", None, "orders-dlq")).queue.unwrap();
+        let dlq = of(&[], &resources, &ResourceId::new("sqs", None, "orders-dlq"))
+            .queue
+            .unwrap();
         assert_eq!(dlq.dead_letter_of, vec!["orders".to_string()]);
         // Wired to nothing: nothing to say.
-        assert!(of(&[], &resources, &ResourceId::new("sqs", None, "jobs")).queue.is_none());
+        assert!(
+            of(&[], &resources, &ResourceId::new("sqs", None, "jobs"))
+                .queue
+                .is_none()
+        );
     }
 }

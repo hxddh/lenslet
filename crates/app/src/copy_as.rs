@@ -782,7 +782,10 @@ mod tests {
             ),
             "{py}"
         );
-        assert!(py.contains(r#""Data": base64.b64decode("aGVsbG8="),"#), "{py}");
+        assert!(
+            py.contains(r#""Data": base64.b64decode("aGVsbG8="),"#),
+            "{py}"
+        );
         assert!(py.contains(r#""PartitionKey": "Data""#), "{py}");
         // DynamoDB's binary attributes, and nothing named like one.
         let item = json_call(
@@ -796,9 +799,7 @@ mod tests {
         assert_eq!(aws_cli(&here).unwrap(), "aws dynamodb put-item");
         // curl waits for a body when told `-X HEAD`.
         let head = rest_call("s3", "HeadObject", "HEAD", "/shop/a.txt", "");
-        assert!(
-            curl(&head, "http://127.0.0.1:4510").starts_with("curl -sS --head 'http://"),
-        );
+        assert!(curl(&head, "http://127.0.0.1:4510").starts_with("curl -sS --head 'http://"),);
     }
 
     fn rest_call(service: &str, operation: &str, method: &str, path: &str, body: &str) -> Call {

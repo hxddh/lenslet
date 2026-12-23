@@ -122,7 +122,6 @@ impl Replay {
             patience: None,
         })
     }
-
 }
 
 pub(crate) fn set(progress: &Progress, to: Option<(usize, usize)>) {
@@ -167,7 +166,8 @@ impl Issued {
             let new = self.new.get(text.get(at..at + len)?)?;
             let word = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
             let inside = word(at.checked_sub(1).map(|i| &bytes[i])) || word(bytes.get(at + len));
-            ((short || len >= SHORT_ID) && (len >= WORD_ID || !inside)).then_some((len, new.as_str()))
+            ((short || len >= SHORT_ID) && (len >= WORD_ID || !inside))
+                .then_some((len, new.as_str()))
         })
     }
 
@@ -250,15 +250,14 @@ impl Issued {
     /// (a receipt handle's `+`, `/` and `=` travel as `%2B`, `%2F`, `%3D`).
     fn uri(&self, uri: &http::Uri, short: bool) -> Option<http::Uri> {
         let mut changed = false;
-        let mut swap = |part: &str| match self
-            .swap(&lenslet_core::wire::percent_decode_path(part), short)
-        {
-            Some(new) => {
-                changed = true;
-                encode(&new)
-            }
-            None => part.to_string(),
-        };
+        let mut swap =
+            |part: &str| match self.swap(&lenslet_core::wire::percent_decode_path(part), short) {
+                Some(new) => {
+                    changed = true;
+                    encode(&new)
+                }
+                None => part.to_string(),
+            };
         let path: Vec<String> = uri.path().split('/').map(&mut swap).collect();
         let mut local = path.join("/");
         if let Some(query) = uri.query() {
@@ -305,7 +304,8 @@ impl Issued {
                 .split('&')
                 .map(|pair| {
                     let swapped = pair.split_once('=').and_then(|(key, value)| {
-                        let new = self.swap(&lenslet_core::wire::percent_decode_query(value), short)?;
+                        let new =
+                            self.swap(&lenslet_core::wire::percent_decode_query(value), short)?;
                         Some(format!("{key}={}", encode(&new)))
                     });
                     changed |= swapped.is_some();
@@ -491,8 +491,12 @@ pub fn issued_ids(operation: &str, request: &[u8], response: &[u8]) -> Vec<Strin
 /// v2's own first; `None` for an operation that makes nothing with an id.
 fn minted_by_gateway(operation: &str) -> Option<&'static [&'static str]> {
     Some(match operation {
-        "CreateRestApi" | "ImportRestApi" | "CreateResource" | "CreateUsagePlan"
-        | "CreateApiKey" | "CreateRequestValidator" => &["id"],
+        "CreateRestApi"
+        | "ImportRestApi"
+        | "CreateResource"
+        | "CreateUsagePlan"
+        | "CreateApiKey"
+        | "CreateRequestValidator" => &["id"],
         "CreateDeployment" => &["deploymentId", "id"],
         "CreateAuthorizer" => &["authorizerId", "id"],
         "CreateVpcLink" => &["vpcLinkId", "id"],
@@ -881,24 +885,24 @@ mod tests {
 
     #[test]
     fn follows_made_up_ids_into_headers_and_bucket_configuration() {
-        let issued = issued_as(&[("key-old", "key-new")]);
+        let issued = issued_as(&[("0f5a3369-old", "9b1c77d2-new")]);
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "x-amz-server-side-encryption-aws-kms-key-id",
-            "arn:aws:kms:us-east-1:000000000000:key/key-old"
+            "arn:aws:kms:us-east-1:000000000000:key/0f5a3369-old"
                 .parse()
                 .unwrap(),
         );
-        headers.insert("authorization", "Credential=key-old".parse().unwrap());
+        headers.insert("authorization", "Credential=0f5a3369-old".parse().unwrap());
         let swapped = issued.headers(&headers, false).unwrap();
         assert!(
             swapped["x-amz-server-side-encryption-aws-kms-key-id"]
                 .to_str()
                 .unwrap()
-                .ends_with("key/key-new")
+                .ends_with("key/9b1c77d2-new")
         );
         // The signature's own are not touched.
-        assert_eq!(swapped["authorization"], "Credential=key-old");
+        assert_eq!(swapped["authorization"], "Credential=0f5a3369-old");
         assert!(bucket_configuration(&"/assets?encryption".parse().unwrap()));
         assert!(!bucket_configuration(
             &"/k?partNumber=1&uploadId=x".parse().unwrap()

@@ -226,7 +226,7 @@ fn opens_a_resource_and_counts_what_it_holds() {
     // Each call knows what sent it.
     let call = engine.snapshot().calls.last().cloned().unwrap();
     assert_eq!(call.operation, "SendMessage");
-    assert!(call.touches("sqs", "jobs"));
+    assert!(call.touches(&lenslet::session::ResourceId::new("sqs", None, "jobs")));
 }
 
 #[test]
@@ -392,8 +392,7 @@ fn what_is_written_while_the_account_is_built_again_is_kept() {
         done.join().unwrap().expect(what);
         assert!(told.len() > 10, "{what}: only {} meanwhile", told.len());
         for name in &told {
-            let (status, body) =
-                sqs(port, "GetQueueUrl", &format!(r#"{{"QueueName":"{name}"}}"#));
+            let (status, body) = sqs(port, "GetQueueUrl", &format!(r#"{{"QueueName":"{name}"}}"#));
             assert_eq!(status, 200, "{what} lost {name} of {}: {body}", told.len());
         }
         // It is in the account's history too.
@@ -497,7 +496,12 @@ fn a_rest_api_survives_a_rewind_and_another() {
             .or_else(|| apis["items"][0]["id"].as_str())
             .unwrap_or_else(|| panic!("{apis}"))
             .to_string();
-        api("GET", &format!("/restapis/{id}/resources?embed=methods"), "").to_string()
+        api(
+            "GET",
+            &format!("/restapis/{id}/resources?embed=methods"),
+            "",
+        )
+        .to_string()
     };
     assert!(served().contains("GET"));
     for again in ["once", "twice"] {
@@ -505,7 +509,10 @@ fn a_rest_api_survives_a_rewind_and_another() {
         let replayed = runtime_block(engine.rewind(later)).expect("rewind");
         assert_eq!((replayed.sent, replayed.failed), (3, 0), "{again}");
         let served = served();
-        assert!(served.contains("orders") && served.contains("GET"), "{served}");
+        assert!(
+            served.contains("orders") && served.contains("GET"),
+            "{served}"
+        );
     }
 }
 

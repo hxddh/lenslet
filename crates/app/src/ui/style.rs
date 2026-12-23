@@ -37,7 +37,7 @@ pub fn ink2() -> AdaptiveColor {
     AdaptiveColor::rgb(0x5c5c68, 0xa5a5b2)
 }
 pub fn ink3() -> AdaptiveColor {
-    AdaptiveColor::rgb(0x6a6a76, 0x8b8b99)
+    AdaptiveColor::rgb(0x6a6a76, 0x9191a0)
 }
 
 /// What you can do: links, the one main button, the selection.
@@ -50,7 +50,7 @@ fn accent_fill() -> AdaptiveColor {
 }
 /// What AWS did because of your code.
 pub fn aws() -> AdaptiveColor {
-    AdaptiveColor::rgb(0x0a7f99, 0x4cc9e0)
+    AdaptiveColor::rgb(0x08748c, 0x4cc9e0)
 }
 pub fn red() -> AdaptiveColor {
     AdaptiveColor::rgb(0xc4283a, 0xff7a85)
@@ -154,9 +154,7 @@ pub fn words(content: impl IntoReactive<SharedString>) -> Text {
 }
 /// What explains it, 12.
 pub fn note(content: impl IntoReactive<SharedString>) -> Text {
-    sized(content, 12.0, 17.0)
-        .text_color(ink2())
-        .tabular_nums()
+    sized(content, 12.0, 17.0).text_color(ink2()).tabular_nums()
 }
 /// Names and code, 12.
 pub fn mono(content: impl IntoReactive<SharedString>) -> Text {
@@ -257,7 +255,11 @@ fn json_parts(pretty: &str) -> Vec<(&str, Json)> {
 // -- Icons -------------------------------------------------------------------------
 
 /// A line icon in the color `color` says.
-pub fn icon_in(name: Icon, size: f32, color: impl Fn() -> AdaptiveColor + 'static) -> impl IntoElement {
+pub fn icon_in(
+    name: Icon,
+    size: f32,
+    color: impl Fn() -> AdaptiveColor + 'static,
+) -> impl IntoElement {
     icon_of(move || name, size, color)
 }
 
@@ -383,10 +385,10 @@ impl Icon {
             }
             Icon::Search => "<circle cx='9' cy='9' r='5'/><path d='m13 13 3.800 3.800'/>",
             Icon::Filter => "<path d='M3.500 6h13M6 10h8M8.500 14h3'/>",
-            Icon::More => {
-                "<path d='M4.500 10h.01M10 10h.01M15.500 10h.01' stroke-width='2.400'/>"
+            Icon::More => "<path d='M4.500 10h.01M10 10h.01M15.500 10h.01' stroke-width='2.400'/>",
+            Icon::Rewind => {
+                "<path d='M7 4.500 3.500 8 7 11.500'/><path d='M3.500 8H12a4.250 4.250 0 0 1 0 8.500H8'/>"
             }
-            Icon::Rewind => "<path d='M7 4.500 3.500 8 7 11.500'/><path d='M3.500 8H12a4.250 4.250 0 0 1 0 8.500H8'/>",
             Icon::Calls => "<path d='M3.500 5.500H10M6.500 10h10M10 14.500h4.500'/>",
             Icon::Bucket => {
                 "<path d='M3 5h14l-1.500 10.500a1.500 1.500 0 0 1-1.500 1.300H6a1.500 1.500 0 0 1-1.500-1.300z'/><path d='M6.500 9.500h7'/>"
@@ -404,7 +406,9 @@ impl Icon {
             Icon::Logs => {
                 "<path d='M5 3h6.500L15.500 7v10H5z'/><path d='M11.500 3v4h4M7.800 10.500h5M7.800 13.500h3'/>"
             }
-            Icon::Metric => "<path d='M3.500 3.500v13h13'/><path d='m6.500 12 3-4 2.500 2.500 4-5'/>",
+            Icon::Metric => {
+                "<path d='M3.500 3.500v13h13'/><path d='m6.500 12 3-4 2.500 2.500 4-5'/>"
+            }
             Icon::Key => {
                 "<circle cx='7' cy='13' r='3.500'/><path d='m9.600 10.400 6.900-6.900M13.500 6.500l2 2'/>"
             }
@@ -428,13 +432,13 @@ impl Icon {
             Icon::People => {
                 "<circle cx='7.500' cy='7.500' r='2.700'/><path d='M2.500 16.500c.5-2.900 2.500-4.200 5-4.200s4.500 1.300 5 4.200M12.500 5a2.700 2.700 0 0 1 0 5M14.500 12.600c1.600.6 2.700 1.900 3 3.900'/>"
             }
-            Icon::Gateway => {
-                "<path d='M7 4.500 3 10l4 5.500M13 4.500l4 5.500-4 5.500'/>"
-            }
+            Icon::Gateway => "<path d='M7 4.500 3 10l4 5.500M13 4.500l4 5.500-4 5.500'/>",
             Icon::Mail => {
                 "<rect x='3' y='4.500' width='14' height='11' rx='2'/><path d='m3.500 6 6.500 5 6.500-5'/>"
             }
-            Icon::Warning => "<path d='M10 3.500 2.800 16.500h14.400z'/><path d='M10 8.500v3.500M10 14.300v.1'/>",
+            Icon::Warning => {
+                "<path d='M10 3.500 2.800 16.500h14.400z'/><path d='M10 8.500v3.500M10 14.300v.1'/>"
+            }
             Icon::Folder => {
                 "<path d='M3 6a1.500 1.500 0 0 1 1.500-1.500H8l1.700 2h5.800A1.500 1.500 0 0 1 17 8v6.500a1.500 1.500 0 0 1-1.500 1.500h-11A1.500 1.500 0 0 1 3 14.500z'/>"
             }

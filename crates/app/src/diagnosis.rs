@@ -342,9 +342,7 @@ fn missing(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) 
     if let Some((bucket, key)) = object_of(call)
         && (code == "NoSuchKey" || (code != "NoSuchBucket" && holds(&bucket)))
     {
-        let same = |c: &&Arc<Call>| {
-            object_of(c).is_some_and(|(b, k)| b == bucket && k == key)
-        };
+        let same = |c: &&Arc<Call>| object_of(c).is_some_and(|(b, k)| b == bucket && k == key);
         let deletes = |c: &&Arc<Call>| {
             (c.operation == "DeleteObject" && same(c))
                 || (c.operation == "DeleteObjects"
@@ -696,7 +694,10 @@ mod tests {
             ("param/shop/db/url", Some("/shop/db/url")),
             ("param/flag", Some("flag")),
             ("secret/shop/db", Some("shop/db")),
-            ("/aws/lambda/resize · 2026/01/01", Some("/aws/lambda/resize")),
+            (
+                "/aws/lambda/resize · 2026/01/01",
+                Some("/aws/lambda/resize"),
+            ),
             ("role/service/worker", Some("service/worker")),
             ("tables: carts, orders", None),
             ("tables: carts, orders · tx 2 items", None),
@@ -742,7 +743,10 @@ mod tests {
             "x-amzn-ErrorType".into(),
             "MissingAuthenticationTokenException".into(),
         )];
-        assert_eq!(cause(&get, &[], &[], &[]), Cause::ApiGateway { status: 403 });
+        assert_eq!(
+            cause(&get, &[], &[], &[]),
+            Cause::ApiGateway { status: 403 }
+        );
     }
 
     #[test]
