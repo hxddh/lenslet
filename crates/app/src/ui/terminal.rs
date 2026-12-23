@@ -170,53 +170,27 @@ pub fn panel(ui: Ui) -> impl IntoElement {
     let header = view()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
-        .h(px(30.0))
-        .px(px(10.0))
-        .bg(chrome_bg())
-        .child(icon(Icon::Terminal, 14.0))
+        .gap(px(2.0))
+        .h(px(36.0))
+        .pl(px(8.0))
+        .pr(px(6.0))
         .child(
-            text(move || ts("Terminal", "终端"))
-                .text_size(small())
-                .font_weight(FontWeight::SEMIBOLD)
-                .pl(px(4.0)),
-        )
-        .child(
-            nsh_base::button()
-                .on_press(choose_folder)
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(6.0))
-                .h(px(22.0))
-                .rounded(radius())
-                .hover(|s| s.bg(hover_bg()))
-                .child(icon(Icon::Folder, 13.0))
+            view()
+                .tooltip(tip(|| ts("Work in another folder", "换一个文件夹")))
                 .child(
-                    text(move || folder.with(|f| tilde(f)))
-                        .text_size(small())
-                        .font_family(MONO)
-                        .text_color(secondary_text()),
+                    pressable(choose_folder)
+                        .gap(px(7.0))
+                        .px(px(8.0))
+                        .h(px(26.0))
+                        .child(icon_in(Icon::Folder, 15.0, ink3))
+                        .child(mono(move || folder.with(|f| tilde(f))).text_color(ink2())),
                 ),
         )
-        .child(
-            text(move || {
-                format!(
-                    "AWS_ENDPOINT_URL={}{}",
-                    engine().endpoint(),
-                    if exited.get() {
-                        format!(" · {}", t("exited", "已退出"))
-                    } else {
-                        String::new()
-                    }
-                )
-            })
-            .text_size(small())
-            .font_family(MONO)
-            .text_color(tertiary_text())
-            .flex_1()
-            .truncate(),
-        )
+        .child(when(
+            move || exited.get(),
+            || note(|| ts("exited", "已退出")).text_color(orange()),
+        ))
+        .child(view().flex_1())
         .child(tool_button(
             Icon::Restart,
             move || ts("Restart Shell", "重启 shell"),
@@ -238,10 +212,8 @@ pub fn panel(ui: Ui) -> impl IntoElement {
 
     let on_data = Rc::new(on_data);
     let on_resize = Rc::new(on_resize);
-    view()
+    card()
         .flex_1()
-        .bg(AdaptiveColor::rgb(0xffffff, 0x1a1a1a))
-        .child(hairline())
         .child(header)
         // Hidden, the view goes (laid out at no size, it would lose its lines);
         // shown again, a new one shows what the shell printed meanwhile.
@@ -283,13 +255,13 @@ pub fn panel(ui: Ui) -> impl IntoElement {
                     .component_ref(&term)
                     .font_family(SharedString::from(MONO))
                     .text_size(px(12.5))
-                    .line_height(px(17.0))
+                    .line_height(px(18.0))
                     .scrollback(10_000u32)
                     .on_data(move |d: &SharedString| on_data(d))
                     .on_resize(on_resize)
                     .flex_1()
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .px(px(16.0))
+                    .pb(px(10.0))
             },
         ))
 }

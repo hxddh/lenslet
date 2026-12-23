@@ -1,13 +1,17 @@
-//! The sidebar, full height as each platform draws one: the endpoint at the
-//! top (where the window's controls sit), the session's views, then every
-//! resource the local account holds, grouped by service, each with its count.
+//! The rail, on the window's own ground: the runs, then every resource the
+//! local account holds, each with its count, and at the bottom the account
+//! itself.
 
 use std::collections::HashMap;
 
-use nsh_core::{element::desktop::title_bar, prelude::*};
+use nsh_core::{
+    element::desktop::{MenuItem, popup_menu_at},
+    platform::Os,
+    prelude::*,
+};
 
-use super::{Page, Ui, bar_height, engine, style::*, t, ts};
-use crate::session::{Group, Resource, Run, now_ms};
+use super::{BAR, Page, Ui, engine, run::took, style::*, t, time_label, ts};
+use crate::session::{Resource, Run, now_ms};
 
 /// A resource that just appeared stays marked this long.
 const NEW_FOR_MS: u64 = 4000;
@@ -40,7 +44,10 @@ pub fn service_title(service: &str) -> String {
     .to_string()
 }
 
-fn count_label(service: &str, n: u64) -> String {
+/// Past this many resources, each service has a heading.
+const FLAT: usize = 12;
+
+pub fn count_label(service: &str, n: u64) -> String {
     let (one, many, zh) = match service {
         "s3" => ("object", "objects", "个对象"),
         "dynamodb" => ("item", "items", "项"),
@@ -59,182 +66,87 @@ fn count_label(service: &str, n: u64) -> String {
 }
 
 pub fn sidebar(ui: Ui) -> impl IntoElement {
-    // When each resource was first seen, to mark the new ones.
-    let first_seen = signal(HashMap::<String, u64>::new());
-    let now = signal(now_ms());
-    let inventory = computed(move || {
-        ui.snap
-            .with(|s| std::sync::Arc::as_ptr(&s.resources) as usize)
-    });
-    effect(move || {
-        let _ = inventory.get();
-        let groups = ui.snap.with_untracked(|s| s.resources.clone());
-        let t = now_ms();
-        first_seen.update(|seen| {
-            let mut present = std::collections::HashSet::new();
-            for g in groups.iter() {
-                for r in &g.items {
-                    let key = format!("{}/{}", g.service, r.name);
-                    seen.entry(key.clone()).or_insert(t);
-                    present.insert(key);
-                }
-            }
-            seen.retain(|k, _| present.contains(k));
-        });
-    });
-    set_interval(std::time::Duration::from_millis(1000), move || {
-        let t = now_ms();
-        if first_seen.with_untracked(|s| {
-            s.values()
-                .any(|&at| t.saturating_sub(at) < NEW_FOR_MS + 1000)
-        }) {
-            now.set(t);
-        }
-    });
-    // Resources that existed before the window opened are not new.
-    let opened = now_ms();
-
+    // macOS's window controls sit at the top; elsewhere the app's name does.
     let header = view()
-        .h(bar_height())
-        .pl(move || title_bar().left.max(px(12.0)))
-        .pr(px(8.0))
+        .h(px(BAR + 4.0))
+        .px(px(18.0))
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(9.0))
         .window_drag(true)
-        // macOS's window controls sit here; elsewhere the app's name does.
         .child(when(
-            move || os() != nsh_core::platform::Os::MacOs,
+            move || os() != Os::MacOs,
             move || {
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(7.0))
-                    .pl(px(6.0))
-                    .child(mark(16.0))
-                    .child(text("Lenslet").font_weight(FontWeight::SEMIBOLD))
+                    .gap(px(9.0))
+                    .child(mark(22.0))
+                    .child(
+                        words("Lenslet")
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
             },
-        ))
-        .child(view().flex_1())
-        .child(tool_button(
-            Icon::Sidebar,
-            move || {
-                format!(
-                    "{} ({})",
-                    t("Hide Sidebar", "隐藏侧栏"),
-                    key_label(&super::sidebar_key())
-                )
-            },
-            || false,
-            move || ui.sidebar.set(false),
         ));
+    view()
+        .flex_1()
+        .child(header)
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .px(px(10.0))
+                    .pb(px(14.0))
+                    .child(runs(ui))
+                    .child(resources(ui)),
+            ),
+        )
+        .child(account(ui))
+}
 
-    let endpoint = nsh_base::button()
-        .on_press(move || ui.copy_env())
-        .on_context_menu(move |e: &ContextMenuEvent| {
-            drop(nsh_core::element::desktop::popup_menu_at(
-                vec![
-                    nsh_core::element::desktop::MenuItem::new(t(
-                        "Copy Environment",
-                        "复制环境变量",
-                    ))
-                    .on_select(move || ui.copy_env()),
-                    nsh_core::element::desktop::MenuItem::new(t(
-                        "Copy Endpoint URL",
-                        "复制端点地址",
-                    ))
-                    .on_select(move || {
-                        ui.copy(engine().endpoint(), "Copied the endpoint", "已复制端点")
-                    }),
-                ],
-                e.page_position,
-            ))
-        })
-        .mx(px(10.0))
-        .mb(px(6.0))
+fn title(words: fn() -> String) -> impl IntoElement {
+    section(words).px(px(8.0)).pb(px(5.0))
+}
+
+/// A row that opens `page`: raised while it is the one on show.
+fn row(ui: Ui, page: Page, high: f32) -> View {
+    let (target, me) = (page.clone(), page);
+    let on = computed(move || ui.page.with(|p| *p == me));
+    view()
+        .role(AccessibilityRole::Button)
+        .on_press(move || ui.open(target.clone()))
+        .flex_row()
+        .items_center()
+        .gap(px(9.0))
         .px(px(8.0))
-        .py(px(6.0))
-        .gap(px(2.0))
-        .rounded(px(8.0))
-        .hover(|s| s.bg(hover_bg()))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(view().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(green()))
-                .child(text(move || ts("Local AWS", "本地 AWS")).font_weight(FontWeight::SEMIBOLD)),
-        )
-        .child(
-            text(move || {
-                engine()
-                    .endpoint()
-                    .trim_start_matches("http://")
-                    .to_string()
-            })
-            .font_family(MONO)
-            .text_size(small())
-            .text_color(secondary_text()),
-        )
-        .child(when(super::kept_elsewhere, move || {
-            text(move || {
-                ts(
-                    "Not auto-saved (another window)",
-                    "不自动保留（已有其他窗口）",
-                )
-            })
-            .text_size(px(10.5))
-            .text_color(tertiary_text())
-            .truncate()
-        }));
+        .h(px(high))
+        .rounded(radius())
+        .border_1()
+        .border_color(move || if on.get() { line() } else { clear() })
+        .bg(move || if on.get() { raised() } else { clear() })
+        .transition_colors()
+        .duration(quick())
+        .ease_out()
+        .hover(move |s| if on.get_untracked() { s } else { s.bg(hover_bg()) })
+}
 
-    // Each run's calls and failures, as the session counts them.
-    let tallies = computed(move || {
-        ui.snap.with(|s| {
-            RunTallies(
-                s.stats
-                    .runs
-                    .iter()
-                    .map(|(run, t)| (*run, (t.calls, t.failed)))
-                    .collect(),
-            )
-        })
-    });
-    let all = row(
-        ui,
-        Icon::Calls,
-        Box::new(|| ts("All Activity", "全部活动")),
-        Box::new(move || {
-            let failed = ui.snap.with(|s| s.stats.all.failed);
-            if failed > 0 {
-                failed.to_string()
-            } else {
-                ui.snap.with(|s| s.calls.len()).to_string()
-            }
-        }),
-        Box::new(move || {
-            if ui.snap.with(|s| s.stats.all.failed > 0) {
-                red()
-            } else {
-                secondary_text()
-            }
-        }),
-        Page::Activity,
-    );
-    // The longest of the runs listed: each run's bar is its share of it.
-    let longest = computed(move || {
-        ui.snap.with(|s| {
-            s.runs
-                .iter()
-                .rev()
-                .take(50)
-                .filter_map(|r| Some(r.ended_ms?.saturating_sub(r.started_ms)))
-                .max()
-                .unwrap_or(0)
-                .max(1)
-        })
-    });
-    let runs = each(
+/// The fill of the row on show: a pane's own, so it reads as the tab of it.
+fn raised() -> AdaptiveColor {
+    AdaptiveColor::rgb(0xffffff, 0x26262e)
+}
+
+// -- Runs ----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Running,
+    Passed,
+    Failed,
+}
+
+fn runs(ui: Ui) -> impl IntoElement {
+    let failed_of = move |id: u64| ui.snap.with(|s| s.stats.of_run(Some(id)).failed);
+    let list = each(
         move || {
             ui.snap
                 .with(|s| s.runs.iter().rev().take(50).cloned().collect::<Vec<Run>>())
@@ -242,351 +154,309 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
         |r: &Run| r.id,
         move |run, _| {
             let id = run.get_untracked().id;
-            let page = Page::Run(id);
-            let target = page.clone();
-            let selected = move || ui.page.get() == page;
-            let state = move || {
+            let failed = computed(move || failed_of(id));
+            let state = computed(move || match run.get().exit {
+                None => State::Running,
+                Some(0) if failed.get() == 0 => State::Passed,
+                _ => State::Failed,
+            });
+            let facts = move || {
                 let r = run.get();
-                let failed = tallies.with(|t| t.0.get(&id).map_or(0, |e| e.1));
-                match r.exit {
-                    None => RunState::Running,
-                    Some(0) if failed == 0 => RunState::Passed,
-                    _ => RunState::Failed,
+                let at = time_label(r.started_ms);
+                let mut line = match r.ended_ms {
+                    Some(end) => format!("{at} · {}", took(end.saturating_sub(r.started_ms))),
+                    None => format!("{at} · {}", t("running", "运行中")),
+                };
+                match (failed.get(), super::lang().get()) {
+                    (0, _) => {}
+                    (n, super::Lang::Zh) => line.push_str(&format!(" · {n} 次失败")),
+                    (n, super::Lang::En) => line.push_str(&format!(" · {n} failed")),
                 }
+                line
             };
-            let menu_target = Page::Run(id);
-            nsh_base::button()
-                .on_press(move || ui.page.set(target.clone()))
+            row(ui, Page::Run(id), 46.0)
                 .on_context_menu(move |e: &ContextMenuEvent| {
-                    ui.page.set(menu_target.clone());
-                    let finished = {
-                        let r = run.get_untracked();
-                        r.ended_ms.is_some() && !r.undone
-                    };
-                    let command = run.get_untracked().command;
-                    drop(nsh_core::element::desktop::popup_menu_at(
-                        vec![
-                            nsh_core::element::desktop::MenuItem::new(t("Run Again", "再运行一次"))
-                                .on_select(move || {
-                                    ui.terminal.set(true);
-                                    ui.run.set(Some(command.clone()));
-                                }),
-                            nsh_core::element::desktop::MenuItem::new(t(
-                                "Rewind to Before This Run…",
-                                "回到这次运行之前…",
-                            ))
-                            .disabled(!finished)
-                            .on_select(move || ui.rewind(id, false)),
-                            nsh_core::element::desktop::MenuItem::new(t(
-                                "Rewind and Run Again…",
-                                "回到之前并再运行一次…",
-                            ))
-                            .disabled(!finished)
-                            .on_select(move || ui.rewind(id, true)),
-                        ],
+                    ui.open(Page::Run(id));
+                    drop(popup_menu_at(
+                        super::run::run_menu(ui, id),
                         e.page_position,
-                    ))
+                    ));
                 })
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(8.0))
-                .h(px(26.0))
-                .rounded(radius())
-                .bg(move || {
-                    if selected() {
-                        selected_bg()
-                    } else {
-                        AdaptiveColor::rgb(0, 0).opacity(0.0)
-                    }
-                })
-                .hover(|s| s.bg(hover_bg()))
-                .child(dynamic(move || match state() {
-                    RunState::Running => view()
-                        .w(px(14.0))
-                        .items_center()
-                        .child(view().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(accent()))
-                        .into_element(),
-                    RunState::Passed => icon_colored(Icon::Check, 14.0, green()).into_element(),
-                    RunState::Failed => icon_colored(Icon::Close, 14.0, red()).into_element(),
-                }))
-                .child(
-                    text(move || run.get().command.trim_start().to_string())
-                        .flex_1()
-                        .font_family(MONO)
-                        .text_size(small())
-                        .truncate()
-                        // What it did was undone (a rewind, a new account).
-                        .text_color(move || {
-                            if run.get().undone {
-                                tertiary_text()
-                            } else {
-                                label_text()
-                            }
-                        }),
-                )
-                // How long it took, beside the others: a run gone slow
-                // stands out without reading a number. Its color is how it
-                // ended.
+                .child(pip(state))
                 .child(
                     view()
-                        .flex_row()
-                        .w(px(28.0))
-                        .h(px(4.0))
-                        .rounded(px(2.0))
-                        .overflow_hidden()
-                        .bg(fill_bg())
+                        .flex_1()
                         .child(
-                            view()
-                                .flex_grow(move || {
-                                    let r = run.get();
-                                    r.ended_ms.map_or(0.0, |e| {
-                                        (e.saturating_sub(r.started_ms) as f32
-                                            / longest.get() as f32)
-                                            .clamp(0.06, 1.0)
-                                    })
-                                })
-                                .h(px(4.0))
-                                .bg(move || match state() {
-                                    RunState::Running => accent(),
-                                    RunState::Passed => green(),
-                                    RunState::Failed => red(),
-                                }),
+                            mono(move || run.get().command.trim().to_string())
+                                .truncate()
+                                // What it did was undone (a rewind, a new account).
+                                .text_color(move || if run.get().undone { ink3() } else { ink() }),
                         )
-                        .child(view().flex_grow(move || {
-                            let r = run.get();
-                            r.ended_ms.map_or(1.0, |e| {
-                                1.0 - (e.saturating_sub(r.started_ms) as f32 / longest.get() as f32)
-                                    .clamp(0.06, 1.0)
-                            })
-                        })),
+                        .child(note(facts).text_color(ink3()).truncate()),
                 )
-                .child(badge(
-                    move || {
-                        tallies
-                            .with(|t| t.0.get(&id).map_or(0, |e| e.0))
-                            .to_string()
-                    },
-                    || tertiary_text(),
-                ))
         },
     );
-    let no_runs = when(
+    let none = when(
         move || ui.snap.with(|s| s.runs.is_empty()),
         move || {
-            text(move || {
+            note(|| {
                 ts(
-                    "Commands you run in the terminal appear here.",
-                    "在终端里运行的命令会显示在这里。",
+                    "Commands you run in the terminal are kept here.",
+                    "在终端里运行的命令会记在这里。",
                 )
             })
+            .text_color(ink3())
             .px(px(8.0))
-            .pt(px(2.0))
-            .text_size(small())
-            .text_color(tertiary_text())
+            .py(px(4.0))
         },
     );
-    let nav = view()
-        .px(px(10.0))
-        .gap(px(1.0))
-        .child(
-            view()
-                .px(px(8.0))
-                .pb(px(3.0))
-                .child(section(|| ts("Runs", "运行"))),
-        )
-        .child(all)
-        .child(no_runs)
-        .child(runs);
-
-    let groups = each(
-        move || {
-            ui.snap
-                .with(|s| s.resources.iter().cloned().collect::<Vec<Group>>())
-        },
-        |g: &Group| g.service,
-        move |group, _| {
-            let g = group.get_untracked();
-            let service = g.service;
-            view()
-                .gap(px(1.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .px(px(8.0))
-                        .pt(px(10.0))
-                        .pb(px(3.0))
-                        .child(section(move || service_title(service)))
-                        .child(view().flex_1())
-                        .child(
-                            text(move || group.get().items.len().to_string())
-                                .text_size(small())
-                                .text_color(tertiary_text()),
-                        ),
-                )
-                .child(each(
-                    move || group.get().items,
-                    |r: &Resource| r.name.clone(),
-                    move |resource, _| {
-                        let r = resource.get_untracked();
-                        let name = r.name.clone();
-                        let key = format!("{service}/{name}");
-                        let is_new = move || {
-                            let t = now.get();
-                            first_seen.with(|s| {
-                                s.get(&key).is_some_and(|&at| {
-                                    at > opened && t.saturating_sub(at) < NEW_FOR_MS
-                                })
-                            })
-                        };
-                        let name_for_label = name.clone();
-                        resource_row(
-                            ui,
-                            service,
-                            name.clone(),
-                            Box::new(move || name_for_label.clone()),
-                            Box::new(move || {
-                                resource
-                                    .get()
-                                    .count
-                                    .map(|n| count_label(service, n))
-                                    .unwrap_or_default()
-                            }),
-                            Box::new(is_new),
-                        )
-                    },
-                ))
-        },
-    );
-
-    let empty_resources = when(
-        move || ui.snap.with(|s| s.resources.is_empty()),
-        move || {
-            text(move || {
-                ts(
-                    "Nothing yet. What your code creates appears here.",
-                    "还没有资源。代码创建的资源会显示在这里。",
-                )
-            })
-            .px(px(18.0))
-            .pt(px(4.0))
-            .text_size(small())
-            .text_color(tertiary_text())
-        },
-    );
-
     view()
-        .flex_1()
-        .bg(sidebar_bg())
-        .child(header)
-        .child(endpoint)
+        .gap(px(1.0))
+        .child(title(|| ts("Runs", "运行")))
         .child(
-            scroll().flex_1().child(
-                view().pb(px(16.0)).child(nav).child(
-                    view()
-                        .px(px(10.0))
-                        .child(
-                            view()
-                                .px(px(8.0))
-                                .pt(px(14.0))
-                                .child(section(|| ts("Resources", "资源"))),
-                        )
-                        .child(empty_resources)
-                        .child(groups),
+            row(ui, Page::Activity, 30.0)
+                .child(icon(Icon::Calls, 16.0))
+                .child(words(|| ts("All activity", "全部活动")).flex_1())
+                .child(
+                    note(move || match ui.snap.with(|s| s.stats.all.calls) {
+                        0 => String::new(),
+                        n => n.to_string(),
+                    })
+                    .text_color(ink3()),
                 ),
-            ),
         )
+        .child(list)
+        .child(none)
 }
 
-/// A row of the sidebar that shows a page.
-fn row(
-    ui: Ui,
-    icon_name: Icon,
-    label: Box<dyn Fn() -> String>,
-    count: Box<dyn Fn() -> String>,
-    count_color: Box<dyn Fn() -> AdaptiveColor>,
-    page: Page,
-) -> impl IntoElement {
-    let target = page.clone();
-    let selected = move || ui.page.get() == page;
-    nsh_base::button()
-        .on_press(move || ui.page.set(target.clone()))
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(8.0))
-        .h(px(28.0))
-        .rounded(radius())
-        .bg(move || {
-            if selected() {
-                selected_bg()
+/// How a run ended: filled red, it failed; a ring, it did not; it breathes
+/// while it runs.
+fn pip(state: Memo<State>) -> impl IntoElement {
+    let bright = signal(true);
+    set_interval(std::time::Duration::from_millis(700), move || {
+        if state.get_untracked() == State::Running && !reduce_motion() {
+            bright.update(|b| *b = !*b);
+        }
+    });
+    view()
+        .w(px(8.0))
+        .h(px(8.0))
+        .mx(px(4.0))
+        .flex_shrink_0()
+        .rounded(px(4.0))
+        .border(px(1.5))
+        .border_color(move || match state.get() {
+            State::Failed => red(),
+            State::Running => accent(),
+            State::Passed => ink3(),
+        })
+        .bg(move || match state.get() {
+            State::Failed => red(),
+            State::Running => accent(),
+            State::Passed => clear(),
+        })
+        .opacity(move || {
+            if state.get() == State::Running && !bright.get() {
+                0.35_f32
             } else {
-                AdaptiveColor::rgb(0, 0).opacity(0.0)
+                1.0
             }
         })
-        .hover(|s| s.bg(hover_bg()))
-        .child(icon_colored(icon_name, 16.0, accent()))
-        .child(text(label).flex_1().text_size(body()))
-        .child(badge(count, count_color))
+        .transition_opacity()
+        .duration(600.0)
 }
 
-fn resource_row(
-    ui: Ui,
-    service: &'static str,
-    name: String,
-    label: Box<dyn Fn() -> String>,
-    count: Box<dyn Fn() -> String>,
-    is_new: Box<dyn Fn() -> bool>,
-) -> impl IntoElement {
-    let page = Page::Resource(service, name);
-    let target = page.clone();
-    let selected = move || ui.page.get() == page;
-    nsh_base::button()
-        .on_press(move || ui.page.set(target.clone()))
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(8.0))
-        .h(px(26.0))
-        .rounded(radius())
-        .bg(move || {
-            if selected() {
-                selected_bg()
-            } else {
-                AdaptiveColor::rgb(0, 0).opacity(0.0)
+// -- Resources --------------------------------------------------------------------------
+
+/// A line of the list of resources.
+#[derive(Clone, PartialEq)]
+enum Line {
+    Service(&'static str),
+    One(&'static str, Resource),
+}
+
+fn resources(ui: Ui) -> impl IntoElement {
+    // When each was first seen, to mark the new ones; what was there before
+    // the window opened is not new.
+    let first_seen = signal(HashMap::<String, u64>::new());
+    let now = signal(now_ms());
+    let opened = now_ms();
+    let lines = computed(move || {
+        let groups = ui.snap.with(|s| s.resources.clone());
+        let headed = groups.iter().map(|g| g.items.len()).sum::<usize>() > FLAT;
+        let mut lines = Vec::new();
+        for g in groups.iter() {
+            if headed && !g.items.is_empty() {
+                lines.push(Line::Service(g.service));
             }
-        })
-        .hover(|s| s.bg(hover_bg()))
-        .child(icon_colored(Icon::of_service(service), 15.0, accent()))
-        .child(text(label).flex_1().text_size(body()).truncate())
-        .child(view().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(move || {
-            if is_new() {
-                accent()
-            } else {
-                accent().opacity(0.0)
+            lines.extend(g.items.iter().map(|r| Line::One(g.service, r.clone())));
+        }
+        lines
+    });
+    effect(move || {
+        let present: Vec<String> = lines.with(|l| {
+            l.iter()
+                .filter_map(|l| match l {
+                    Line::One(service, r) => Some(format!("{service}/{}", r.name)),
+                    Line::Service(_) => None,
+                })
+                .collect()
+        });
+        let at = now_ms();
+        first_seen.update(|seen| {
+            seen.retain(|k, _| present.contains(k));
+            for key in present {
+                seen.entry(key).or_insert(at);
             }
-        }))
-        .child(badge(count, || tertiary_text()))
+        });
+        now.set(at);
+    });
+    set_interval(std::time::Duration::from_millis(1000), move || {
+        let at = now_ms();
+        if first_seen.with_untracked(|s| {
+            s.values()
+                .any(|&seen| at.saturating_sub(seen) < NEW_FOR_MS + 1000)
+        }) {
+            now.set(at);
+        }
+    });
+    let list = each(
+        move || lines.get(),
+        |l: &Line| match l {
+            Line::Service(s) => format!("{s}/"),
+            Line::One(s, r) => format!("{s}/{}", r.name),
+        },
+        move |held, _| match held.get_untracked() {
+            Line::Service(service) => view()
+                .pt(px(9.0))
+                .pb(px(2.0))
+                .px(px(8.0))
+                .child(note(move || service_title(service)).text_color(ink3()))
+                .into_element(),
+            Line::One(service, r) => {
+                let key = format!("{service}/{}", r.name);
+                let is_new = computed(move || {
+                    let at = now.get();
+                    first_seen.with(|s| {
+                        s.get(&key).is_some_and(|&seen| {
+                            seen > opened + 2000 && at.saturating_sub(seen) < NEW_FOR_MS
+                        })
+                    })
+                });
+                row(ui, Page::Resource(service, r.name.clone()), 30.0)
+                    .child(icon(Icon::of_service(service), 16.0))
+                    .child(words(r.name.clone()).flex_1().truncate())
+                    .child(when(
+                        move || is_new.get(),
+                        || {
+                            view()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .flex_shrink_0()
+                                .rounded(px(3.0))
+                                .bg(accent())
+                        },
+                    ))
+                    .child(
+                        note(move || match held.get() {
+                            Line::One(service, r) => {
+                                r.count.map(|n| count_label(service, n)).unwrap_or_default()
+                            }
+                            Line::Service(_) => String::new(),
+                        })
+                        .flex_shrink_0()
+                        .text_color(ink3()),
+                    )
+                    .into_element()
+            }
+        },
+    );
+    view()
+        .pt(px(20.0))
+        .gap(px(1.0))
+        .child(title(|| ts("Resources", "资源")))
+        .child(when(
+            move || lines.with(|l| l.is_empty()),
+            move || {
+                note(|| {
+                    ts(
+                        "What your code creates appears here.",
+                        "代码创建的资源会出现在这里。",
+                    )
+                })
+                .text_color(ink3())
+                .px(px(8.0))
+                .py(px(4.0))
+            },
+        ))
+        .child(list)
 }
 
-/// A selected sidebar row's fill.
-fn selected_bg() -> AdaptiveColor {
-    AdaptiveColor::rgb(0x000000, 0xffffff).opacity(0.09)
-}
+// -- The account -------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq)]
-enum RunState {
-    Running,
-    Passed,
-    Failed,
-}
-
-/// Each run's calls and failed calls.
-#[derive(Clone, Default)]
-struct RunTallies(HashMap<u64, (usize, usize)>);
-
-impl PartialEq for RunTallies {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
+/// The account, at its address: press to take the environment along.
+fn account(ui: Ui) -> impl IntoElement {
+    view().p(px(10.0)).child(
+        view()
+            .tooltip(tip(|| {
+                ts(
+                    "Copy the environment that points an SDK here",
+                    "复制环境变量，让任何 SDK 指向这里",
+                )
+            }))
+            .child(
+                pressable(move || ui.copy_env())
+                    .on_context_menu(move |e: &ContextMenuEvent| {
+                        drop(popup_menu_at(
+                            vec![
+                                MenuItem::new(t("Copy Environment", "复制环境变量"))
+                                    .on_select(move || ui.copy_env()),
+                                MenuItem::new(t("Copy Endpoint URL", "复制端点地址")).on_select(
+                                    move || {
+                                        ui.copy(
+                                            engine().endpoint(),
+                                            "Copied the endpoint",
+                                            "已复制端点",
+                                        )
+                                    },
+                                ),
+                                MenuItem::separator(),
+                                MenuItem::new(t("Save Account…", "保存账户…"))
+                                    .on_select(move || ui.save_account()),
+                                MenuItem::new(t("New Empty Account…", "新建空账户…"))
+                                    .on_select(move || ui.new_account()),
+                            ],
+                            e.page_position,
+                        ))
+                    })
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .child(
+                                words(|| ts("Local account", "本地账户"))
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(
+                                mono(|| {
+                                    engine()
+                                        .endpoint()
+                                        .trim_start_matches("http://")
+                                        .to_string()
+                                })
+                                .text_color(ink3()),
+                            )
+                            .child(when(super::kept_elsewhere, || {
+                                note(|| {
+                                    ts(
+                                        "Not kept: another window keeps its own",
+                                        "不自动保留：已有另一个窗口",
+                                    )
+                                })
+                                .text_color(orange())
+                            })),
+                    ),
+            ),
+    )
 }

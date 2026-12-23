@@ -1,20 +1,23 @@
-//! The calls: a scope bar (all, failed, not emulated; one service), then a
-//! table that sorts by any column, resizes its columns, moves the selection
-//! with the arrow keys, and has each call's actions on its context menu.
+//! The calls as a list: what each did and to what, when in the run it was
+//! under way, and how long it took. Pure parts first (which calls, in what
+//! order), then a row, its menu, and the filters over the list.
 
 use std::sync::Arc;
 
-use nsh_base::{
-    DataTableCellClass, DataTableColumn, DataTableContextMenu, DataTablePress, DataTableRows,
-    DataTableSelection, DataTableSort, DataTableSortDirection, SelectItem,
-};
 use nsh_core::{
-    element::desktop::{MenuItem, popup_menu_at},
+    element::desktop::{MenuItem, popup_menu, popup_menu_at},
     prelude::*,
 };
 
-use super::{CopyAs, Filter, Page, Ui, engine, sidebar::service_title, style::*, t, ts};
-use crate::{resources::clock, session::Call};
+use super::{
+    CopyAs, Filter, Order, Page, Ui, engine,
+    sidebar::service_title,
+    style::*,
+    t,
+    timeline::{Kind, Scale, track},
+    ts,
+};
+use crate::{functions::ms_label, session::Call};
 
 /// Whether a call matches a search (already lowercased).
 pub fn matches(call: &Call, query: &str) -> bool {
@@ -38,47 +41,22 @@ pub struct Row {
     pub depth: u8,
 }
 
-/// The rows of the list: the calls of `run` (or all) that pass the filters.
-/// Unfiltered and unsorted, a tree: each call your code made, newest first,
-/// with what it caused inside AWS under it; else flat, in the chosen order.
-pub fn rows(
-    calls: &[Arc<Call>],
-    run: Option<u64>,
-    query: &str,
-    filter: Filter,
-    service: Option<&str>,
-    sort: Option<&DataTableSort>,
-) -> Vec<Row> {
+/// Compared by identity: a call that changes is a new one, and its bodies
+/// can be large.
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.call, &other.call) && self.depth == other.depth
+    }
+}
+
+/// The calls of `run` as a tree, each with what it caused inside AWS under
+/// it: a run's from its first call on, as it went; with no run, every call,
+/// the newest first.
+pub fn tree(calls: &[Arc<Call>], run: Option<u64>) -> Vec<Row> {
     let in_scope: Vec<&Arc<Call>> = calls
         .iter()
         .filter(|c| run.is_none() || c.run == run)
         .collect();
-    let filtering = !query.is_empty() || filter != Filter::All || service.is_some();
-    if filtering || sort.is_some() {
-        let retried: std::collections::HashSet<&str> = in_scope
-            .iter()
-            .filter(|c| filter == Filter::Retried && c.is_retry())
-            .filter_map(|c| c.invocation.as_deref())
-            .collect();
-        let mut flat: Vec<Arc<Call>> = in_scope
-            .iter()
-            .filter(|c| match filter {
-                Filter::All => true,
-                Filter::Failed => c.failed() && !c.unsupported,
-                Filter::NotEmulated => c.unsupported,
-                Filter::Retried => c.invocation.as_deref().is_some_and(|i| retried.contains(i)),
-            })
-            .map(|c| *c)
-            .filter(|c| service.is_none_or(|s| s == c.service))
-            .filter(|c| query.is_empty() || matches(c, query))
-            .cloned()
-            .collect();
-        order(&mut flat, sort);
-        return flat
-            .into_iter()
-            .map(|call| Row { call, depth: 0 })
-            .collect();
-    }
     let ids: std::collections::HashSet<u64> = in_scope
         .iter()
         .filter(|c| c.id != 0)
@@ -96,330 +74,216 @@ pub fn rows(
     for list in children.values_mut() {
         list.sort_by_key(|c| (c.at_ms, c.seq));
     }
-    roots.sort_by(|a, b| (b.at_ms, b.seq).cmp(&(a.at_ms, a.seq)));
+    roots.sort_by_key(|c| (c.at_ms, c.seq));
+    if run.is_none() {
+        roots.reverse();
+    }
     let mut out = Vec::with_capacity(in_scope.len());
-    fn walk<'a>(
-        call: &'a Arc<Call>,
-        depth: u8,
-        children: &std::collections::HashMap<u64, Vec<&'a Arc<Call>>>,
-        out: &mut Vec<Row>,
-    ) {
+    // A stack, not recursion: a chain of calls can be long.
+    let mut todo: Vec<(&Arc<Call>, u8)> = roots.into_iter().rev().map(|c| (c, 0)).collect();
+    while let Some((call, depth)) = todo.pop() {
         out.push(Row {
             call: call.clone(),
             depth,
         });
-        if let Some(list) = children.get(&call.id) {
-            for child in list {
-                walk(child, depth.saturating_add(1), children, out);
-            }
+        if let Some(list) = children.remove(&call.id) {
+            todo.extend(
+                list.into_iter()
+                    .rev()
+                    .map(|c| (c, depth.saturating_add(1))),
+            );
         }
-    }
-    for root in roots {
-        walk(root, 0, &children, &mut out);
     }
     out
 }
 
-/// A flat list's order: by the chosen column, else newest first.
-fn order(calls: &mut [Arc<Call>], sort: Option<&DataTableSort>) {
-    let Some(sort) = sort else {
-        calls.sort_by(|a, b| b.seq.cmp(&a.seq));
-        return;
+/// The rows of `tree` that pass the filters, in `order`: the tree itself
+/// when nothing is asked of it, else flat.
+pub fn sifted(
+    tree: &[Row],
+    query: &str,
+    filter: Filter,
+    service: Option<&str>,
+    order: Order,
+) -> Vec<Row> {
+    let filtering = !query.is_empty() || filter != Filter::All || service.is_some();
+    if !filtering && order == Order::AsItWent {
+        return tree.to_vec();
+    }
+    let retried: std::collections::HashSet<&str> = tree
+        .iter()
+        .filter(|r| filter == Filter::Retried && r.call.is_retry())
+        .filter_map(|r| r.call.invocation.as_deref())
+        .collect();
+    let mut flat: Vec<Row> = tree
+        .iter()
+        .filter(|r| match filter {
+            Filter::All => true,
+            Filter::Failed => r.call.failed() && !r.call.unsupported,
+            Filter::NotEmulated => r.call.unsupported,
+            Filter::Retried => r
+                .call
+                .invocation
+                .as_deref()
+                .is_some_and(|i| retried.contains(i)),
+        })
+        .filter(|r| service.is_none_or(|s| s == r.call.service))
+        .filter(|r| query.is_empty() || matches(&r.call, query))
+        .map(|r| Row {
+            call: r.call.clone(),
+            depth: 0,
+        })
+        .collect();
+    match order {
+        Order::AsItWent => {}
+        Order::Slowest => flat.sort_by_key(|r| std::cmp::Reverse(r.call.ms)),
+        Order::Service => flat.sort_by(|a, b| {
+            (&a.call.service, &a.call.operation).cmp(&(&b.call.service, &b.call.operation))
+        }),
+    }
+    flat
+}
+
+/// What a call acted on, as people write it: `uploads/cat.jpg`, `orders`.
+/// Its service is beside it, so the kind of thing need not be said.
+pub fn target(call: &Call) -> String {
+    let Some(target) = call.target.as_deref() else {
+        return String::new();
     };
-    calls.sort_by(|a, b| {
-        let order = match sort.key.as_ref() {
-            "service" => a.service.cmp(&b.service),
-            "operation" => a.operation.cmp(&b.operation),
-            "target" => a.target.cmp(&b.target),
-            "status" => a.status.cmp(&b.status),
-            "ms" => a.ms.cmp(&b.ms),
-            "client" => a.client.cmp(&b.client),
-            _ => a.seq.cmp(&b.seq),
-        }
-        .then(a.seq.cmp(&b.seq));
-        if sort.direction == DataTableSortDirection::Descending {
-            order.reverse()
-        } else {
-            order
-        }
-    });
-}
-
-fn column(key: &str, title: String, width: f32, min: f32) -> DataTableColumn {
-    let mut c = DataTableColumn::default();
-    c.key = SharedString::from(key.to_string());
-    c.title = Some(title.into());
-    c.width = Some(px(width));
-    c.min_width = Some(px(min));
-    c.sortable = true;
-    c.resizable = Some(true);
-    c
-}
-
-pub fn status_text(call: &Call) -> String {
-    if call.unsupported {
-        ts("not emulated", "未模拟")
-    } else {
-        call.status.to_string()
+    if let Some(rest) = target.strip_prefix("s3://") {
+        return rest.to_string();
+    }
+    match target.split_once('/') {
+        Some((
+            "table" | "fn" | "queue" | "topic" | "stream" | "secret" | "key" | "param" | "bus"
+            | "rule" | "sm" | "model" | "alarm" | "metric" | "api" | "identity" | "email",
+            rest,
+        )) => rest.to_string(),
+        _ => target.to_string(),
     }
 }
 
-/// The operation, set in by how deep it sits in what caused it.
-fn indented(row: &Row) -> String {
-    if row.depth == 0 {
-        row.call.operation.clone()
-    } else {
-        format!(
-            "{}↳ {}",
-            "    ".repeat(row.depth as usize - 1),
-            row.call.operation
-        )
-    }
-}
-
-/// One line under the operation: the failure, else what it acted on.
-pub fn summary(call: &Call) -> String {
+/// What a row says after the operation: the failure, else what it acted on.
+fn about(call: &Call) -> String {
     match &call.failure {
-        _ if call.unsupported => format!(
-            "{} · {}",
-            t("Not emulated", "未模拟"),
-            call.service.to_uppercase()
-        ),
+        _ if call.unsupported => ts("Not emulated", "未模拟"),
         Some(f) if call.failed() => f.code.clone(),
-        _ => call.target.clone().unwrap_or_default(),
+        _ => target(call),
     }
 }
 
-pub fn calls(ui: Ui) -> AnyElement {
-    let columns = move || {
-        let _ = super::lang().get();
-        let mut ms = column("ms", ts("Duration", "耗时"), 84.0, 60.0);
-        ms.align = nsh_base::DataTableAlign::End;
-        let mut status = column("status", ts("Status", "状态"), 72.0, 56.0);
-        status.align = nsh_base::DataTableAlign::End;
-        // The resource or error takes the room that is left, so the table
-        // fills its pane at any width.
-        let mut target = column(
-            "target",
-            ts("Resource or Error", "资源或错误"),
-            220.0,
-            120.0,
-        );
-        target.grow = Some(1.0);
-        vec![
-            column("time", ts("Time", "时间"), 80.0, 70.0),
-            status,
-            column("service", ts("Service", "服务"), 96.0, 60.0),
-            column("operation", ts("Operation", "操作"), 190.0, 80.0),
-            ms,
-            target,
-            column("client", ts("Client", "客户端"), 120.0, 80.0),
-        ]
-    };
-    let data = move || {
-        ui.visible.with(|rows| {
-            let calls = || rows.iter().map(|r| &r.call);
-            DataTableRows::new(rows.len())
-                .texts("time", calls().map(|c| clock(c.at_ms)))
-                .texts("service", calls().map(|c| service_title(&c.service)))
-                .texts("operation", rows.iter().map(|r| indented(r)))
-                .texts("target", calls().map(|c| summary(c)))
-                .texts("status", calls().map(|c| c.status.to_string()))
-                .texts("ms", calls().map(|c| format!("{} ms", c.ms)))
-                .texts(
-                    "client",
-                    calls().map(|c| {
-                        if c.internal {
-                            "AWS".to_string()
-                        } else {
-                            c.client.clone().unwrap_or_default()
-                        }
-                    }),
-                )
-        })
-    };
-    // Failures read red and gaps in the emulator orange, in their status and
-    // in what they say.
-    let cell_classes = move || {
-        ui.visible.with(|rows| {
-            let mut classes = Vec::new();
-            for (row, c) in rows.iter().map(|r| &r.call).enumerate() {
-                let class = if c.unsupported {
-                    "text-orange-600 dark:text-orange-300"
-                } else if c.failed() {
-                    "text-red-600 dark:text-red-400"
-                } else {
-                    continue;
-                };
-                for column in [1u32, 5] {
-                    let mut cell = DataTableCellClass::default();
-                    cell.row = row as u32;
-                    cell.column = column;
-                    cell.class = class.into();
-                    classes.push(cell);
-                }
-            }
-            classes
-        })
-    };
-    let selection = move || {
-        let seq = ui.selected.get()?;
-        let row = ui
-            .visible
-            .with(|v| v.iter().position(|r| r.call.seq == seq))?;
-        let mut s = DataTableSelection::default();
-        s.row = Some(row as u32);
-        Some(s)
-    };
-    let call_at = move |row: u32| {
-        ui.visible
-            .with_untracked(|v| v.get(row as usize).map(|r| r.call.clone()))
-    };
+/// How high a row is.
+pub const ROW: f32 = 36.0;
 
-    let mut classes = nsh_base::DataTableClasses::default();
-    classes.header = Some("bg-transparent".into());
-    classes.header_cell = Some("text-[11px] font-medium text-muted-foreground px-2".into());
-    classes.cell = Some("px-2".into());
-    classes.row_selected = Some(selected_row_class().into());
-    classes.row_hover = Some("bg-black/[0.03] dark:bg-white/[0.04]".into());
-
-    // A call selected elsewhere (the summary, a resource, the inspector)
-    // scrolls into view.
-    let table_ref = component_ref::<nsh_base::DataTable>();
-    // Only when the selection changes, and only if the row is out of sight:
-    // new calls arriving never pull the list back to it.
-    let scrolled = std::rc::Rc::new(std::cell::Cell::new(None::<usize>));
-    effect(move || {
-        let Some(seq) = ui.selected.get() else {
-            scrolled.set(None);
-            return;
-        };
-        if scrolled.get() == Some(seq) {
-            return;
-        }
-        // The list may catch up with the selection a moment later.
-        let Some(row) = ui
-            .visible
-            .with(|v| v.iter().position(|r| r.call.seq == seq))
-        else {
-            return;
-        };
-        scrolled.set(Some(seq));
-        if let Some(api) = table_ref.api::<nsh_base::DataTableApi>() {
-            let shown = api.visible_rows();
-            if !(shown.start..shown.end).contains(&(row as u32)) {
-                api.scroll_to_row(row as u32, None);
-            }
-        }
+/// One call of a list. `on_press` hears how many clicks it was.
+pub fn row(
+    ui: Ui,
+    held: impl Fn() -> Option<Row> + Copy + 'static,
+    scale: impl Fn() -> Scale + Copy + 'static,
+) -> impl IntoElement {
+    let row = computed(held);
+    let kind = computed(move || row.with(|r| r.as_ref().map_or(Kind::Ok, |r| Kind::of(&r.call))));
+    let seq = computed(move || row.with(|r| r.as_ref().map(|r| r.call.seq)));
+    let depth = computed(move || row.with(|r| r.as_ref().map_or(0, |r| r.depth.min(6))));
+    let service = computed(move || {
+        row.with(|r| {
+            r.as_ref()
+                .map_or(Icon::Calls, |r| Icon::of_service(&r.call.service))
+        })
     });
-    let table = nsh_base::data_table()
-        .component_ref(&table_ref)
-        .columns(columns)
-        .data(data)
-        .cell_classes(cell_classes)
-        .row_height(px(24.0))
-        .header_height(px(26.0))
-        .stripe(true)
-        .row_selectable(true)
-        .resizable_columns(true)
-        .movable_columns(true)
-        .text_size(px(12.5))
-        .classes(classes)
-        .sort(move || ui.sort.get())
-        .on_sort_change(move |s: &Option<DataTableSort>| ui.sort.set(s.clone()))
-        .selection(selection)
-        .on_selection_change(move |s: &Option<DataTableSelection>| {
-            if let Some(call) = s.and_then(|s| s.row).and_then(call_at) {
-                ui.selected.set(Some(call.seq));
-            }
-        })
-        .on_row_press(move |p: &DataTablePress| {
-            if let Some(call) = call_at(p.row) {
-                ui.selected.set(Some(call.seq));
-                if p.clicks == 2 {
-                    ui.inspector.set(true);
-                }
-            }
-        })
-        .on_context_menu(move |e: &DataTableContextMenu| {
-            let Some(call) = e.row.and_then(call_at) else {
-                return;
-            };
-            ui.selected.set(Some(call.seq));
-            drop(popup_menu_at(call_menu(ui, &call), point(e.x, e.y)));
-        })
-        .empty(empty(ui))
-        .flex_1();
-
-    view()
-        .flex_1()
-        .child(super::summary::summary(ui))
-        .child(hairline())
-        .child(scope_bar(ui))
-        .child(hairline())
-        .child(
-            view()
-                .flex_1()
-                .relative()
-                .child(table)
-                // The same calls, as a timeline, over the list.
-                .child(when(
-                    move || ui.timeline.get(),
-                    move || {
-                        view()
-                            .absolute()
-                            .top(px(0.0))
-                            .bottom(px(0.0))
-                            .left(px(0.0))
-                            .right(px(0.0))
-                            .bg(content_bg())
-                            .child(super::timeline::timeline(ui))
-                    },
-                )),
-        )
-        .into_element()
-}
-
-fn selected_row_class() -> &'static str {
-    match os() {
-        // A tint, not the solid accent: a failed call's red stays readable.
-        nsh_core::platform::Os::MacOs => "bg-[#d3e4fb] dark:bg-[#24426b]",
-        nsh_core::platform::Os::Windows => "bg-[#e6f0fa] dark:bg-[#2d3d4f]",
-        _ => "bg-[#dbe7f7] dark:bg-[#2a3f5a]",
-    }
-}
-
-/// List or timeline.
-fn view_switch(ui: Ui) -> impl IntoElement {
-    let choice = move |timeline: bool, label: fn() -> String| {
-        nsh_base::button()
-            .on_press(move || ui.timeline.set(timeline))
-            .px(px(8.0))
-            .h(px(22.0))
-            .rounded(radius())
-            .bg(move || {
-                if ui.timeline.get() == timeline {
-                    fill_bg()
-                } else {
-                    AdaptiveColor::rgb(0, 0).opacity(0.0)
-                }
-            })
-            .hover(|s| s.bg(hover_bg()))
-            .child(text(label).text_size(small()).text_color(move || {
-                if ui.timeline.get() == timeline {
-                    label_text()
-                } else {
-                    secondary_text()
-                }
-            }))
+    let on = computed(move || seq.get().is_some() && ui.shown.get() == seq.get());
+    // Said in color only when it is a failure, or not emulated.
+    let tint = move |plain: AdaptiveColor| match kind.get() {
+        Kind::Failed => red(),
+        Kind::Unsupported => orange(),
+        _ => plain,
     };
-    view()
+    let say = move |f: fn(&Call) -> String| {
+        move || row.with(|r| r.as_ref().map(|r| f(&r.call)).unwrap_or_default())
+    };
+    // A guide for each call it sits inside.
+    let guides = dynamic(move || {
+        let mut guides = view().flex_row().flex_shrink_0();
+        for _ in 0..depth.get() {
+            guides = guides.child(
+                view()
+                    .w(px(25.0))
+                    .h(px(ROW))
+                    .pl(px(7.5))
+                    .child(view().w(px(1.0)).flex_1().bg(line2())),
+            );
+        }
+        guides
+    });
+    let operation = view()
         .flex_row()
         .items_center()
-        .gap(px(2.0))
-        .mr(px(8.0))
-        .child(choice(false, || ts("List", "列表")))
-        .child(choice(true, || ts("Timeline", "时间线")))
+        .flex_1()
+        .flex_grow(1.15)
+        .child(guides)
+        .child(icon_of(move || service.get(), 16.0, move || tint(ink2())))
+        .child(
+            words(say(|c| c.operation.clone()))
+                .pl(px(9.0))
+                .flex_shrink(1.0)
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || tint(ink())),
+        )
+        .child(when(
+            move || row.with(|r| r.as_ref().is_some_and(|r| r.call.is_retry())),
+            move || {
+                note(say(|c| {
+                    format!("{} {}", t("try", "第"), c.attempt.unwrap_or(1))
+                        + t("", " 次")
+                }))
+                .pl(px(7.0))
+                .flex_shrink_0()
+                .text_color(orange())
+            },
+        ));
+    pressable(move || {
+        if let Some(seq) = seq.get_untracked() {
+            ui.pick(seq);
+        }
+    })
+    .on_context_menu(move |e: &ContextMenuEvent| {
+        let Some(call) = row.with_untracked(|r| r.as_ref().map(|r| r.call.clone())) else {
+            return;
+        };
+        ui.pick(call.seq);
+        drop(popup_menu_at(call_menu(ui, &call), e.page_position));
+    })
+    .label(say(|c| {
+        format!("{} {} {}", service_title(&c.service), c.operation, about(c)).into()
+    }))
+    .gap(px(14.0))
+    .h(px(ROW))
+    .px(px(10.0))
+    .bg(move || if on.get() { selected_bg() } else { clear() })
+    .child(operation)
+    .child(
+        mono(say(about))
+            .flex_1()
+            .truncate()
+            .text_color(move || tint(ink2())),
+    )
+    .child(view().flex_1().flex_grow(0.8).min_w(px(80.0)).child(track(
+        move || {
+            row.with(|r| {
+                r.as_ref()
+                    .map(|r| (scale().bar(&r.call), Kind::of(&r.call)))
+                    .unwrap_or((Default::default(), Kind::Ok))
+            })
+        },
+    )))
+    .child(
+        note(say(|c| ms_label(c.ms as f64)))
+            .w(px(58.0))
+            .flex_shrink_0()
+            .text_right()
+            .text_color(ink3()),
+    )
 }
 
 /// The actions on one call.
@@ -472,10 +336,13 @@ pub fn call_menu(ui: Ui, call: &Call) -> Vec<MenuItem> {
             ui.show_calls();
         }),
     );
-    if let Some(page) = resource_page(call, &super::engine().snapshot().resources) {
+    if let Some(page) = ui
+        .snap
+        .with_untracked(|s| resource_page(call, &s.resources))
+    {
         items.push(
             MenuItem::new(t("Show Resource", "查看资源"))
-                .on_select(move || ui.page.set(page.clone())),
+                .on_select(move || ui.open(page.clone())),
         );
     }
     items
@@ -494,148 +361,176 @@ pub fn resource_page(call: &Call, resources: &[crate::session::Group]) -> Option
         })
 }
 
-/// Which calls show: all, failed, not emulated, retried; one service.
-fn scope_bar(ui: Ui) -> impl IntoElement {
-    let segment = move |filter: Filter, label: fn() -> String, count: Box<dyn Fn() -> usize>| {
-        let selected = move || ui.filter.get() == filter;
-        nsh_base::button()
-            .on_press(move || ui.filter.set(filter))
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .px(px(10.0))
-            .h(px(22.0))
-            .rounded(radius())
-            .bg(move || {
-                if selected() {
-                    fill_bg()
-                } else {
-                    AdaptiveColor::rgb(0, 0).opacity(0.0)
+/// Finding among the calls: a field for words, and a menu for the rest.
+pub fn finder(ui: Ui) -> impl IntoElement {
+    let field = element_ref();
+    effect(move || {
+        if ui.focus_search.get() > 0 {
+            field.focus();
+        }
+    });
+    let sifting = move || {
+        ui.filter.get() != Filter::All
+            || ui.service.with(|s| s.is_some())
+            || ui.order.get() != Order::AsItWent
+    };
+    // What the menu chose, said where it can be taken back.
+    let chosen = when(sifting, move || {
+        pressable(move || {
+            ui.filter.set(Filter::All);
+            ui.service.set(None);
+            ui.order.set(Order::AsItWent);
+        })
+        .gap(px(4.0))
+        .h(px(24.0))
+        .pl(px(8.0))
+        .pr(px(5.0))
+        .bg(selected_bg())
+        .label(move || {
+            SharedString::from(ts("Show all calls again", "恢复显示全部调用"))
+        })
+        .child(
+            note(move || {
+                let mut parts = Vec::new();
+                match ui.filter.get() {
+                    Filter::All => {}
+                    Filter::Failed => parts.push(ts("Failed", "失败")),
+                    Filter::NotEmulated => parts.push(ts("Not emulated", "未模拟")),
+                    Filter::Retried => parts.push(ts("Retried", "重试过")),
                 }
+                parts.extend(ui.service.get().map(|s| service_title(&s)));
+                match ui.order.get() {
+                    Order::AsItWent => {}
+                    Order::Slowest => parts.push(ts("Slowest first", "最慢在前")),
+                    Order::Service => parts.push(ts("By service", "按服务")),
+                }
+                parts.join(" · ")
             })
-            .hover(|s| s.bg(hover_bg()))
-            .child(text(label).text_size(small()).text_color(move || {
-                if selected() {
-                    label_text()
-                } else {
-                    secondary_text()
-                }
-            }))
-            .child(
-                text(move || match count() {
-                    0 => String::new(),
-                    n => n.to_string(),
-                })
-                .text_size(small())
-                .text_color(move || match filter {
-                    Filter::Failed => red(),
-                    Filter::NotEmulated | Filter::Retried => orange(),
-                    Filter::All => secondary_text(),
-                }),
-            )
-    };
-    let tally = move || {
-        let run = ui.run();
-        ui.snap.with(|s| s.stats.of_run(run))
-    };
-    let failed = move || tally().failed;
-    let unsupported = move || tally().unsupported;
-    let services = move || {
-        let names: Vec<String> = ui.snap.with(|s| s.stats.services.iter().cloned().collect());
-        let mut items = vec![SelectItem::new("", t("All Services", "全部服务"))];
-        items.extend(
-            names
-                .iter()
-                .map(|n| SelectItem::new(n.clone(), service_title(n))),
-        );
-        items
-    };
+            .text_color(accent()),
+        )
+        .child(icon_in(Icon::Close, 12.0, accent))
+    });
     view()
         .flex_row()
         .items_center()
-        .gap(px(2.0))
-        .px(px(10.0))
-        .h(px(32.0))
-        .child(segment(Filter::All, || ts("All", "全部"), Box::new(|| 0)))
-        .child(segment(Filter::Failed, || ts("Failed", "失败"), Box::new(failed)))
-        .child(segment(Filter::NotEmulated, || ts("Not Emulated", "未模拟"), Box::new(unsupported)))
-        .child(when(
-            move || tally().retried > 0 || ui.filter.get() == Filter::Retried,
-            move || segment(Filter::Retried, || ts("Retried", "重试"), Box::new(move || tally().retried)),
-        ))
-        .child(view().flex_1())
-        .child(view_switch(ui))
+        .gap(px(6.0))
+        .flex_shrink_0()
+        .child(chosen)
         .child(
-            nsh_base::select()
-                .items(services)
-                .value(move || Some(SharedString::from(ui.service.get().unwrap_or_default())))
-                .on_change(move |v: &Option<SharedString>| {
-                    ui.service.set(v.as_ref().map(|s| s.to_string()).filter(|s| !s.is_empty()))
-                })
-                .trigger(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(8.0))
-                        .h(px(22.0))
-                        .rounded(radius())
-                        .hover(|s| s.bg(hover_bg()))
-                        .child(
-                            text(move || match ui.service.get() {
-                                Some(s) => service_title(&s),
-                                None => ts("All Services", "全部服务"),
-                            })
-                            .text_size(small()),
-                        )
-                        .child(text("⌄").text_size(small()).text_color(secondary_text())),
-                )
-                .popup_class("bg-popover text-popover-foreground border rounded-md shadow-md p-1 text-[12px]")
-                .item_class("px-2 py-1 rounded data-[highlighted]:bg-accent"),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .w(px(168.0))
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(radius())
+                .bg(sink())
+                .child(icon_in(Icon::Search, 14.0, ink3))
+                .child(
+                    nsh_base::input()
+                        .element_ref(&field)
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .value(move || ui.query.get())
+                        .on_change(move |v: &str| ui.query.set(v.to_owned()))
+                        .on_key_press(move |k: &str| {
+                            if k == "Escape" {
+                                ui.query.set(String::new());
+                            }
+                        })
+                        .placeholder(move || ts("Filter calls", "筛选调用"))
+                        .return_key_type(ReturnKeyType::Search),
+                ),
         )
+        .child(tool_button(
+            Icon::Filter,
+            || ts("Filter and order", "筛选与排序"),
+            sifting,
+            move || drop(popup_menu(sift_menu(ui))),
+        ))
 }
 
-/// What the list says with nothing to show: no calls at all, a command
-/// that made none, or filters that leave none.
-fn empty(ui: Ui) -> impl IntoElement {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Why {
-        Nothing,
-        RunMadeNone,
-        Filtered,
-    }
-    let why = move || {
-        let filtering = !ui.query.with(|q| q.is_empty())
-            || ui.filter.get() != Filter::All
-            || ui.service.with(|s| s.is_some());
-        let run = ui.run();
-        let made = ui.snap.with(|s| s.stats.of_run(run).calls);
-        match (filtering, made, run) {
-            (true, n, _) if n > 0 => Why::Filtered,
-            (_, 0, Some(_)) => Why::RunMadeNone,
-            (_, 0, None) => Why::Nothing,
-            _ => Why::Filtered,
-        }
+/// Which calls show, of which service, in what order.
+fn sift_menu(ui: Ui) -> Vec<MenuItem> {
+    let tally = {
+        let run = untracked(|| ui.run());
+        ui.snap.with_untracked(|s| s.stats.of_run(run))
     };
-    view()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .p(px(24.0))
-        .child(
-            text(move || match why() {
-                Why::Nothing => ts("No calls yet", "还没有调用"),
-                Why::RunMadeNone => ts("No calls", "没有调用"),
-                Why::Filtered => ts("No calls match", "没有符合条件的调用"),
-            })
-            .text_size(px(15.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(secondary_text()),
-        )
-        .child(
-            text(move || match why() {
-                Why::Nothing => format!(
+    let filter = |label: String, n: Option<usize>, which: Filter| {
+        MenuItem::new(match n {
+            Some(n) => format!("{label} ({n})"),
+            None => label,
+        })
+        .checked(ui.filter.get_untracked() == which)
+        .disabled(n == Some(0))
+        .on_select(move || ui.filter.set(which))
+    };
+    let order = |label: String, which: Order| {
+        MenuItem::new(label)
+            .checked(ui.order.get_untracked() == which)
+            .on_select(move || ui.order.set(which))
+    };
+    let mut services: Vec<String> = ui
+        .scope
+        .with_untracked(|rows| rows.iter().map(|r| r.call.service.clone()).collect());
+    services.sort();
+    services.dedup();
+    let now = ui.service.get_untracked();
+    let mut of_service = vec![
+        MenuItem::new(t("All Services", "全部服务"))
+            .checked(now.is_none())
+            .on_select(move || ui.service.set(None)),
+        MenuItem::separator(),
+    ];
+    of_service.extend(services.into_iter().map(|s| {
+        MenuItem::new(service_title(&s))
+            .checked(now.as_deref() == Some(&s))
+            .on_select(move || ui.service.set(Some(s.clone())))
+    }));
+    vec![
+        filter(ts("All Calls", "全部调用"), None, Filter::All),
+        filter(ts("Failed", "失败"), Some(tally.failed), Filter::Failed),
+        filter(
+            ts("Not Emulated", "未模拟"),
+            Some(tally.unsupported),
+            Filter::NotEmulated,
+        ),
+        filter(ts("Retried", "重试过"), Some(tally.retried), Filter::Retried),
+        MenuItem::separator(),
+        MenuItem::submenu(t("Service", "服务"), of_service),
+        MenuItem::separator(),
+        order(ts("As They Happened", "按发生顺序"), Order::AsItWent),
+        order(ts("Slowest First", "最慢在前"), Order::Slowest),
+        order(ts("By Service", "按服务"), Order::Service),
+    ]
+}
+
+/// What the list says with nothing to show: no calls at all, a command that
+/// made none, or filters that leave none.
+pub fn empty(ui: Ui) -> impl IntoElement {
+    let said = move || {
+        let run = ui.run();
+        if ui.scope.with(|s| !s.is_empty()) {
+            return (
+                ts("No calls match", "没有符合条件的调用"),
+                ts(
+                    "Change the words or the filter above.",
+                    "改一下上方的文字或筛选条件。",
+                ),
+            );
+        }
+        match run {
+            Some(_) => (
+                ts("No calls yet from this command", "没有收到这条命令的调用"),
+                ts(
+                    "Lenslet saw none under the terminal's own credentials. Code that sets its own keys shows under All Activity.",
+                    "没有收到使用终端凭证的调用。自行设置了密钥的代码，它的调用显示在“全部活动”里。",
+                ),
+            ),
+            None => (
+                ts("No calls yet", "还没有调用"),
+                format!(
                     "{} {}",
                     t(
                         "Run your code in the terminal below, or point any SDK at",
@@ -643,13 +538,88 @@ fn empty(ui: Ui) -> impl IntoElement {
                     ),
                     engine().endpoint()
                 ),
-                Why::RunMadeNone => ts("This command made no AWS calls.", "这条命令没有调用 AWS。"),
-                Why::Filtered => ts(
-                    "Change the search or the filters above.",
-                    "修改搜索或上方的筛选。",
-                ),
-            })
-            .text_size(body())
-            .text_color(tertiary_text()),
-        )
+            ),
+        }
+    };
+    view()
+        .px(px(12.0))
+        .py(px(22.0))
+        .gap(px(3.0))
+        .child(words(move || said().0).font_weight(FontWeight::MEDIUM))
+        .child(words(move || said().1).text_color(ink2()).max_w(px(520.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(seq: usize, parent: Option<u64>, ms: u64, status: u16) -> Arc<Call> {
+        Arc::new(Call {
+            seq,
+            id: seq as u64 + 1,
+            parent,
+            at_ms: 100 * seq as u64,
+            ms,
+            status,
+            run: Some(1),
+            service: "s3".into(),
+            operation: format!("Op{seq}"),
+            ..Default::default()
+        })
+    }
+
+    fn seqs(rows: &[Row]) -> Vec<(usize, u8)> {
+        rows.iter().map(|r| (r.call.seq, r.depth)).collect()
+    }
+
+    #[test]
+    fn a_run_reads_as_it_went_and_everything_from_the_newest() {
+        // 0 caused 2, which caused 3; 1 came between.
+        let calls = [
+            call(0, None, 9, 200),
+            call(1, None, 5, 200),
+            call(2, Some(1), 7, 200),
+            call(3, Some(3), 1, 403),
+        ];
+        assert_eq!(
+            seqs(&tree(&calls, Some(1))),
+            [(0, 0), (2, 1), (3, 2), (1, 0)]
+        );
+        assert_eq!(seqs(&tree(&calls, None)), [(1, 0), (0, 0), (2, 1), (3, 2)]);
+        assert!(tree(&calls, Some(2)).is_empty());
+    }
+
+    #[test]
+    fn sifting_flattens_and_orders() {
+        let calls = [
+            call(0, None, 5, 200),
+            call(1, Some(1), 9, 403),
+            call(2, None, 7, 200),
+        ];
+        let all = tree(&calls, Some(1));
+        let sift = |q: &str, f, o| seqs(&sifted(&all, q, f, None, o));
+        assert_eq!(
+            sift("", Filter::All, Order::AsItWent),
+            [(0, 0), (1, 1), (2, 0)]
+        );
+        assert_eq!(
+            sift("", Filter::All, Order::Slowest),
+            [(1, 0), (2, 0), (0, 0)]
+        );
+        assert_eq!(sift("", Filter::Failed, Order::AsItWent), [(1, 0)]);
+        assert_eq!(sift("op2", Filter::All, Order::AsItWent), [(2, 0)]);
+        assert!(sifted(&all, "", Filter::All, Some("sqs"), Order::AsItWent).is_empty());
+    }
+
+    #[test]
+    fn a_target_is_named_without_its_kind() {
+        let of = |t: &str| {
+            let mut c = Call::default();
+            c.target = Some(t.into());
+            target(&c)
+        };
+        assert_eq!(of("s3://uploads/cat.jpg"), "uploads/cat.jpg");
+        assert_eq!(of("table/orders · id=\"1\""), "orders · id=\"1\"");
+        assert_eq!(of("alias/app"), "alias/app");
+    }
 }

@@ -25,6 +25,8 @@ inside AWS:
   failed, with the state it failed in, and so is a message that ended in a
   dead-letter queue. On AWS this takes CloudTrail, X-Ray and CloudWatch
   together.
+- **Anything, in a few letters.** ⌘K (Ctrl+Shift+P on Linux and Windows)
+  finds any run, resource or action, and looks for the rest in the calls.
 - **Why it failed, and the fix.** A failed run opens on the chain from what
   your code did to the failure at the bottom of it (an upload, the function
   it set off, the table write that function was denied) and what that
@@ -33,8 +35,10 @@ inside AWS:
   the fix (allow the role, raise the timeout, bill the table per request,
   lengthen a queue's visibility timeout), it is one click, and it stays
   through Rewind and Run Again.
-- **A timeline.** The calls of a run as bars on one time scale, under what
-  caused them: what ran side by side and what waited on what.
+- **Its time, on a line.** A strip at the top of a run shows every call where
+  it happened, failures in red: press one to open it. Each call in the list
+  has its place on the same scale: what ran side by side and what waited on
+  what.
 - **Your code or the emulator?** When a call fails, Lenslet says whether
   AWS Emulator is known to differ from AWS there, from the emulator's own
   list of what it does not do yet, with a link to the issue.
@@ -79,7 +83,7 @@ pytest                # or any program that uses an AWS SDK
 ```
 
 From any other shell, copy the same variables with **File → Copy
-Environment** (or click the endpoint in the sidebar).
+Environment** (or click the account at the foot of the sidebar).
 
 Every SDK that honors `AWS_ENDPOINT_URL` (boto3, the AWS SDKs for
 JavaScript, Go, Rust, Java and .NET, and the AWS CLI v2) talks to Lenslet
@@ -92,7 +96,7 @@ Runs come from the terminal's shell integration (bash, zsh and fish): Lenslet ad
 marks around each command, after your own startup files. A run holds only
 the terminal's calls, told by the access key they are signed with (and the
 keys AWS hands the terminal's programs, as an assumed role's). Calls from
-other shells and programs appear under All Activity.
+other shells and programs appear under All activity.
 
 Lenslet keeps the account on disk as it changes, and as the window closes,
 so the next launch can open it again (never unasked): the calls that made
@@ -106,8 +110,8 @@ where every account was kept before 20.0. Save Account and Export Session
 write their files the same way: whole or not at all, readable by you alone.
 
 Lenslet's own changes (Allow for a role, a raised timeout or memory size, a
-table billed per request, a longer visibility timeout) are listed in the
-run's summary as **active local fixes**, each with the code that makes it
+table billed per request, a longer visibility timeout) are listed under a
+run's **Changes** as **local fixes**, each with the code that makes it
 yours and **Take Back**. When your code sets the same thing itself, or gives
 the role a policy of its own that allows the same, Lenslet's change retires
 and says so.
@@ -126,11 +130,12 @@ lenslet resources               # current local AWS inventory
 ```
 
 Every command is in the menu bar (macOS) or the main menu (☰), with its
-shortcut, and on the context menu of what it acts on: Find (⌘F), Clear Calls
-(⌘K), New Empty Account (⇧⌘N), Open Account (⌘O), Save Account (⌘S), Copy as
+shortcut, and on the context menu of what it acts on: Search or Do (⌘K),
+Filter Calls (⌘F), Clear Calls (⇧⌘K), New Empty Account (⇧⌘N), Open Account (⌘O), Save Account (⌘S), Copy as
 AWS CLI (⇧⌘C), Export Session (⌘E), Save IAM Policy (⇧⌘S). On Linux and
 Windows the shortcuts that the terminal's shell needs take Ctrl+Shift
-instead (Find is Ctrl+Shift+F, Save Account Ctrl+Shift+S), so Ctrl+R, Ctrl+K
+instead (Filter Calls is Ctrl+Shift+F, Save Account Ctrl+Shift+S, and
+Search or Do Ctrl+Shift+P), so Ctrl+R, Ctrl+K
 and the rest still reach your shell.
 
 ## Services

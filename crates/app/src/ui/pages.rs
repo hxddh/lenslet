@@ -6,181 +6,140 @@ use nsh_base::{DataTableColumn, DataTablePress, DataTableRows};
 use nsh_core::prelude::*;
 use std::sync::Arc;
 
-use super::{Page, Ui, calls, engine, sidebar::service_title, style::*, t, ts};
-use crate::{
-    resources::{Contents, clock},
-    session::Resource,
+use super::{
+    Page, Preview, Ui, calls, engine,
+    run::{count, took},
+    sidebar::service_title,
+    style::*,
+    t,
+    timeline::Scale,
+    ts,
 };
+use crate::resources::Contents;
 
 // -- Welcome ---------------------------------------------------------------------
 
 /// Before anything happened: what Lenslet is and how to start, in one step.
 pub fn welcome(ui: Ui) -> AnyElement {
-    scroll().flex_1().child(welcome_steps(ui)).into_element()
-}
-
-fn welcome_steps(ui: Ui) -> impl IntoElement {
-    let project = std::rc::Rc::new(crate::project::test_commands(
-        &crate::shell::default_folder(),
-    ));
-    let has_project = !project.is_empty();
-    let example_owned = move |command: String, about: fn() -> String| {
+    // The project's own tests, as it says to run them, before any example.
+    let project = crate::project::test_commands(&crate::shell::default_folder());
+    let example = move |command: String, about: String| {
         let run = command.clone();
-        nsh_base::button()
-            .on_press(move || {
-                ui.terminal.set(true);
-                ui.run.set(Some(run.clone()));
-            })
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(8.0))
-            .bg(fill_bg())
-            .hover(|s| s.bg(hover_bg()))
-            .child(icon(Icon::Terminal, 15.0))
-            .child(text(command).font_family(MONO).text_size(px(12.0)).flex_1())
-            .child(text(about).text_size(small()).text_color(secondary_text()))
+        pressable(move || ui.type_command(&run))
+            .gap(px(12.0))
+            .px(px(12.0))
+            .h(px(42.0))
+            .child(icon(Icon::Terminal, 16.0))
+            .child(mono(command).flex_1().truncate())
+            .child(note(about).text_color(ink3()))
+            .child(icon_in(Icon::Next, 13.0, ink3))
     };
-    let example = move |command: &'static str, about: fn() -> String| {
-        nsh_base::button()
-            .on_press(move || {
-                ui.terminal.set(true);
-                ui.run.set(Some(command.to_string()));
-            })
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(8.0))
-            .bg(fill_bg())
-            .hover(|s| s.bg(hover_bg()))
-            .child(icon(Icon::Terminal, 15.0))
-            .child(text(command).font_family(MONO).text_size(px(12.0)).flex_1())
-            .child(text(about).text_size(small()).text_color(secondary_text()))
+    let rows = |rows: Vec<AnyElement>| {
+        let mut box_ = view()
+            .rounded(card_radius())
+            .border_1()
+            .border_color(line2())
+            .overflow_hidden();
+        for (i, row) in rows.into_iter().enumerate() {
+            if i > 0 {
+                box_ = box_.child(hairline());
+            }
+            box_ = box_.child(row);
+        }
+        box_
     };
-    view()
-        .p(px(36.0))
-        .gap(px(18.0))
-        .max_w(px(720.0))
+    let part = |title: String| view().gap(px(8.0)).child(section(title));
+    let mut page = view()
+        .w_full()
+        .max_w(px(640.0))
+        .px(px(22.0))
+        .pt(px(10.0))
+        .pb(px(28.0))
+        .gap(px(26.0))
         .child(
             view()
-                .gap(px(6.0))
-                .child(mark(44.0))
+                .child(mark(60.0))
+                .child(title(move || ts("Your local AWS account is ready", "本地 AWS 账户已就绪")).pt(px(14.0)))
                 .child(
-                    text(move || ts("Your local AWS account is ready", "你的本地 AWS 账户已就绪"))
-                        .text_size(px(22.0))
-                        .font_weight(FontWeight::BOLD),
-                )
-                .child(
-                    text(move || {
-                        format!(
-                            "{} {} {}",
-                            t("S3, DynamoDB, SQS, Lambda and fourteen more services, on", "S3、DynamoDB、SQS、Lambda 等 18 个服务，运行在"),
-                            engine().endpoint(),
-                            t("— in memory, in this app.", "——在内存里，就在这个应用中。"),
-                        )
+                    words(move || {
+                        let n = crate::emulator::SERVICES.len();
+                        match super::lang().get() {
+                            super::Lang::Zh => format!(
+                                "S3、DynamoDB、SQS、Lambda 等 {n} 个服务，就在这个应用里运行。下方终端已经指向它：运行你的代码，每次调用、失败的原因和所需的权限都会显示在这里。"
+                            ),
+                            super::Lang::En => format!(
+                                "S3, DynamoDB, SQS, Lambda and {} more services, running inside this app. The terminal below already points at them: run your code, and every call, why it failed and the permissions it needed show here.",
+                                n - 4
+                            ),
+                        }
                     })
-                    .text_size(body())
-                    .text_color(secondary_text()),
+                    .pt(px(6.0))
+                    .text_color(ink2()),
                 ),
-        )
-        .child(when(
-            || super::last_account().is_some(),
-            move || {
-                // The account kept as Lenslet last ran: offered, never opened unasked.
-                nsh_base::button()
-                    .on_press(move || ui.open_last_account())
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(fill_bg())
-                    .hover(|s| s.bg(hover_bg()))
-                    .child(icon(Icon::Restart, 15.0))
-                    .child(
-                        text(move || ts("Open the account from last time", "打开上次的账户"))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1(),
-                    )
-                    .child(
-                        text(move || {
-                            let saved = super::last_account().map(|(_, at)| super::ago(*at)).unwrap_or_default();
-                            match super::lang().get() {
-                                super::Lang::Zh => format!("{saved}保存"),
-                                super::Lang::En => format!("saved {saved}"),
-                            }
-                        })
-                        .text_size(small())
-                        .text_color(secondary_text()),
-                    )
-            },
-        ))
-        .child(when(super::kept_elsewhere, move || {
-            text(move || {
-                ts(
-                    "Another Lenslet window keeps its account for next time; this one does not. Save it to keep it (File → Save Account).",
-                    "另一个 Lenslet 窗口会保留它的账户供下次打开；这个窗口不会。要保留这个账户，请保存它（文件 → 保存账户）。",
-                )
-            })
-            .text_size(small())
-            .text_color(secondary_text())
-        }))
-        // The project's own tests, as it says to run them: the first run.
-        .child(when(
-            has_project,
-            move || {
-                let mut row = view()
-                    .gap(px(8.0))
-                    .child(section(|| ts("Run this project's tests", "运行这个项目的测试")));
-                for command in project.iter().cloned() {
-                    row = row.child(example_owned(command, || ts("in the terminal below", "在下方终端里")));
-                }
-                row
-            },
-        ))
-        .child(
-            view()
-                .gap(px(8.0))
-                .child(section(|| ts("Run your code in the terminal below", "在下方终端里运行你的代码")))
+        );
+    if let Some((_, saved)) = super::last_account() {
+        // Offered, never opened unasked.
+        let saved = super::ago(*saved);
+        page = page.child(rows(vec![
+            pressable(move || ui.open_last_account())
+                .gap(px(12.0))
+                .px(px(12.0))
+                .h(px(46.0))
+                .child(icon(Icon::Rewind, 17.0))
                 .child(
-                    text(move || {
-                        ts(
-                            "It is already pointed here: any AWS SDK or the AWS CLI you run there talks to this account. Try:",
-                            "它已经指向这里：在终端里运行的任何 AWS SDK 或 AWS CLI 都会访问这个账户。试试：",
-                        )
-                    })
-                    .text_size(body()),
+                    words(move || ts("Open the account from last time", "打开上次的账户"))
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_1(),
                 )
-                .child(example("aws s3 mb s3://demo-bucket", || ts("create a bucket", "创建存储桶")))
-                .child(example(
-                    "aws sqs create-queue --queue-name jobs",
-                    || ts("create a queue", "创建队列"),
-                ))
-                .child(example(
-                    "aws dynamodb create-table --table-name orders --attribute-definitions AttributeName=id,AttributeType=S --key-schema AttributeName=id,KeyType=HASH --billing-mode PAY_PER_REQUEST",
-                    || ts("create a table", "创建表"),
-                )),
+                .child(note(saved).text_color(ink3()))
+                .child(icon_in(Icon::Next, 13.0, ink3))
+                .into_element(),
+        ]));
+    }
+    if super::kept_elsewhere() {
+        page = page.child(note(move || {
+            ts(
+                "Another Lenslet window keeps its account for next time; this one does not. To keep this one, save it (File → Save Account).",
+                "另一个 Lenslet 窗口会保留它的账户供下次打开；这个窗口不会。要保留这个账户，请保存它（文件 → 保存账户）。",
+            )
+        }));
+    }
+    if !project.is_empty() {
+        page = page.child(
+            part(ts("This project's tests", "这个项目的测试")).child(rows(
+                project
+                    .into_iter()
+                    .map(|command| example(command, String::new()).into_element())
+                    .collect(),
+            )),
+        );
+    }
+    page = page
+        .child(
+            part(ts("Or try one of these", "或者先试试")).child(rows(vec![
+                example("aws s3 mb s3://demo-bucket".into(), ts("a bucket", "创建存储桶"))
+                    .into_element(),
+                example("aws sqs create-queue --queue-name jobs".into(), ts("a queue", "创建队列"))
+                    .into_element(),
+                example(
+                    "aws dynamodb create-table --table-name orders --attribute-definitions AttributeName=id,AttributeType=S --key-schema AttributeName=id,KeyType=HASH --billing-mode PAY_PER_REQUEST".into(),
+                    ts("a table", "创建表"),
+                )
+                .into_element(),
+            ])),
         )
         .child(
-            view()
-                .gap(px(8.0))
-                .child(section(|| ts("Or from any shell", "或者在任何终端里")))
+            part(ts("From any other shell", "在其他终端里"))
+                .child(code_block(engine().env()))
                 .child(
-                    text(move || engine().env())
-                        .font_family(MONO)
-                        .text_size(px(12.0))
-                        .selectable(true)
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(fill_bg()),
-                )
-                .child(view().flex_row().child(push_button(|| ts("Copy Environment", "复制环境变量"), move || ui.copy_env()))),
-        )
+                    view()
+                        .flex_row()
+                        .child(push_button(ts("Copy Environment", "复制环境变量"), move || {
+                            ui.copy_env()
+                        })),
+                ),
+        );
+    scroll().flex_1().child(page).into_element()
 }
 
 fn col(key: &str, title: String, width: f32) -> DataTableColumn {
@@ -193,7 +152,10 @@ fn col(key: &str, title: String, width: f32) -> DataTableColumn {
     c
 }
 
-/// A small read-only table, as tall as its rows.
+const HEAD: f32 = 32.0;
+const LINE: f32 = 34.0;
+
+/// A read-only table, as tall as its rows up to a dozen.
 fn table_of(
     columns: impl Fn() -> Vec<DataTableColumn> + 'static,
     data: impl Fn() -> DataTableRows + 'static,
@@ -201,27 +163,22 @@ fn table_of(
     rows: impl Fn() -> usize + 'static,
 ) -> impl IntoElement {
     let mut classes = nsh_base::DataTableClasses::default();
-    classes.header_cell = Some("text-[11px] font-medium text-muted-foreground px-2".into());
-    classes.cell = Some("px-2".into());
-    classes.row_hover = Some("bg-black/[0.03] dark:bg-white/[0.04]".into());
+    classes.header = Some("bg-transparent".into());
+    classes.header_cell = Some("text-[12px] font-medium text-muted-foreground px-[10px]".into());
+    classes.cell = Some("px-[10px] font-mono text-[12px]".into());
+    classes.row_hover = Some("bg-black/[0.045] dark:bg-white/[0.06]".into());
+    classes.row_selected = Some("bg-[#4f4bd8]/[0.085] dark:bg-[#8f8cff]/[0.16]".into());
     nsh_base::data_table()
         .columns(columns)
         .data(data)
-        .row_height(px(24.0))
-        .header_height(px(26.0))
-        .stripe(true)
+        .row_height(px(LINE))
+        .header_height(px(HEAD))
+        .row_selectable(true)
         .resizable_columns(true)
-        .text_size(px(12.5))
+        .text_size(px(12.0))
         .classes(classes)
-        .on_row_press(move |p: &DataTablePress| {
-            if p.clicks == 2 {
-                on_open(p.row as usize)
-            }
-        })
-        .h(move || px(26.0 + 24.0 * rows().clamp(1, 14) as f32 + 2.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(separator())
+        .on_row_press(move |p: &DataTablePress| on_open(p.row as usize))
+        .h(move || px(HEAD + LINE * rows().clamp(1, 12) as f32 + 2.0))
 }
 
 // -- One resource -------------------------------------------------------------
@@ -242,7 +199,11 @@ pub fn resource(ui: Ui) -> AnyElement {
         })
     });
     let contents = signal(None::<Contents>);
-    let preview = signal(None::<(String, String)>);
+    let show = move |title: String, body: String| {
+        ui.selected.set(None);
+        ui.inspector.set(true);
+        ui.preview.set(Some(Preview { title, body }));
+    };
     let fetch_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let preview_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
     // Fetch what it holds when it is opened, and again when what exists
@@ -277,7 +238,7 @@ pub fn resource(ui: Ui) -> AnyElement {
             fetch_seq.set(fetch_seq.get().wrapping_add(1));
             preview_seq.set(preview_seq.get().wrapping_add(1));
             contents.set(None);
-            preview.set(None);
+            ui.preview.set(None);
         });
     }
     {
@@ -291,7 +252,7 @@ pub fn resource(ui: Ui) -> AnyElement {
     effect(move || {
         if which.get().is_some() && holder.with(|h| h.is_none()) {
             contents.set(None);
-            preview.set(None);
+            ui.preview.set(None);
         }
     });
     let touched = computed(move || {
@@ -304,14 +265,9 @@ pub fn resource(ui: Ui) -> AnyElement {
                 .rev()
                 .filter(|c| c.touches(service, &name))
                 .take(200)
-                .map(|c| {
-                    (
-                        c.seq,
-                        clock(c.at_ms),
-                        c.operation.clone(),
-                        calls::status_text(c),
-                        c.failed(),
-                    )
+                .map(|c| calls::Row {
+                    call: c.clone(),
+                    depth: 0,
                 })
                 .collect::<Vec<_>>()
         })
@@ -325,206 +281,116 @@ pub fn resource(ui: Ui) -> AnyElement {
         ui.snap
             .with(|s| super::health::of(&s.calls, &s.resources, service, &name))
     });
-    let link = move |label: Box<dyn Fn(&super::health::Health) -> String>,
-                     on_press: Box<dyn Fn(&super::health::Health)>| {
-        nsh_base::button()
-            .on_press(move || health.with_untracked(|h| on_press(h)))
-            .rounded(radius())
-            .hover(|s| s.bg(hover_bg()))
-            .child(
-                text(move || health.with(|h| label(h)))
-                    .text_size(small())
-                    .text_color(accent()),
-            )
-    };
-    let plain = move |label: Box<dyn Fn(&super::health::Health) -> String>| {
-        text(move || health.with(|h| label(h)))
-            .text_size(small())
-            .text_color(secondary_text())
-    };
-    // The `i`th queue or function `pick` names, opening its page in
-    // `service`; the first one led by `lead`.
-    let queue_link = move |pick: fn(&super::health::Queue) -> Vec<String>,
-                           i: usize,
-                           lead: fn() -> String,
-                           service: &'static str| {
-        when(
-            move || health.with(|h| h.queue.as_ref().is_some_and(|q| pick(q).len() > i)),
-            move || {
-                link(
-                    Box::new(move |h| {
-                        let name = h
-                            .queue
-                            .as_ref()
-                            .and_then(|q| pick(q).get(i).cloned())
-                            .unwrap_or_default();
-                        if i == 0 {
-                            format!("{} {name}", lead())
-                        } else {
-                            name
-                        }
-                    }),
-                    Box::new(move |h| {
-                        if let Some(name) = h.queue.as_ref().and_then(|q| pick(q).get(i).cloned()) {
-                            ui.page.set(Page::Resource(service, name));
-                        }
-                    }),
-                )
-            },
-        )
-    };
-    let overview = when(
-        move || health.with(|h| h.calls > 0 || h.queue.is_some()),
-        move || {
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(plain(Box::new(|h| {
-                    let mut parts = Vec::new();
-                    if h.calls > 0 {
-                        parts.push(match super::lang().get() {
-                            super::Lang::Zh => format!("{} 次调用", h.calls),
-                            super::Lang::En => {
-                                format!("{} call{}", h.calls, if h.calls == 1 { "" } else { "s" })
-                            }
-                        });
-                    }
-                    if h.failed > 0 {
-                        parts.push(format!("{} {}", h.failed, t("failed", "次失败")));
-                    }
-                    if h.throttled > 0 {
-                        parts.push(format!("{} {}", h.throttled, t("throttled", "次被限流")));
-                    }
-                    if let Some(r) = &h.runs {
-                        let mut run = match super::lang().get() {
-                            super::Lang::Zh => format!("运行 {} 次", r.count),
-                            super::Lang::En => {
-                                format!("{} run{}", r.count, if r.count == 1 { "" } else { "s" })
-                            }
-                        };
-                        if r.p95_ms > 0.0 {
-                            run.push_str(&format!(
-                                " · p95 {}",
-                                crate::functions::ms_label(r.p95_ms)
-                            ));
-                        }
-                        if r.cold > 0 {
-                            run.push_str(&match super::lang().get() {
-                                super::Lang::Zh => format!(" · 冷启动 {} 次", r.cold),
-                                super::Lang::En => format!(
-                                    " · {} cold start{}",
-                                    r.cold,
-                                    if r.cold == 1 { "" } else { "s" }
-                                ),
-                            });
-                        }
-                        if let Some((used, of)) = r.memory {
-                            run.push_str(&format!(" · {used} / {of} MB"));
-                        }
-                        parts.push(run);
-                    }
-                    parts.join(" · ")
-                })))
-                .child(when(
-                    move || health.with(|h| h.last_failure.is_some()),
-                    move || {
-                        link(
-                            Box::new(|h| {
-                                h.last_failure
-                                    .as_ref()
-                                    .map(|(_, what)| {
-                                        format!("{} {what}", t("Last failure:", "最近一次失败："))
-                                    })
-                                    .unwrap_or_default()
-                            }),
-                            Box::new(move |h| {
-                                if let Some((seq, _)) = h.last_failure {
-                                    ui.show_call(seq);
-                                }
-                            }),
-                        )
-                    },
-                ))
-                .child(queue_link(
-                    |q| q.redrive.iter().cloned().collect(),
-                    0,
-                    || ts("Failed messages go to", "失败的消息进入"),
-                    "sqs",
-                ))
-                .child(queue_link(
-                    |q| q.dead_letter_of.clone(),
-                    0,
-                    || ts("Dead-letter queue of", "是以下队列的死信队列："),
-                    "sqs",
-                ))
-                .child(queue_link(
-                    |q| q.dead_letter_of.clone(),
-                    1,
-                    String::new,
-                    "sqs",
-                ))
-                .child(queue_link(
-                    |q| q.dead_letter_of.clone(),
-                    2,
-                    String::new,
-                    "sqs",
-                ))
-                .child(queue_link(
-                    |q| q.consumers.clone(),
-                    0,
-                    || ts("Taken by", "消费者："),
-                    "lambda",
-                ))
-                .child(queue_link(
-                    |q| q.consumers.clone(),
-                    1,
-                    String::new,
-                    "lambda",
-                ))
-                .child(queue_link(
-                    |q| q.consumers.clone(),
-                    2,
-                    String::new,
-                    "lambda",
-                ))
-        },
-    );
+    let asides = dynamic(move || {
+        let h = health.get();
+        let zh = super::lang().get() == super::Lang::Zh;
+        let mut line = view().flex_row().flex_wrap().gap_x(px(16.0)).pt(px(4.0));
+        let mut parts = Vec::new();
+        if h.failed > 0 {
+            parts.push(format!("{} {}", h.failed, t("failed", "次失败")));
+        }
+        if h.throttled > 0 {
+            parts.push(format!("{} {}", h.throttled, t("throttled", "次被限流")));
+        }
+        if let Some(r) = &h.runs {
+            parts.push(if zh {
+                format!("运行 {} 次", r.count)
+            } else {
+                count(r.count, "run", "runs", "")
+            });
+            if r.p95_ms > 0.0 {
+                parts.push(format!("p95 {}", took(r.p95_ms.round() as u64)));
+            }
+            if r.cold > 0 {
+                parts.push(if zh {
+                    format!("冷启动 {} 次", r.cold)
+                } else {
+                    count(r.cold, "cold start", "cold starts", "")
+                });
+            }
+            if let Some((used, of)) = r.memory {
+                parts.push(format!("{used} / {of} MB"));
+            }
+        }
+        if !parts.is_empty() {
+            line = line.child(note(parts.join(" · ")));
+        }
+        if let Some((seq, what)) = h.last_failure {
+            line = line.child(link(
+                format!("{} {what}", t("Last failure:", "最近一次失败：")),
+                move || ui.pick(seq),
+            ));
+        }
+        if let Some(q) = h.queue {
+            let mut named = |lead: String, names: Vec<String>, service: &'static str| {
+                for (i, name) in names.into_iter().take(3).enumerate() {
+                    let label = if i == 0 {
+                        format!("{lead} {name}")
+                    } else {
+                        name.clone()
+                    };
+                    let row = std::mem::replace(&mut line, view());
+                    line = row.child(link(label, move || {
+                        ui.open(Page::Resource(service, name.clone()))
+                    }));
+                }
+            };
+            named(
+                ts("Failed messages go to", "失败的消息进入"),
+                q.redrive.into_iter().collect(),
+                "sqs",
+            );
+            named(
+                ts("Dead-letter queue of", "死信来自"),
+                q.dead_letter_of,
+                "sqs",
+            );
+            named(ts("Taken by", "消费者"), q.consumers, "lambda");
+        }
+        line
+    });
+    let of = which.get_untracked().map_or("s3", |w| w.0);
     let header = view()
         .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .child(dynamic(move || {
-            let service = which.get().map(|w| w.0).unwrap_or("s3");
-            icon_colored(Icon::of_service(service), 26.0, accent())
-        }))
+        .items_start()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w(px(38.0))
+                .h(px(38.0))
+                .mt(px(2.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(9.0))
+                .bg(sink())
+                .child(icon_in(Icon::of_service(of), 21.0, accent)),
+        )
         .child(
             view()
                 .flex_1()
                 .child(
-                    text(move || which.get().map(|w| w.1).unwrap_or_default())
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .selectable(true),
+                    title(move || which.get().map(|w| w.1).unwrap_or_default()).selectable(true),
                 )
                 .child(
-                    text(move || {
+                    note(move || {
                         holder
                             .get()
                             .map(|(s, r)| {
-                                if r.id == r.name || s == "monitoring" {
-                                    service_title(s)
-                                } else {
-                                    format!("{} · {}", service_title(s), r.id)
+                                let mut parts = vec![service_title(s)];
+                                parts.extend(
+                                    r.count.map(|n| super::sidebar::count_label(s, n)),
+                                );
+                                parts.extend(r.region.clone());
+                                if r.id != r.name && s != "monitoring" {
+                                    parts.push(r.id);
                                 }
+                                parts.join(" · ")
                             })
                             .unwrap_or_else(|| ts("No longer exists", "已不存在"))
                     })
-                    .text_size(small())
-                    .text_color(secondary_text())
                     .selectable(true),
-                ),
+                )
+                .child(asides),
         )
         .child(push_button(
             || ts("Copy Name", "复制名称"),
@@ -535,11 +401,11 @@ pub fn resource(ui: Ui) -> AnyElement {
                 }
             },
         ))
-        .child(push_button(
-            || ts("Refresh", "刷新"),
-            move || {
-                fetch();
-            },
+        .child(tool_button(
+            Icon::Restart,
+            || ts("Read it again", "重新读取"),
+            || false,
+            move || fetch(),
         ));
 
     let fields = each(
@@ -550,21 +416,10 @@ pub fn resource(ui: Ui) -> AnyElement {
             let label = move || super::label(&label);
             view()
                 .flex_row()
-                .gap(px(10.0))
-                .py(px(2.0))
-                .child(
-                    text(label)
-                        .w(px(150.0))
-                        .text_size(small())
-                        .text_color(secondary_text()),
-                )
-                .child(
-                    text(move || field.get().1)
-                        .flex_1()
-                        .text_size(small())
-                        .font_family(MONO)
-                        .selectable(true),
-                )
+                .gap(px(12.0))
+                .py(px(3.0))
+                .child(note(label).w(px(150.0)).flex_shrink_0().text_color(ink3()))
+                .child(mono(move || field.get().1).flex_1().selectable(true))
         },
     );
     let value = when(
@@ -573,18 +428,11 @@ pub fn resource(ui: Ui) -> AnyElement {
             view()
                 .gap(px(6.0))
                 .child(section(|| ts("Value", "值")))
-                .child(
-                    text(move || {
-                        contents
-                            .with(|c| c.as_ref().and_then(|c| c.text.clone()).unwrap_or_default())
-                    })
-                    .font_family(MONO)
-                    .text_size(px(11.5))
-                    .selectable(true)
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(fill_bg()),
-                )
+                .child(dynamic(move || {
+                    json_block(contents.with(|c| {
+                        c.as_ref().and_then(|c| c.text.clone()).unwrap_or_default()
+                    }))
+                }))
         },
     );
     let rows_table = when(
@@ -613,13 +461,12 @@ pub fn resource(ui: Ui) -> AnyElement {
                         }))
                         .child(view().flex_1())
                         .child(
-                            text(move || {
+                            note(move || {
                                 let more =
                                     contents.with(|c| c.as_ref().is_some_and(|c| c.truncated));
                                 format!("{}{}", n(), if more { "+" } else { "" })
                             })
-                            .text_size(small())
-                            .text_color(tertiary_text()),
+                            .text_color(ink3()),
                         ),
                 )
                 .child(table_of(
@@ -687,7 +534,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                                     if preview_seq.get() == seq
                                         && untracked(|| which.try_get()) == Some(asked)
                                     {
-                                        preview.set(Some((key, text)));
+                                        show(key, text);
                                     }
                                 });
                             }
@@ -705,7 +552,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                                     } else {
                                         format!("{} {id}", t("Message", "消息"))
                                     };
-                                    preview.set(Some((title, pretty_if_json(&body))));
+                                    show(title, pretty_if_json(&body));
                                 }
                             }
                             "dynamodb" => {
@@ -726,8 +573,8 @@ pub fn resource(ui: Ui) -> AnyElement {
                                     }
                                     Some((title, lines.join("\n")))
                                 });
-                                if let Some(item) = item {
-                                    preview.set(Some(item));
+                                if let Some((title, body)) = item {
+                                    show(title, body);
                                 }
                             }
                             "logs" => {
@@ -737,8 +584,8 @@ pub fn resource(ui: Ui) -> AnyElement {
                                     let msg = row.get(1)?.clone();
                                     Some((time, pretty_if_json(&msg)))
                                 });
-                                if let Some(event) = event {
-                                    preview.set(Some(event));
+                                if let Some((title, body)) = event {
+                                    show(title, body);
                                 }
                             }
                             _ => {}
@@ -748,107 +595,72 @@ pub fn resource(ui: Ui) -> AnyElement {
                 ))
         },
     );
-    let object = when(
-        move || preview.with(|p| p.is_some()),
-        move || {
-            view()
-                .gap(px(6.0))
-                .child(section(move || {
-                    preview.with(|p| p.as_ref().map(|p| p.0.clone()).unwrap_or_default())
-                }))
-                .child(
-                    text(move || {
-                        preview.with(|p| p.as_ref().map(|p| p.1.clone()).unwrap_or_default())
-                    })
-                    .font_family(MONO)
-                    .text_size(px(11.5))
-                    .selectable(true)
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(fill_bg()),
-                )
-        },
-    );
+    // The calls that touched it, newest first, drawn as the list of calls is.
+    let scale = computed(move || {
+        touched.with(|t| Scale::slowest(t.iter().map(|r| r.call.as_ref())))
+    });
     let calls_list = each(
         move || touched.get(),
-        |c: &(usize, String, String, String, bool)| c.0,
-        move |row, _| {
-            let (seq, time, operation, _, _) = row.get_untracked();
-            nsh_base::button()
-                .on_press(move || ui.show_call(seq))
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .px(px(8.0))
-                .h(px(24.0))
-                .rounded(radius())
-                .hover(|s| s.bg(hover_bg()))
-                .child(
-                    text(time)
-                        .font_family(MONO)
-                        .text_size(small())
-                        .text_color(secondary_text()),
-                )
-                .child(text(operation).flex_1().text_size(body()))
-                .child(
-                    text(move || row.get().3)
-                        .text_size(small())
-                        .text_color(move || if row.get().4 { red() } else { secondary_text() }),
-                )
+        |r: &calls::Row| r.call.seq,
+        move |held, _| {
+            view()
+                .mx(px(-10.0))
+                .child(calls::row(ui, move || Some(held.get()), move || scale.get()))
         },
     );
     scroll()
         .flex_1()
         .child(
             view()
-                .p(px(24.0))
-                .gap(px(18.0))
+                .px(px(22.0))
+                .pt(px(2.0))
+                .pb(px(24.0))
+                .gap(px(20.0))
                 .child(header)
-                .child(overview)
                 .child(when(
                     move || {
                         let exists = holder.with(|h| h.is_some());
                         contents.with(|c| state(exists, c.as_ref())) != State::Shown
                     },
                     move || {
-                        text(move || {
+                        nothing(move || {
                             let exists = holder.with(|h| h.is_some());
                             match contents.with(|c| state(exists, c.as_ref())) {
-                                State::Loading => ts("Loading…", "加载中…"),
+                                State::Loading => ts("Reading…", "正在读取…"),
                                 State::Gone => {
-                                    ts("This resource no longer exists.", "此资源已不存在。")
+                                    ts("This resource no longer exists.", "这个资源已不存在。")
                                 }
-                                State::Empty | State::Shown => {
-                                    ts("Nothing in it.", "里面没有内容。")
-                                }
+                                State::Empty | State::Shown => ts("Nothing in it.", "里面是空的。"),
                             }
                         })
-                        .text_size(body())
-                        .text_color(tertiary_text())
                     },
                 ))
                 .child(super::charts::charts(move || {
                     contents.with(|c| c.as_ref().map(|c| c.charts.clone()).unwrap_or_default())
                 }))
-                .child(view().gap(px(2.0)).child(fields))
+                .child(view().child(fields))
                 .child(value)
                 .child(rows_table)
                 .child(super::charts::more(move || {
                     contents.with(|c| c.as_ref().and_then(|c| c.more.clone()))
                 }))
-                .child(object)
                 .child(
                     view()
-                        .gap(px(6.0))
-                        .child(section(|| ts("Calls that touched it", "访问过它的调用")))
+                        .child(
+                            section(move || {
+                                let n = touched.with(|t| t.len());
+                                let all = ts("Calls that touched it", "访问过它的调用");
+                                match n {
+                                    0 => all,
+                                    n => format!("{all}  {n}"),
+                                }
+                            })
+                            .pb(px(6.0)),
+                        )
                         .child(calls_list)
                         .child(when(
                             move || touched.with(|t| t.is_empty()),
-                            move || {
-                                text(move || ts("None in this list", "列表里没有"))
-                                    .text_size(body())
-                                    .text_color(tertiary_text())
-                            },
+                            move || nothing(|| ts("None so far", "还没有")),
                         )),
                 ),
         )
@@ -917,9 +729,4 @@ mod tests {
         assert_eq!(state(false, None), State::Gone);
         assert_eq!(state(false, Some(&full)), State::Gone);
     }
-}
-
-#[allow(dead_code)]
-fn unused(_: Resource) -> &'static str {
-    t("", "")
 }

@@ -5115,12 +5115,13 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lenslet"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "aws-emulator-engine",
  "aws-emulator-server",
  "aws-emulator-smithy-server-runtime",
  "bytes",
+ "chrono",
  "flate2",
  "http",
  "http-body-util",
@@ -5161,7 +5162,7 @@ dependencies = [
 
 [[package]]
 name = "lenslet-core"
-version = "21.0.0"
+version = "22.0.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",

@@ -18,6 +18,7 @@ lenslet-core = { path = "../core" }
 nsh-core = "=0.10.1"
 nsh-base = "=0.10.1"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }

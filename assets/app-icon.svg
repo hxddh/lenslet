@@ -1,23 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1C2540"/>
-      <stop offset="1" stop-color="#0A0F1E"/>
+    <linearGradient id="tile" x1=".2" y1="0" x2=".8" y2="1">
+      <stop offset="0" stop-color="#6F6BF5"/><stop offset="1" stop-color="#332FA6"/>
     </linearGradient>
-    <linearGradient id="lens" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
-      <stop offset="0" stop-color="#8B8CFB"/>
-      <stop offset="1" stop-color="#22D3EE"/>
+    <linearGradient id="glass" x1="0" y1="0" x2="1" y2=".25">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#CFCDFF"/>
     </linearGradient>
-    <radialGradient id="glow" cx="0.5" cy="0.42" r="0.5">
-      <stop offset="0" stop-color="#3B4CCA" stop-opacity="0.35"/>
-      <stop offset="1" stop-color="#3B4CCA" stop-opacity="0"/>
-    </radialGradient>
+    <linearGradient id="light" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".1"/><stop offset="1" stop-color="#FFFFFF" stop-opacity=".55"/>
+    </linearGradient>
   </defs>
   <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#glow)"/>
-  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="3"/>
-  <circle cx="512" cy="512" r="248" fill="none" stroke="url(#lens)" stroke-width="60"/>
-  <path d="M381 302 V616 H737" fill="none" stroke="#FFFFFF" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="381" cy="302" r="62" fill="#FFFFFF"/>
-  <circle cx="737" cy="616" r="62" fill="#22D3EE"/>
+  <path d="M416 236L708 512L416 788Z" fill="url(#light)"/>
+  <path d="M416 236A382 382 0 0 1 416 788A382 382 0 0 1 416 236Z" fill="url(#glass)" stroke="url(#glass)" stroke-width="22" stroke-linejoin="round"/>
+  <circle cx="708" cy="512" r="52" fill="#7DF0FF"/>
 </svg>
