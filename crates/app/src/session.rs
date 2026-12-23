@@ -12,6 +12,8 @@ use std::{
 
 use lenslet_core::access::Access;
 
+pub use crate::resource_id::ResourceId;
+
 /// One AWS call, as the window shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Call {
@@ -87,39 +89,54 @@ impl Call {
             })
     }
 
+    /// About how much memory it takes: its bodies and headers.
+    fn size(&self) -> usize {
+        let of = |e: &Exchange| {
+            e.body.len()
+                + e.raw.as_ref().map_or(0, |r| r.len())
+                + e.headers
+                    .iter()
+                    .map(|(n, v)| n.len() + v.len() + 48)
+                    .sum::<usize>()
+        };
+        std::mem::size_of::<Call>()
+            + self.path.len()
+            + of(&self.request)
+            + of(&self.response)
+            + self
+                .failure
+                .as_ref()
+                .and_then(|f| f.message.as_ref())
+                .map_or(0, String::len)
+    }
+
     /// A retry of an earlier attempt of the same SDK call.
     pub fn is_retry(&self) -> bool {
         self.attempt.is_some_and(|a| a > 1)
     }
 
-    /// Whether the call touched the resource named `name` of `service`.
-    pub fn touches(&self, service: &str, name: &str) -> bool {
+    /// Whether the call touched the resource `id`. A call signed for another
+    /// Region touched another resource, whatever its name.
+    pub fn touches(&self, id: &ResourceId) -> bool {
+        let service = id.service.as_str();
         let service_matches = service.eq_ignore_ascii_case(&self.service)
             || (service.eq_ignore_ascii_case("apigateway")
                 && self.service.eq_ignore_ascii_case("execute-api"));
-        if !service_matches || name.is_empty() {
+        if !service_matches || id.name.is_empty() {
             return false;
         }
-        // Non-default region resources carry a trailing ` (region)` display suffix.
-        let (name, expected_region) = match name.rsplit_once(" (") {
-            Some((base, rest)) if rest.ends_with(')') && !base.is_empty() => {
-                let r = &rest[..rest.len() - 1];
-                if !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                    (base, Some(r))
-                } else {
-                    (name, None)
-                }
-            }
-            _ => (name, None),
-        };
-        if let Some(region) = expected_region
-            && self
-                .region
-                .as_deref()
-                .is_some_and(|r| !r.eq_ignore_ascii_case(region))
+        // A call that says no Region (an unsigned one) can be any's.
+        if let (Some(at), Some(signed)) = (&id.region, &self.region)
+            && !at.eq_ignore_ascii_case(signed)
         {
             return false;
         }
+        // A parameter's path (`/shop/db/url`) is named without its first `/`
+        // in targets and ARNs.
+        let name = match service {
+            "ssm" => id.name.trim_start_matches('/'),
+            _ => id.name.as_str(),
+        };
         let s3 = self.service.eq_ignore_ascii_case("s3");
         // A CloudWatch metric with dimensions is named `Namespace/Metric · K=V`;
         // calls name its `Namespace/Metric` (or `Namespace`).
@@ -142,13 +159,17 @@ impl Call {
             }
             // Match `name` bounded by `/`, `:`, `//` on the left and end, `/`,
             // `:`, or ` ` on the right (covers ARNs, URLs, targets, and
-            // qualified Lambda names like `fn/resize:prod`).
+            // qualified Lambda names like `fn/resize:prod`), or in a list
+            // (`tables: carts, orders`).
             let bytes = s.as_bytes();
             let mut at = 0;
             while let Some(pos) = s[at..].find(name) {
                 let start = at + pos;
                 let end = start + name.len();
-                let left_ok = start == 0 || matches!(bytes[start - 1], b'/' | b':');
+                let left_ok = start == 0
+                    || matches!(bytes[start - 1], b'/' | b':')
+                    || s[..start].ends_with(": ")
+                    || s[..start].ends_with(", ");
                 let right_ok =
                     end == bytes.len() || matches!(bytes[end], b'/' | b':' | b' ' | b',');
                 if left_ok && right_ok {
@@ -195,7 +216,8 @@ pub struct Exchange {
 /// One resource the local AWS holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Resource {
-    /// What the window shows: a bucket's, table's or queue's name.
+    /// A bucket's, table's or queue's name, without its Region: show
+    /// [`Resource::label`], and tell it from others by [`Resource::key`].
     pub name: String,
     /// How the service addresses it, when that is not the name (a queue's
     /// URL, a topic's or state machine's ARN).
@@ -213,6 +235,21 @@ pub struct Resource {
     pub consumers: Vec<String>,
 }
 
+impl Resource {
+    /// Which resource of `service` it is.
+    pub fn key(&self, service: &str) -> ResourceId {
+        ResourceId::new(service, self.region.as_deref(), self.name.clone())
+    }
+
+    /// What to show: its name, and its Region when that is not the default.
+    pub fn label(&self) -> String {
+        match &self.region {
+            Some(region) => format!("{} ({region})", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
 /// The resources one service holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Group {
@@ -228,9 +265,8 @@ pub struct Permission {
     pub calls: Vec<usize>,
 }
 
-#[derive(Default)]
 /// One command run in the terminal, and the calls it made.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Run {
     pub id: u64,
     pub command: String,
@@ -244,10 +280,23 @@ pub struct Run {
     /// undid it): it cannot be rewound to.
     pub undone: bool,
     /// Some of its calls are no longer kept (the list keeps the latest
-    /// 20,000): what is said of it is of the calls that are.
+    /// 20,000, and so many bytes of them): what is said of it is of the
+    /// calls that are.
     pub cut: bool,
     /// The dead-letter queues and the messages each held as it started.
-    pub dead_letters: Vec<(String, u64)>,
+    pub dead_letters: Vec<(ResourceId, u64)>,
+    /// The access keys other than the terminal's that signed calls while it
+    /// ran, and how many calls each did: a command whose code sets keys of
+    /// its own makes calls that are not counted as its.
+    pub own_keys: Vec<(String, usize)>,
+}
+
+impl Run {
+    /// How many calls came in while it ran that were signed with keys other
+    /// than the terminal's.
+    pub fn own_key_calls(&self) -> usize {
+        self.own_keys.iter().map(|(_, n)| n).sum()
+    }
 }
 
 /// A call from outside that changed the account, kept as it was sent, so
@@ -268,10 +317,9 @@ pub struct Sent {
     /// through rewinds, and comes back when the role is created again.
     pub grant: Option<String>,
     /// A fix Lenslet made to a resource (a function's timeout, a table's
-    /// billing, a queue's visibility timeout), named as `service:name`: like
-    /// a grant, it stands through rewinds and comes back when the resource is
+    /// billing, a queue's visibility timeout): like a grant, it stands through rewinds and comes back when the resource is
     /// created again; what your code changes after that wins.
-    pub fix: Option<String>,
+    pub fix: Option<ResourceId>,
 }
 
 impl Sent {
@@ -289,9 +337,9 @@ impl Sent {
         }
     }
 
-    /// The resource this call created, as `service:name`: a function, a
-    /// table, a queue (what a fix can be made to).
-    pub fn created(&self) -> Option<String> {
+    /// The resource this call created: a function, a table, a queue (what a
+    /// fix can be made to).
+    pub fn created(&self) -> Option<ResourceId> {
         self.resource_of(&[
             ("lambda", "CreateFunction", "FunctionName"),
             ("dynamodb", "CreateTable", "TableName"),
@@ -299,9 +347,9 @@ impl Sent {
         ])
     }
 
-    /// The resource whose configuration this call changed, as
-    /// `service:name`: what a standing fix to it stands back from.
-    pub fn changed(&self) -> Option<String> {
+    /// The resource whose configuration this call changed: what a standing
+    /// fix to it stands back from.
+    pub fn changed(&self) -> Option<ResourceId> {
         self.resource_of(&[
             ("lambda", "UpdateFunctionConfiguration", ""),
             ("dynamodb", "UpdateTable", "TableName"),
@@ -309,8 +357,8 @@ impl Sent {
         ])
     }
 
-    /// The resource this call deleted, as `service:name`.
-    pub fn deleted(&self) -> Option<String> {
+    /// The resource this call deleted.
+    pub fn deleted(&self) -> Option<ResourceId> {
         self.resource_of(&[
             ("lambda", "DeleteFunction", ""),
             ("dynamodb", "DeleteTable", "TableName"),
@@ -322,7 +370,7 @@ impl Sent {
     /// one of `operations` (service, operation, field), in whichever wire
     /// its SDK wrote: JSON, a Query form or Smithy RPCv2 CBOR. A function
     /// is named in the address; a queue by its URL, whose last part names it.
-    fn resource_of(&self, operations: &[(&str, &str, &str)]) -> Option<String> {
+    fn resource_of(&self, operations: &[(&str, &str, &str)]) -> Option<ResourceId> {
         let (service, operation) =
             crate::server::operation(&self.method, &self.uri, &self.headers, &self.body);
         let &(_, _, field) = operations
@@ -354,7 +402,7 @@ impl Sent {
         } else {
             name.rsplit([':', '/']).next().unwrap_or(name).to_string()
         };
-        (!name.is_empty()).then(|| format!("{service}:{name}"))
+        (!name.is_empty()).then(|| ResourceId::of_sent(self, &service, &name))
     }
 
     /// The value this call's decoded body explicitly sets for `setting`
@@ -447,10 +495,8 @@ impl Sent {
     /// What a fix sets: its resource and the setting it changes (a later fix
     /// of the same setting to the same resource replaces it, while Timeout and
     /// MemorySize on the same function stand independently).
-    fn fix_key(&self) -> Option<(String, String)> {
-        let target = self.fix.clone()?;
-        let setting = self.fix_setting()?;
-        Some((target, setting.to_string()))
+    pub(crate) fn fix_key(&self) -> Option<(ResourceId, &'static str)> {
+        Some((self.fix.clone()?, self.fix_setting()?))
     }
 
     /// The request, to send again.
@@ -537,9 +583,9 @@ pub struct Override {
 pub enum OverrideKind {
     /// The role allowed these actions, each `action resource`.
     Grant { role: String, allowed: Vec<Access> },
-    /// A setting of a resource (`service:name`) set to a value.
+    /// A setting of a resource set to a value.
     Fix {
-        target: String,
+        target: ResourceId,
         setting: &'static str,
         value: String,
     },
@@ -556,24 +602,29 @@ impl Override {
                 setting,
                 value,
             } => {
-                let name = target.split_once(':').map_or(target.as_str(), |(_, n)| n);
+                let name = &target.name;
+                let client =
+                    crate::copy_as::boto3_client(&target.service, target.region.as_deref());
                 match *setting {
-                    "Timeout" => format!(
-                        "boto3.client(\"lambda\").update_function_configuration(FunctionName=\"{name}\", Timeout={value})"
-                    ),
-                    "MemorySize" => format!(
-                        "boto3.client(\"lambda\").update_function_configuration(FunctionName=\"{name}\", MemorySize={value})"
+                    "Timeout" | "MemorySize" => format!(
+                        "{client}.update_function_configuration(FunctionName=\"{name}\", {setting}={value})"
                     ),
                     "BillingMode" => format!(
-                        "boto3.client(\"dynamodb\").update_table(TableName=\"{name}\", BillingMode=\"{value}\")"
+                        "{client}.update_table(TableName=\"{name}\", BillingMode=\"{value}\")"
                     ),
                     _ => format!(
-                        "boto3.client(\"sqs\").set_queue_attributes(QueueUrl=queue_url, Attributes={{\"{setting}\": \"{value}\"}})  # {name}"
+                        "{client}.set_queue_attributes(QueueUrl=queue_url, Attributes={{\"{setting}\": \"{value}\"}})  # {name}"
                     ),
                 }
             }
         }
     }
+}
+
+/// The key of the fix of `setting` to `target`, to take it back.
+fn fix_override(target: &ResourceId, setting: &str) -> String {
+    let ResourceId { service, name, .. } = target;
+    format!("fix:{service}:{}:{name}:{setting}", target.region())
 }
 
 /// What stands of Lenslet's own changes at the end of `log`.
@@ -598,10 +649,7 @@ pub fn overrides(log: &[Sent]) -> Vec<Override> {
         });
     }
     for sent in standing_fixes(log) {
-        let Some((target, key_setting)) = sent.fix_key() else {
-            continue;
-        };
-        let Some(setting) = sent.fix_setting() else {
+        let Some((target, setting)) = sent.fix_key() else {
             continue;
         };
         let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap_or_default();
@@ -614,7 +662,7 @@ pub fn overrides(log: &[Sent]) -> Vec<Override> {
             .map(str::to_string)
             .unwrap_or_else(|| value.to_string());
         out.push(Override {
-            key: format!("fix:{target}:{key_setting}"),
+            key: fix_override(&target, setting),
             what: OverrideKind::Fix {
                 target,
                 setting,
@@ -637,7 +685,7 @@ pub const TERMINAL_KEY: &str = "lenslet-terminal";
 /// The fixes that stand at the end of `log`, in order: the latest of each
 /// kind for each resource.
 pub fn standing_fixes(log: &[Sent]) -> Vec<&Sent> {
-    let mut standing: Vec<((String, String), &Sent)> = Vec::new();
+    let mut standing: Vec<((ResourceId, &str), &Sent)> = Vec::new();
     for sent in log {
         if let Some(key) = sent.fix_key() {
             standing.retain(|(k, _)| *k != key);
@@ -707,6 +755,9 @@ fn vended_keys(body: &str) -> Vec<String> {
 
 /// The most calls the list keeps; older ones go first.
 const MAX_CALLS: usize = 20_000;
+/// The most memory the calls it keeps may take: their bodies and headers. A
+/// session of large bodies keeps fewer calls.
+const MAX_CALL_BYTES: usize = 256 * 1024 * 1024;
 /// The most request bytes kept to rebuild the account; past it, rewinding is
 /// off until the next new account.
 const MAX_LOG_BYTES: usize = 512 * 1024 * 1024;
@@ -721,8 +772,8 @@ impl Inner {
             {
                 return false;
             }
-            if let Some((target, operation)) = s.fix_key()
-                && format!("fix:{target}:{operation}") == key
+            if let Some((target, setting)) = s.fix_key()
+                && fix_override(&target, setting) == key
             {
                 return false;
             }
@@ -756,18 +807,29 @@ struct Inner {
     /// How many times the log changed: whether the account kept on disk
     /// is behind.
     log_changes: u64,
+    /// What changed the account since it began to be built again: the new
+    /// one must have it too. `None` while none is being built.
+    meanwhile: Option<Meanwhile>,
+    /// The account in use took over from one built again (not an empty one):
+    /// what your code sent to the one before is meant for it as well.
+    carried_on: bool,
     /// Calls found failed after their run ended (a function a notification
     /// invoked, an execution), not yet told.
     late: Vec<usize>,
     /// When your code last changed each `(resource, setting)`: a fix
     /// made again after its resource is created never undoes that.
-    changed: std::collections::HashMap<(String, &'static str), u64>,
+    changed: std::collections::HashMap<(ResourceId, &'static str), u64>,
     /// Lenslet's standing changes in `log`, cached so snapshots never scan `log`.
     overrides: Arc<Vec<Override>>,
     /// Lenslet's changes your code took over since the run began.
     retired: Vec<Override>,
     /// The calls, in order of `seq`.
     calls: Vec<Arc<Call>>,
+    /// About how much memory they take.
+    call_bytes: usize,
+    /// The most they may take, when not [`MAX_CALL_BYTES`].
+    #[cfg(test)]
+    max_call_bytes: Option<usize>,
     next_seq: usize,
     /// Each call's `seq`, by its id.
     by_id: std::collections::HashMap<u64, usize>,
@@ -790,6 +852,48 @@ struct Inner {
     regions: Vec<String>,
     generation: u64,
     version: u64,
+}
+
+/// The changes made to an account while it is built again.
+#[derive(Default)]
+struct Meanwhile {
+    /// The last run there was as it began.
+    last_run: u64,
+    sent: Vec<Sent>,
+    bytes: usize,
+    /// There were more than can be kept.
+    too_much: bool,
+}
+
+impl Meanwhile {
+    fn add(&mut self, sent: &Sent) {
+        self.bytes += sent.size();
+        if self.bytes > MAX_LOG_BYTES || self.sent.len() >= MAX_LOG_CALLS {
+            self.sent.clear();
+            self.too_much = true;
+        }
+        if !self.too_much {
+            self.sent.push(sent.clone());
+        }
+    }
+}
+
+/// What an account is built again from.
+pub enum Basis {
+    /// The account as it was before this run, with what Lenslet allowed and
+    /// fixed since.
+    BeforeRun(u64),
+    /// A saved account's history.
+    Saved(Vec<Sent>),
+    /// The account without this change of Lenslet's.
+    Without(String),
+}
+
+/// An account being built again, as [`Session::rebuild`] began it.
+pub struct Rebuilding {
+    basis: Basis,
+    /// The last run there was: later ones go on in the new account.
+    last_run: u64,
 }
 
 impl Inner {
@@ -818,6 +922,44 @@ impl Inner {
         let seen: Vec<String> = self.log.iter().filter_map(Sent::region).collect();
         for r in seen {
             self.note_region(&r);
+        }
+    }
+
+    fn max_call_bytes(&self) -> usize {
+        #[cfg(test)]
+        if let Some(most) = self.max_call_bytes {
+            return most;
+        }
+        MAX_CALL_BYTES
+    }
+
+    /// Let the oldest calls go once the list is over its limits, down to a
+    /// tenth under them (so it is not done on every call after).
+    fn trim_calls(&mut self) {
+        let most = self.max_call_bytes();
+        if self.calls.len() <= MAX_CALLS && self.call_bytes <= most {
+            return;
+        }
+        let (mut kept, mut bytes) = (self.calls.len(), self.call_bytes);
+        let mut cut = std::collections::HashSet::new();
+        // The latest call stays, whatever its size.
+        while kept > 1 && (kept > MAX_CALLS / 10 * 9 || bytes > most / 10 * 9) {
+            let call = &self.calls[self.calls.len() - kept];
+            bytes = bytes.saturating_sub(call.size());
+            self.by_id.remove(&call.id);
+            cut.extend(call.run);
+            kept -= 1;
+        }
+        self.calls.drain(..self.calls.len() - kept);
+        self.call_bytes = bytes;
+        for run in self.runs.iter_mut().filter(|r| cut.contains(&r.id)) {
+            run.cut = true;
+        }
+        self.stats = Arc::new(Stats::of(&self.calls));
+        // The permissions keep only calls that are still listed.
+        let oldest = self.calls.first().map_or(0, |c| c.seq);
+        for seqs in self.permissions.values_mut() {
+            seqs.retain(|&seq| seq >= oldest);
         }
     }
 
@@ -858,6 +1000,68 @@ impl Inner {
         Ok(run.started_ms)
     }
 
+    /// What made the account as it was before the run `id` started, to
+    /// build it again: the calls before then, and every grant/fix Lenslet
+    /// made since that still stands (never a grant deleted by user code).
+    fn log_before(&self, id: u64) -> Result<Vec<Sent>, String> {
+        let at_ms = self.rewind_start(id)?;
+        let grants: std::collections::HashSet<(String, String)> = standing_grants(&self.log)
+            .into_iter()
+            .filter_map(Sent::granted)
+            .collect();
+        let fixes: std::collections::HashSet<(ResourceId, &str)> = standing_fixes(&self.log)
+            .into_iter()
+            .filter_map(Sent::fix_key)
+            .collect();
+        Ok(self
+            .log
+            .iter()
+            .filter(|s| {
+                s.at_ms < at_ms
+                    || s.granted().is_some_and(|k| grants.contains(&k))
+                    || s.fix_key().is_some_and(|k| fixes.contains(&k))
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// The account's history without the override `key`: what your code
+    /// made, with the rest of Lenslet's changes.
+    fn log_without(&self, key: &str) -> Result<Vec<Sent>, String> {
+        let mut without = Inner {
+            log: self.log()?,
+            ..Default::default()
+        };
+        without.drop_override(key);
+        Ok(without.log)
+    }
+
+    /// What changed the account since it was empty.
+    fn log(&self) -> Result<Vec<Sent>, String> {
+        if self.log_broken {
+            return Err("the session sent too much data to keep the account; start a new account to save one".into());
+        }
+        Ok(self.log.clone())
+    }
+
+    /// Forget what is of the account in use: another, made of other calls,
+    /// takes its place.
+    fn start_over(&mut self) {
+        // The keys the old account handed out name nothing in the new one.
+        self.terminal_keys.clear();
+        self.log.clear();
+        self.log_bytes = 0;
+        self.log_broken = false;
+        self.log_changes += 1;
+        self.overrides = Arc::default();
+        self.retired.clear();
+        self.changed.clear();
+        self.late.clear();
+        self.permissions.clear();
+        self.resources = Arc::default();
+        self.regions.clear();
+    }
+
     /// The run of the call `id`: recorded, still arriving, or inside one of
     /// those.
     fn run_of(&self, mut id: u64) -> Option<u64> {
@@ -877,6 +1081,8 @@ impl Inner {
 #[derive(Clone, Default)]
 pub struct Session {
     inner: Arc<Mutex<Inner>>,
+    /// The calls that come wait: another account is about to take over.
+    held: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// How many calls, failed calls and calls the emulator does not serve.
@@ -994,6 +1200,16 @@ impl Session {
         let run = if inner.terminal(key, client) {
             inner.current
         } else {
+            // Signed by someone else while a command runs: maybe its own
+            // code, with keys of its own.
+            if let (Some(key), Some(current)) = (key, inner.current)
+                && let Some(run) = inner.runs.iter_mut().find(|r| r.id == current)
+            {
+                match run.own_keys.iter().position(|(k, _)| k == key) {
+                    Some(at) => run.own_keys[at].1 += 1,
+                    None => run.own_keys.push((key.to_string(), 1)),
+                }
+            }
             None
         };
         if inner.arriving.len() > 100_000 {
@@ -1056,28 +1272,9 @@ impl Session {
             }
         }
         Arc::make_mut(&mut inner.stats).add(&call);
+        inner.call_bytes += call.size();
         inner.calls.push(Arc::new(call));
-        if inner.calls.len() > MAX_CALLS {
-            let gone: Vec<(u64, Option<u64>)> = inner
-                .calls
-                .drain(..MAX_CALLS / 10)
-                .map(|c| (c.id, c.run))
-                .collect();
-            let mut cut = std::collections::HashSet::new();
-            for (id, run) in gone {
-                inner.by_id.remove(&id);
-                cut.extend(run);
-            }
-            for run in inner.runs.iter_mut().filter(|r| cut.contains(&r.id)) {
-                run.cut = true;
-            }
-            inner.stats = Arc::new(Stats::of(&inner.calls));
-            // The permissions keep only calls that are still listed.
-            let oldest = inner.calls.first().map_or(0, |c| c.seq);
-            for seqs in inner.permissions.values_mut() {
-                seqs.retain(|&seq| seq >= oldest);
-            }
-        }
+        inner.trim_calls();
         inner.version += 1;
     }
 
@@ -1101,7 +1298,7 @@ impl Session {
             .filter(|g| g.service == "sqs")
             .flat_map(|g| g.items.iter())
             .filter(|q| q.dead_letter)
-            .map(|q| (q.name.clone(), q.count.unwrap_or(0)))
+            .map(|q| (q.key("sqs"), q.count.unwrap_or(0)))
             .collect();
         inner.runs.push(Run {
             id,
@@ -1113,6 +1310,7 @@ impl Session {
             undone: false,
             cut: false,
             dead_letters,
+            own_keys: Vec::new(),
         });
         inner.current = Some(id);
         inner.version += 1;
@@ -1144,33 +1342,33 @@ impl Session {
     /// resources and the permissions start over.
     pub fn fresh(&self) {
         let mut inner = self.lock();
-        // The keys the old account handed out name nothing in the new one.
-        inner.terminal_keys.clear();
-        inner.log.clear();
-        inner.log_bytes = 0;
-        inner.log_broken = false;
-        inner.log_changes += 1;
-        inner.overrides = Arc::default();
-        inner.retired.clear();
-        inner.changed.clear();
-        inner.late.clear();
+        inner.start_over();
         for run in &mut inner.runs {
             run.undone = true;
         }
         inner.generation += 1;
-        inner.permissions.clear();
-        inner.resources = Arc::default();
-        inner.regions.clear();
+        inner.carried_on = false;
         inner.version += 1;
     }
 
     /// Keep a call that changed the account, to send it again on a rewind;
     /// `generation` is the account it was sent to (a call that raced a new
     /// account belongs to the old one).
-    pub fn keep(&self, sent: Sent, generation: u64) {
+    ///
+    /// Whether that account is still in use, or what your code sent to it is
+    /// lost anyway: `false` when one built again from it took over first, which
+    /// must be sent the call too.
+    #[must_use]
+    pub fn keep(&self, sent: Sent, generation: u64) -> bool {
         let mut inner = self.lock();
-        if generation != inner.generation || inner.log_broken {
-            return;
+        if generation != inner.generation {
+            return !inner.carried_on;
+        }
+        if let Some(meanwhile) = &mut inner.meanwhile {
+            meanwhile.add(&sent);
+        }
+        if inner.log_broken {
+            return true;
         }
         // A grant holds all its policy allows: the one it adds to goes. A
         // fix of the same kind to the same resource replaces the one before.
@@ -1199,35 +1397,132 @@ impl Session {
                 run.undone = true;
             }
             inner.version += 1;
-            return;
+            return true;
         }
         inner.log.push(sent);
         inner.log_changes += 1;
         if own || deletes_policy {
             inner.refresh_overrides();
         }
+        true
     }
 
-    /// What changed the account since it was empty, to save it.
-    pub fn log(&self) -> Result<Vec<Sent>, String> {
-        let inner = self.lock();
-        if inner.log_broken {
-            return Err("the session sent too much data to keep the account; start a new account to save one".into());
-        }
-        Ok(inner.log.clone())
-    }
-
-    /// The account, newly empty, is being built from `log`: it is what
-    /// made it.
-    pub fn adopt(&self, log: Vec<Sent>) {
+    /// The account is about to be built again: from now on what changes the
+    /// one in use is kept aside as well ([`Self::meanwhile`]), until the new
+    /// one takes over or [`Self::give_up_rebuild`].
+    pub fn begin_rebuild(&self) {
         let mut inner = self.lock();
-        inner.log_bytes = log.iter().map(Sent::size).sum();
-        inner.log = log;
+        inner.meanwhile = Some(Meanwhile {
+            last_run: inner.next_run,
+            ..Default::default()
+        });
+    }
+
+    /// What to build the account from, first.
+    pub fn rebuild(&self, basis: Basis) -> Result<(Vec<Sent>, Rebuilding), String> {
+        let mut inner = self.lock();
+        let log = match &basis {
+            Basis::BeforeRun(run) => inner.log_before(*run)?,
+            Basis::Saved(log) => log.clone(),
+            Basis::Without(key) => inner.log_without(key)?,
+        };
+        let last_run = match &mut inner.meanwhile {
+            // The account's own history has what changed it so far.
+            Some(m) => {
+                if !matches!(basis, Basis::Saved(_)) {
+                    m.sent.clear();
+                }
+                m.last_run
+            }
+            None => return Err("nothing is being built".into()),
+        };
+        Ok((log, Rebuilding { basis, last_run }))
+    }
+
+    /// What changed the account in use since last asked, while another is
+    /// built to take its place.
+    pub fn meanwhile(&self) -> Result<Vec<Sent>, String> {
+        let mut inner = self.lock();
+        let Some(meanwhile) = &mut inner.meanwhile else {
+            return Ok(Vec::new());
+        };
+        if meanwhile.too_much {
+            return Err("your code changed too much meanwhile; try again when it is done".into());
+        }
+        Ok(std::mem::take(&mut meanwhile.sent))
+    }
+
+    /// The account built again takes over, `log` its history: call it while
+    /// no call can reach either. `false`, changing nothing, when something
+    /// changed the account in use that the new one was not sent.
+    pub fn rebuilt(&self, rebuilding: &Rebuilding, log: &mut Vec<Sent>) -> bool {
+        let mut inner = self.lock();
+        if inner
+            .meanwhile
+            .as_ref()
+            .is_some_and(|m| m.too_much || !m.sent.is_empty())
+        {
+            return false;
+        }
+        inner.meanwhile = None;
+        let last_run = rebuilding.last_run;
+        let undone = match &rebuilding.basis {
+            Basis::BeforeRun(run) => {
+                inner.retired.clear();
+                inner.changed.clear();
+                *run..=last_run
+            }
+            Basis::Saved(_) => {
+                inner.start_over();
+                0..=last_run
+            }
+            #[allow(clippy::reversed_empty_ranges)]
+            Basis::Without(_) => 1..=0,
+        };
+        inner.log = std::mem::take(log);
+        inner.log_bytes = inner.log.iter().map(Sent::size).sum();
         inner.log_broken = false;
         inner.log_changes += 1;
         inner.rebuild_regions_from_log();
         inner.refresh_overrides();
+        inner.generation += 1;
+        inner.carried_on = true;
+        let generation = inner.generation;
+        for run in &mut inner.runs {
+            run.undone |= undone.contains(&run.id);
+            // Started while it was built: all it did is in the new one.
+            if run.id > last_run {
+                run.generation = generation;
+            }
+        }
+        inner.resources = Arc::default();
         inner.version += 1;
+        true
+    }
+
+    /// Have the calls that come from now on wait, or go on.
+    pub fn hold(&self, held: bool) {
+        self.held.send_replace(held);
+    }
+
+    /// Wait while calls are held back, a while at most.
+    pub async fn admitted(&self) {
+        let mut held = self.held.subscribe();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            held.wait_for(|held| !held),
+        )
+        .await;
+    }
+
+    /// The account being built will not take over.
+    pub fn give_up_rebuild(&self) {
+        self.lock().meanwhile = None;
+    }
+
+    /// What changed the account since it was empty, to save it.
+    pub fn log(&self) -> Result<Vec<Sent>, String> {
+        self.lock().log()
     }
 
     /// How many times what made the account has changed.
@@ -1245,59 +1540,8 @@ impl Session {
                 .any(|r| r.id == id && !r.undone && r.ended_ms.is_some())
     }
 
-    /// What made the account as it was before the run `id` started, to
-    /// build it again: the calls before then, and every grant/fix Lenslet
-    /// made since that still stands (never a grant deleted by user code).
-    pub fn rewind_log(&self, id: u64) -> Result<Vec<Sent>, String> {
-        let inner = self.lock();
-        let at_ms = inner.rewind_start(id)?;
-        let active_grants: std::collections::HashSet<(String, String)> =
-            standing_grants(&inner.log)
-                .into_iter()
-                .filter_map(Sent::granted)
-                .collect();
-        let active_fixes: std::collections::HashSet<(String, String)> = standing_fixes(&inner.log)
-            .into_iter()
-            .filter_map(Sent::fix_key)
-            .collect();
-        Ok(inner
-            .log
-            .iter()
-            .filter(|s| {
-                s.at_ms < at_ms
-                    || s.granted().is_some_and(|k| active_grants.contains(&k))
-                    || s.fix_key().is_some_and(|k| active_fixes.contains(&k))
-            })
-            .cloned()
-            .collect())
-    }
-
-    /// The account went back to before the run `id`, built from `log` (what
-    /// [`Self::rewind_log`] gave): the run and the ones after it are undone.
-    pub fn rewind_to(&self, id: u64, log: Vec<Sent>) -> Result<(), String> {
-        let mut inner = self.lock();
-        let _ = inner.rewind_start(id)?;
-        inner.log_bytes = log.iter().map(Sent::size).sum();
-        inner.log = log;
-        inner.log_broken = false;
-        inner.log_changes += 1;
-        inner.retired.clear();
-        inner.changed.clear();
-        inner.rebuild_regions_from_log();
-        inner.refresh_overrides();
-        for run in &mut inner.runs {
-            if run.id >= id {
-                run.undone = true;
-            }
-        }
-        inner.generation += 1;
-        inner.resources = Arc::default();
-        inner.version += 1;
-        Ok(())
-    }
-
     /// Your code changed `target`'s `setting` now.
-    pub fn code_changed(&self, target: String, sent: &Sent) {
+    pub fn code_changed(&self, target: ResourceId, sent: &Sent) {
         let mut inner = self.lock();
         if inner.changed.len() > 10_000 {
             inner.changed.clear();
@@ -1390,6 +1634,24 @@ impl Session {
         true
     }
 
+    /// The Regions of the calls that needed `accesses` (a policy's ARNs do
+    /// not say); every one in use, when none of them is listed any more.
+    pub fn regions_of(&self, accesses: &[Access]) -> Vec<String> {
+        let inner = self.lock();
+        let mut regions: Vec<String> = accesses
+            .iter()
+            .filter_map(|a| inner.permissions.get(a))
+            .flatten()
+            .filter_map(|&seq| inner.find(seq)?.region.clone())
+            .collect();
+        regions.sort();
+        regions.dedup();
+        if regions.is_empty() {
+            regions = inner.active_regions();
+        }
+        regions
+    }
+
     /// Lenslet's grants that stand.
     pub fn grant_overrides(&self) -> Vec<Override> {
         self.lock()
@@ -1400,43 +1662,26 @@ impl Session {
             .collect()
     }
 
-    /// The account's history without the override `key`, to build it
-    /// again: what your code made, with the rest of Lenslet's changes.
-    pub fn log_without(&self, key: &str) -> Result<Vec<Sent>, String> {
-        let mut log = self.log()?;
-        let mut inner = Inner {
-            log: std::mem::take(&mut log),
-            ..Default::default()
-        };
-        inner.drop_override(key);
-        Ok(inner.log)
-    }
-
-    /// The account was built again from `log` (an override taken back):
-    /// the same runs and calls, a new engine.
-    pub fn revised(&self, log: Vec<Sent>) {
-        let mut inner = self.lock();
-        inner.log_bytes = log.iter().map(Sent::size).sum();
-        inner.log = log;
-        inner.log_broken = false;
-        inner.log_changes += 1;
-        inner.rebuild_regions_from_log();
-        inner.refresh_overrides();
-        inner.generation += 1;
-        inner.resources = Arc::default();
-        inner.version += 1;
-    }
-
     /// Whether your code changed `target`'s `setting` since `at_ms`.
-    pub fn code_changed_since(&self, target: &str, setting: &'static str, at_ms: u64) -> bool {
+    pub fn code_changed_since(
+        &self,
+        target: &ResourceId,
+        setting: &'static str,
+        at_ms: u64,
+    ) -> bool {
         self.lock()
             .changed
-            .get(&(target.to_string(), setting))
+            .get(&(target.clone(), setting))
             .is_some_and(|&t| t >= at_ms)
     }
 
     /// Whether a fix for `target` and `setting` still stands at `generation`.
-    pub fn fix_still_stands(&self, target: &str, setting: &'static str, generation: u64) -> bool {
+    pub fn fix_still_stands(
+        &self,
+        target: &ResourceId,
+        setting: &'static str,
+        generation: u64,
+    ) -> bool {
         let inner = self.lock();
         inner.generation == generation
             && inner.overrides.iter().any(|o| {
@@ -1448,12 +1693,12 @@ impl Session {
             })
     }
 
-    /// The fixes that stand for the resource `target` (`service:name`), to
-    /// make again when it is created again.
-    pub fn fixes_for(&self, target: &str) -> Vec<Sent> {
+    /// The fixes that stand for the resource `target`, to make again when it
+    /// is created again.
+    pub fn fixes_for(&self, target: &ResourceId) -> Vec<Sent> {
         standing_fixes(&self.lock().log)
             .into_iter()
-            .filter(|s| s.fix.as_deref() == Some(target))
+            .filter(|s| s.fix.as_ref() == Some(target))
             .cloned()
             .collect()
     }
@@ -1475,6 +1720,7 @@ impl Session {
     pub fn clear(&self) {
         let mut inner = self.lock();
         inner.calls.clear();
+        inner.call_bytes = 0;
         inner.by_id.clear();
         inner.permissions.clear();
         inner.stats = Arc::default();
@@ -1549,7 +1795,9 @@ impl Session {
         };
         let mut call = (*inner.calls[at]).clone();
         let failed = call.failed();
+        let size = call.size();
         change(&mut call);
+        inner.call_bytes = (inner.call_bytes + call.size()).saturating_sub(size);
         let refailed = call.failed() != failed;
         // Failed after its run ended: worth telling.
         if !failed
@@ -1683,23 +1931,34 @@ mod tests {
     fn matches_calls_to_the_resources_they_touched() {
         let mut c = call("sqs", None);
         c.target = Some("queue/orders".into());
-        assert!(c.touches("sqs", "orders"));
-        assert!(!c.touches("sqs", "order"));
-        assert!(!c.touches("sns", "orders"));
+        let id = |service: &str, name: &str| ResourceId::new(service, None, name);
+        assert!(c.touches(&id("sqs", "orders")));
+        assert!(!c.touches(&id("sqs", "order")));
+        assert!(!c.touches(&id("sns", "orders")));
         let mut c = call("dynamodb", None);
         c.access = vec![Access::new(
             "dynamodb:PutItem",
             "arn:aws:dynamodb:*:*:table/orders",
         )];
-        assert!(c.touches("dynamodb", "orders"));
+        assert!(c.touches(&id("dynamodb", "orders")));
+        // Each of a batch's tables.
+        c.target = Some("tables: carts, orders".into());
+        assert!(c.touches(&id("dynamodb", "orders")));
+        assert!(c.touches(&id("dynamodb", "carts")));
+        assert!(!c.touches(&id("dynamodb", "order")));
+        // A parameter by its path, first slash and all.
+        let mut c = call("ssm", None);
+        c.target = Some("param/shop/db/url".into());
+        assert!(c.touches(&id("ssm", "/shop/db/url")));
+        assert!(!c.touches(&id("ssm", "/other/db/url")));
         // A bucket is the first part of an S3 name, never a key.
         let mut c = call("s3", None);
         c.target = Some("s3://shop/data/1.json".into());
-        assert!(c.touches("s3", "shop"));
-        assert!(!c.touches("s3", "data"));
-        assert!(!c.touches("s3", "1.json"));
+        assert!(c.touches(&id("s3", "shop")));
+        assert!(!c.touches(&id("s3", "data")));
+        assert!(!c.touches(&id("s3", "1.json")));
         c.access = vec![Access::new("s3:GetObject", "arn:aws:s3:::other/shop")];
-        assert!(c.touches("s3", "other"));
+        assert!(c.touches(&id("s3", "other")));
     }
 
     #[test]
@@ -1716,17 +1975,19 @@ mod tests {
             fix: None,
         };
         let rewind = |id| {
-            let log = session.rewind_log(id)?;
-            session.rewind_to(id, log.clone()).map(|()| log)
+            session.begin_rebuild();
+            let (log, rebuilding) = session.rebuild(Basis::BeforeRun(id))?;
+            assert!(session.rebuilt(&rebuilding, &mut log.clone()));
+            Ok::<_, String>(log)
         };
         let one = session.start_run("one".into());
-        session.keep(sent(now_ms()), session.generation());
+        let _ = session.keep(sent(now_ms()), session.generation());
         session.end_run(0);
         std::thread::sleep(std::time::Duration::from_millis(5));
         let two = session.start_run("two".into());
         // Still running: not yet.
         assert!(rewind(two).is_err());
-        session.keep(sent(now_ms()), session.generation());
+        let _ = session.keep(sent(now_ms()), session.generation());
         session.end_run(1);
         // Lenslet allows a role what run two was denied: it stands.
         let mut grant = sent(now_ms());
@@ -1734,7 +1995,7 @@ mod tests {
         grant.body = bytes::Bytes::from_static(
             b"Action=PutRolePolicy&RoleName=fn-role&PolicyName=p&PolicyDocument=d",
         );
-        session.keep(grant, session.generation());
+        let _ = session.keep(grant, session.generation());
         assert!(session.can_rewind(two));
         let log = rewind(two).expect("rewind");
         assert_eq!(log.len(), 2, "what came before run two, and the grant");
@@ -1743,7 +2004,7 @@ mod tests {
         assert!(!session.can_rewind(two), "run two is undone");
         assert!(session.can_rewind(one));
         // A call sent to the account before the rewind is not kept for the new one.
-        session.keep(sent(now_ms()), session.generation() - 1);
+        let _ = session.keep(sent(now_ms()), session.generation() - 1);
         let log = rewind(one).expect("rewind");
         assert_eq!(log.len(), 1, "only the grant");
         // A new account has none.
@@ -1773,11 +2034,11 @@ mod tests {
                 "Action=PutRolePolicy&RoleName=fn-role&PolicyName=lenslet-dynamodb-PutItem&PolicyDocument={table}"
             )
         };
-        session.keep(iam("Action=CreateRole&RoleName=fn-role", false, 1), g);
-        session.keep(iam(&put("orders"), true, 2), g);
-        session.keep(iam(&put("orders+carts"), true, 3), g);
+        let _ = session.keep(iam("Action=CreateRole&RoleName=fn-role", false, 1), g);
+        let _ = session.keep(iam(&put("orders"), true, 2), g);
+        let _ = session.keep(iam(&put("orders+carts"), true, 3), g);
         let other = "Action=PutRolePolicy&RoleName=fn-role&PolicyName=lenslet-sqs-SendMessage&PolicyDocument=q";
-        session.keep(iam(other, true, 4), g);
+        let _ = session.keep(iam(other, true, 4), g);
         // The second grant of a policy holds the first: one each.
         let log = session.log().unwrap();
         assert_eq!(log.iter().filter(|s| s.grant.is_some()).count(), 2);
@@ -1785,7 +2046,7 @@ mod tests {
         assert!(!log.iter().any(|s| s.body.ends_with(b"=orders")));
         assert_eq!(session.grants_for("fn-role").len(), 2);
         // Deleted by the code since: no longer sent with the role.
-        session.keep(
+        let _ = session.keep(
             iam(
                 "Action=DeleteRolePolicy&RoleName=fn-role&PolicyName=lenslet-sqs-SendMessage",
                 false,
@@ -1845,7 +2106,7 @@ mod tests {
             &body,
             1,
         );
-        assert_eq!(sent.created().as_deref(), Some("sqs:jobs"));
+        assert_eq!(sent.created(), Some(ResourceId::new("sqs", None, "jobs")));
     }
 
     fn timeout_fix(seconds: u64, at_ms: u64) -> Sent {
@@ -1854,7 +2115,7 @@ mod tests {
             seconds,
         };
         let mut sent = Sent::of(&fix.request_for_test(), at_ms);
-        sent.fix = Some(fix.target());
+        sent.fix = Some(fix.resource(None));
         sent
     }
 
@@ -1862,14 +2123,14 @@ mod tests {
     fn a_fix_made_again_stands_once_and_retires_when_the_code_sets_it() {
         let session = Session::default();
         let g = session.generation();
-        session.keep(timeout_fix(6, 1), g);
-        session.keep(timeout_fix(9, 2), g);
+        let _ = session.keep(timeout_fix(6, 1), g);
+        let _ = session.keep(timeout_fix(9, 2), g);
         let overrides = super::overrides(&session.log().unwrap());
         assert_eq!(overrides.len(), 1, "{overrides:?}");
         assert_eq!(
             overrides[0].what,
             OverrideKind::Fix {
-                target: "lambda:resize".into(),
+                target: ResourceId::new("lambda", None, "resize"),
                 setting: "Timeout",
                 value: "9".into()
             }
@@ -1908,9 +2169,10 @@ mod tests {
     fn a_fix_taken_back_leaves_the_rest_of_the_history() {
         let session = Session::default();
         let g = session.generation();
-        session.keep(iam("Action=CreateRole&RoleName=fn-role", false, 1), g);
-        session.keep(timeout_fix(6, 2), g);
-        let log = session.log_without("fix:lambda:resize:Timeout").unwrap();
+        let _ = session.keep(iam("Action=CreateRole&RoleName=fn-role", false, 1), g);
+        let _ = session.keep(timeout_fix(6, 2), g);
+        let key = session.snapshot().overrides[0].key.clone();
+        let log = session.lock().log_without(&key).unwrap();
         assert_eq!(log.len(), 1);
         assert!(log[0].fix.is_none());
     }
@@ -1999,6 +2261,131 @@ mod tests {
     }
 
     #[test]
+    fn what_changes_the_account_while_it_is_built_again_is_not_lost() {
+        let session = Session::default();
+        let put = |uri: &str| wire(uri, &[], b"x", now_ms());
+        let run = session.start_run("seed".into());
+        session.end_run(0);
+        assert!(session.keep(put("/shop/before"), 0));
+        for basis in [
+            Basis::Without("none".into()),
+            Basis::Saved(vec![put("/saved/a")]),
+        ] {
+            let g = session.generation();
+            session.begin_rebuild();
+            let (log, rebuilding) = session.rebuild(basis).unwrap();
+            let later = session.start_run("goes on".into());
+            assert!(session.keep(put("/shop/meanwhile"), g));
+            // Not until the new one was sent it.
+            let mut built = log.clone();
+            assert!(!session.rebuilt(&rebuilding, &mut built));
+            assert_eq!(built.len(), log.len());
+            built.extend(session.meanwhile().unwrap());
+            assert!(session.rebuilt(&rebuilding, &mut built));
+            let now = session.log().unwrap();
+            assert_eq!(now.last().unwrap().uri.path(), "/shop/meanwhile");
+            // A call the old one was still answering is to be sent again.
+            assert!(!session.keep(put("/shop/late"), g));
+            // A command begun meanwhile goes on in the new account.
+            session.end_run(0);
+            assert!(!session.run(later).unwrap().undone);
+            assert!(session.can_rewind(later));
+        }
+        assert!(session.run(run).unwrap().undone);
+        // What raced a new, empty account belongs to the old one.
+        let g = session.generation();
+        session.fresh();
+        assert!(session.keep(put("/shop/late"), g));
+        assert!(session.log().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_run_says_how_many_calls_came_with_other_keys_meanwhile() {
+        let session = Session::default();
+        // Before any command, and the terminal's own: not told.
+        session.arrive(1, Some("AKIAOWN"), Some("boto3 1.35.0"));
+        let run = session.start_run("python seed.py".into());
+        session.arrive(2, Some(TERMINAL_KEY), Some("boto3 1.35.0"));
+        session.arrive(3, Some("AKIAOWN"), Some("boto3 1.35.0"));
+        session.arrive(4, Some("AKIAOWN"), Some("boto3 1.35.0"));
+        session.arrive(5, None, Some("Mozilla 5.0"));
+        session.end_run(0);
+        session.arrive(6, Some("AKIAOWN"), Some("boto3 1.35.0"));
+        let run = session.run(run).unwrap();
+        assert_eq!(run.own_keys, vec![("AKIAOWN".to_string(), 2)]);
+        assert_eq!(run.own_key_calls(), 2);
+    }
+
+    #[test]
+    fn large_bodies_are_kept_only_so_far_and_the_run_says_it_was_cut() {
+        let session = Session::default();
+        session.lock().max_call_bytes = Some(1024 * 1024);
+        let run = session.start_run("pytest".into());
+        for _ in 0..100 {
+            let mut c = call("s3", None);
+            c.key = Some(TERMINAL_KEY.into());
+            c.request.body = "x".repeat(100 * 1024);
+            session.record(c);
+        }
+        let snap = session.snapshot();
+        let held: usize = snap.calls.iter().map(|c| c.request.body.len()).sum();
+        assert!(held <= 1024 * 1024, "{held} bytes held");
+        assert!(snap.calls.len() >= 8, "{} calls", snap.calls.len());
+        assert_eq!(snap.calls.last().unwrap().seq, 99);
+        assert_eq!(snap.stats.all.calls, snap.calls.len());
+        assert!(session.run(run).unwrap().cut);
+        // One call larger than all of it is still kept: it is the latest.
+        let mut c = call("s3", None);
+        c.request.body = "x".repeat(2 * 1024 * 1024);
+        session.record(c);
+        assert_eq!(session.snapshot().calls.len(), 1);
+    }
+
+    #[test]
+    fn a_fix_in_one_region_leaves_the_same_name_in_another_alone() {
+        let session = Session::default();
+        let g = session.generation();
+        let fix = crate::fixes::Fix::Timeout {
+            function: "resize".into(),
+            seconds: 30,
+        };
+        for region in ["us-east-1", "eu-west-1"] {
+            let mut sent = Sent::of(&fix.request_in_for_test(region), 1);
+            sent.fix = Some(fix.resource(Some(region)));
+            let _ = session.keep(sent, g);
+        }
+        let snap = session.snapshot();
+        assert_eq!(snap.overrides.len(), 2, "{:?}", snap.overrides);
+        assert!(snap.overrides.iter().any(|o| {
+            o.snippet()
+                .starts_with("boto3.client(\"lambda\", region_name=\"eu-west-1\")")
+        }));
+        // The code raises the one in Ireland: only that fix retires.
+        let mut update = wire(
+            "/2015-03-31/functions/resize/configuration",
+            &[(
+                "authorization",
+                "AWS4-HMAC-SHA256 Credential=a/20260101/eu-west-1/lambda/aws4_request, SignedHeaders=host, Signature=0",
+            )],
+            br#"{"Timeout":60}"#,
+            2,
+        );
+        update.method = http::Method::PUT;
+        assert_eq!(session.retire_fixes(&update), 1);
+        assert_eq!(
+            session
+                .fixes_for(&ResourceId::new("lambda", None, "resize"))
+                .len(),
+            1
+        );
+        assert!(
+            session
+                .fixes_for(&ResourceId::new("lambda", Some("eu-west-1"), "resize"))
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn a_run_left_open_ends_when_the_next_starts() {
         let session = Session::default();
         let one = session.start_run("exit".into());
@@ -2078,7 +2465,7 @@ mod tests {
             10,
         );
         grant.grant = Some("worker".into());
-        session.keep(grant, g);
+        let _ = session.keep(grant, g);
         assert_eq!(session.snapshot().overrides.len(), 1);
 
         // An S3 PutObject whose payload happens to contain IAM form text.
@@ -2092,7 +2479,7 @@ mod tests {
             20,
         );
         s3.method = http::Method::PUT;
-        session.keep(s3, g);
+        let _ = session.keep(s3, g);
         assert_eq!(session.snapshot().overrides.len(), 1);
     }
 
@@ -2100,7 +2487,7 @@ mod tests {
     fn fix_retirement_uses_structured_fields_and_create_satisfaction() {
         let session = Session::default();
         let g = session.generation();
-        session.keep(timeout_fix(30, 10), g);
+        let _ = session.keep(timeout_fix(30, 10), g);
         assert_eq!(session.snapshot().overrides.len(), 1);
 
         let lambda_headers = [
@@ -2158,8 +2545,8 @@ mod tests {
             started_ms + 200,
         );
         grant.grant = Some("worker".into());
-        session.keep(grant, g);
-        session.keep(
+        let _ = session.keep(grant, g);
+        let _ = session.keep(
             wire(
                 "/",
                 &[],
@@ -2169,7 +2556,7 @@ mod tests {
             g,
         );
         assert!(session.snapshot().overrides.is_empty());
-        let replay = session.rewind_log(run).unwrap();
+        let replay = session.lock().log_before(run).unwrap();
         assert!(
             replay.is_empty(),
             "deleted grant must not resurrect on rewind"
@@ -2180,27 +2567,28 @@ mod tests {
     fn touches_matches_dimensioned_metrics_and_qualified_lambda_targets() {
         let mut cw = call("monitoring", None);
         cw.target = Some("MyApp/Orders".into());
-        assert!(cw.touches("monitoring", "MyApp/Orders · env=prod"));
-        assert!(!cw.touches("monitoring", "MyApp/Order · env=prod"));
+        let id = |service: &str, name: &str| ResourceId::new(service, None, name);
+        assert!(cw.touches(&id("monitoring", "MyApp/Orders · env=prod")));
+        assert!(!cw.touches(&id("monitoring", "MyApp/Order · env=prod")));
 
         let mut fn_call = call("lambda", None);
         fn_call.target = Some("fn/resize:prod".into());
-        assert!(fn_call.touches("lambda", "resize"));
-        assert!(!fn_call.touches("lambda", "res"));
+        assert!(fn_call.touches(&id("lambda", "resize")));
+        assert!(!fn_call.touches(&id("lambda", "res")));
     }
 
     #[test]
     fn memory_and_timeout_fixes_stand_and_retire_independently() {
         let session = Session::default();
         let g = session.generation();
-        session.keep(timeout_fix(30, 10), g);
+        let _ = session.keep(timeout_fix(30, 10), g);
         let mem_fix = crate::fixes::Fix::Memory {
             function: "resize".into(),
             memory_mb: 512,
         };
         let mut mem_sent = Sent::of(&mem_fix.request_for_test(), 15);
-        mem_sent.fix = Some(mem_fix.target());
-        session.keep(mem_sent, g);
+        mem_sent.fix = Some(mem_fix.resource(None));
+        let _ = session.keep(mem_sent, g);
         let snap = session.snapshot();
         assert_eq!(snap.overrides.len(), 2);
         assert!(
@@ -2231,14 +2619,17 @@ mod tests {
     }
 
     #[test]
-    fn tracks_active_regions_and_matches_region_suffixed_resources() {
+    fn tracks_active_regions_and_tells_their_resources_apart() {
         let session = Session::default();
         assert_eq!(session.regions(), vec!["us-east-1".to_string()]);
         let mut tokyo = call("dynamodb", None);
         tokyo.region = Some("ap-northeast-1".into());
         tokyo.target = Some("table/orders".into());
-        assert!(tokyo.touches("dynamodb", "orders (ap-northeast-1)"));
-        assert!(!tokyo.touches("dynamodb", "orders (eu-west-1)"));
+        let orders = |region| ResourceId::new("dynamodb", region, "orders");
+        assert!(tokyo.touches(&orders(Some("ap-northeast-1"))));
+        assert!(!tokyo.touches(&orders(Some("eu-west-1"))));
+        // Nor is it the default Region's table of that name.
+        assert!(!tokyo.touches(&orders(None)));
         session.record(tokyo);
         assert_eq!(
             session.regions(),

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use crate::{
     diagnosis::{Cause, Diagnosis},
     emulator::Emulator,
-    session::{Call, Override, OverrideKind, Run, Session},
+    session::{Call, Override, OverrideKind, Run, Session, Snapshot},
 };
 
 /// Whether `path` belongs to Lenslet's local inspection surface (never sent to
@@ -58,10 +58,15 @@ pub async fn handle(
     let full_path = uri.path_and_query().map_or(uri.path(), |pq| pq.as_str());
     let path = uri.path();
     let snap = session.snapshot();
+    let run_param = lenslet_core::wire::query_param(full_path, "run");
+    let selected_run = match resolve_run(&snap, run_param.as_deref()) {
+        Ok(run) => run,
+        Err(e) => return json_response(StatusCode::NOT_FOUND, json!({ "error": e })),
+    };
 
     match path {
         "/_lenslet/v1/status" => {
-            let latest_run = snap.runs.last().map(run_json);
+            let latest_run = latest(&snap).map(run_json);
             let mut resource_counts = serde_json::Map::new();
             for g in snap.resources.iter() {
                 resource_counts.insert(g.service.to_string(), json!(g.items.len()));
@@ -86,8 +91,6 @@ pub async fn handle(
             )
         }
         "/_lenslet/v1/diagnosis" => {
-            let run_param = lenslet_core::wire::query_param(full_path, "run");
-            let selected_run = resolve_run(&snap.runs, run_param.as_deref());
             let diag =
                 crate::diagnosis::diagnose(&snap.calls, selected_run, &snap.runs, &snap.resources)
                     .or_else(|| {
@@ -154,12 +157,19 @@ pub async fn handle(
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let service = lenslet_core::wire::query_param(full_path, "service");
             let region = lenslet_core::wire::query_param(full_path, "region");
-            let run_param = lenslet_core::wire::query_param(full_path, "run");
-            let run_id = resolve_run(&snap.runs, run_param.as_deref()).map(|r| r.id);
-            let limit = lenslet_core::wire::query_param(full_path, "limit")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(50)
-                .clamp(1, 500);
+            let run_id = selected_run.map(|r| r.id);
+            let limit = match lenslet_core::wire::query_param(full_path, "limit") {
+                None => 50,
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(limit) => limit.clamp(1, 500),
+                    Err(_) => {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": format!("not a number of calls: {raw}") }),
+                        );
+                    }
+                },
+            };
 
             let filtered: Vec<&Call> = snap
                 .calls
@@ -187,6 +197,7 @@ pub async fn handle(
             json_response(
                 StatusCode::OK,
                 json!({
+                    "run": selected_run.map(run_json),
                     "total": total,
                     "shown": calls.len(),
                     "calls": calls,
@@ -194,9 +205,8 @@ pub async fn handle(
             )
         }
         "/_lenslet/v1/policy" => {
-            let run_param = lenslet_core::wire::query_param(full_path, "run");
             let accesses: Vec<lenslet_core::access::Access> =
-                if let Some(run) = resolve_run(&snap.runs, run_param.as_deref()) {
+                if let Some(run) = selected_run {
                     snap.calls
                         .iter()
                         .filter(|c| c.run == Some(run.id))
@@ -287,17 +297,58 @@ pub async fn handle(
     }
 }
 
-fn resolve_run<'a>(runs: &'a [Run], param: Option<&str>) -> Option<&'a Run> {
+/// The run `param` asks for: `None` for all of them (or when there is none
+/// yet). One there is not is an error, never every call.
+fn resolve_run<'a>(snap: &'a Snapshot, param: Option<&str>) -> Result<Option<&'a Run>, String> {
     match param {
-        Some("all") => None,
-        Some("latest") => runs.last(),
-        Some(raw) => raw
-            .parse::<u64>()
-            .ok()
-            .and_then(|id| runs.iter().find(|r| r.id == id)),
-        None => runs.last(),
+        Some("all") => Ok(None),
+        Some("latest") | None => Ok(latest(snap)),
+        Some(raw) => {
+            let id: u64 = raw
+                .parse()
+                .map_err(|_| format!("not a run: '{raw}' (use all, latest or its number)"))?;
+            snap.runs
+                .iter()
+                .find(|r| r.id == id)
+                .map(Some)
+                .ok_or_else(|| match snap.runs.last() {
+                    Some(last) => format!("no run #{id}: the latest is #{}", last.id),
+                    None => format!("no run #{id}: nothing has run yet"),
+                })
+        }
     }
 }
+
+/// The latest run that is about your code: not `lenslet diagnosis` itself,
+/// asked in the window's own terminal, nor a script asking it before it made
+/// any call.
+fn latest(snap: &Snapshot) -> Option<&Run> {
+    snap.runs.iter().rev().find(|run| {
+        !inspects(&run.command)
+            && (run.ended_ms.is_some() || snap.calls.iter().any(|c| c.run == Some(run.id)))
+    })
+}
+
+/// Whether `command` only asks Lenslet about the session
+/// (`lenslet diagnosis --json`, `X=1 ./lenslet calls | jq .`).
+fn inspects(command: &str) -> bool {
+    let mut words = command.split_whitespace().skip_while(|w| {
+        w.split_once('=')
+            .is_some_and(|(name, _)| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    });
+    let program = words.next().unwrap_or_default().trim_matches(['"', '\'']);
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    // `diagnosis && pytest` runs more than Lenslet.
+    let more = ["&&", "||", ";"].iter().any(|sep| command.contains(sep));
+    !more
+        && name.trim_end_matches(".exe").eq_ignore_ascii_case("lenslet")
+        && words.next().is_some_and(|w| {
+            SUBCOMMANDS.contains(&w) || w == "help" || w.starts_with('-')
+        })
+}
+
+/// The command line's, which read a running session.
+const SUBCOMMANDS: &[&str] = &["status", "diagnosis", "calls", "call", "policy", "resources"];
 
 fn run_json(r: &Run) -> Value {
     json!({
@@ -307,6 +358,9 @@ fn run_json(r: &Run) -> Value {
         "endedMs": r.ended_ms,
         "exit": r.exit,
         "undone": r.undone,
+        // Made while it ran with access keys that are not the terminal's:
+        // perhaps its own, but not counted as its.
+        "ownKeyCalls": r.own_key_calls(),
     })
 }
 
@@ -424,10 +478,15 @@ fn cause_json(diag: &Diagnosis) -> Value {
         Cause::Missing(m) => json!({
             "kind": "missing",
             "name": m.name,
+            "bucket": m.bucket,
             "deletedBy": m.deleted_by.as_ref().map(|(seq, cmd)| json!({ "seq": seq, "command": cmd })),
             "madeBefore": m.made_before,
-            "like": m.like,
-            "summary": format!("Resource '{}' was not found", m.name),
+            "like": m.like.iter().map(|r| r.label()).collect::<Vec<_>>(),
+            "summary": match &m.bucket {
+                Some(bucket) => format!("No object '{}' in bucket '{bucket}'", m.name),
+                None if m.name.is_empty() => "What it names was not found".to_string(),
+                None => format!("Resource '{}' was not found", m.name),
+            },
         }),
         Cause::TimedOut {
             function,
@@ -461,6 +520,16 @@ fn cause_json(diag: &Diagnosis) -> Value {
             "kind": "visibility_timeout",
             "suggestedFix": fix.as_ref().map(|f| json!({ "target": f.target(), "detail": format!("{f:?}") })),
             "summary": "Queue visibility timeout is shorter than function timeout",
+        }),
+        Cause::YourApi { status } => json!({
+            "kind": "your_api",
+            "status": status,
+            "summary": format!("Your own API answered {status}: the function or integration behind the route chose it"),
+        }),
+        Cause::ApiGateway { status } => json!({
+            "kind": "api_gateway",
+            "status": status,
+            "summary": format!("API Gateway refused the request ({status}) before your integration: check the route, its method and its authorizer"),
         }),
         Cause::NotEmulated => json!({
             "kind": "not_emulated",
@@ -505,9 +574,7 @@ pub fn run_cli(args: &[String]) -> Option<i32> {
             println!("lenslet {}", env!("CARGO_PKG_VERSION"));
             Some(0)
         }
-        "status" | "diagnosis" | "calls" | "call" | "policy" | "resources" => {
-            Some(exec_subcommand(first, &args[1..]))
-        }
+        _ if SUBCOMMANDS.contains(&first) => Some(exec_subcommand(first, &args[1..])),
         other if !other.starts_with('-') => {
             let path = Path::new(other);
             if path.is_dir() {
@@ -547,34 +614,65 @@ USAGE:
   lenslet resources [--json]             Resources currently in the local account
 
 ENVIRONMENT:
-  LENSLET_PORT       Port to listen on or query (default: {})
+  LENSLET_PORT       Port to listen on or query (default: {}; without it, the
+                     window of the project you are in is asked)
   LENSLET_ENDPOINT   Full loopback endpoint URL to query (e.g. http://127.0.0.1:4510)",
         env!("CARGO_PKG_VERSION"),
         crate::engine::DEFAULT_PORT
     );
 }
 
-fn target_addr() -> (String, u16) {
-    if let Ok(ep) = std::env::var("LENSLET_ENDPOINT") {
-        let stripped = ep
-            .trim()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .trim_end_matches('/');
-        if let Some((host, port_str)) = stripped.rsplit_once(':')
-            && let Ok(port) = port_str.parse::<u16>()
-        {
-            return (host.to_string(), port);
-        }
+/// The host and port of an endpoint's URL.
+fn endpoint_addr(url: &str) -> Option<(String, u16)> {
+    let bare = url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let (host, port) = bare.split('/').next()?.rsplit_once(':')?;
+    (!host.is_empty()).then_some((host.to_string(), port.parse().ok()?))
+}
+
+/// The window to ask: the one named (by `LENSLET_ENDPOINT`, which its own
+/// terminal sets, or `LENSLET_PORT`), else the first that answers of the
+/// ones open, this folder's project's before others'.
+fn window_addr() -> Result<(String, u16), String> {
+    if let Ok(url) = std::env::var("LENSLET_ENDPOINT") {
+        return endpoint_addr(&url)
+            .ok_or_else(|| format!("LENSLET_ENDPOINT is not an endpoint: '{url}'"));
     }
-    (
-        "127.0.0.1".to_string(),
-        crate::engine::Engine::port_from_env(),
-    )
+    let local = |port| ("127.0.0.1".to_string(), port);
+    if let Ok(port) = std::env::var("LENSLET_PORT") {
+        return port
+            .parse()
+            .map(local)
+            .map_err(|_| format!("LENSLET_PORT is not a port: '{port}'"));
+    }
+    let windows = crate::account::kept_dir()
+        .map(|base| crate::windows::announced(&base))
+        .unwrap_or_default();
+    let here = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .unwrap_or_default();
+    crate::windows::ports(&windows, &here)
+        .into_iter()
+        // Another program can have the default port, or a closed window's.
+        .find(|&port| {
+            get(&local(port), "/_lenslet/v1/status").is_ok_and(|(status, body)| {
+                status == 200
+                    && serde_json::from_str::<Value>(&body).is_ok_and(|v| v["endpoint"].is_string())
+            })
+        })
+        .map(local)
+        .ok_or_else(|| {
+            "no Lenslet window is open (is Lenslet running? set LENSLET_PORT to its port)".into()
+        })
 }
 
 fn http_get(path: &str) -> Result<(u16, String), String> {
-    let (host, port) = target_addr();
+    get(&window_addr()?, path)
+}
+
+fn get((host, port): &(String, u16), path: &str) -> Result<(u16, String), String> {
     let addr = format!("{host}:{port}");
     let mut stream = TcpStream::connect(&addr).map_err(|_| {
         format!(
@@ -662,7 +760,13 @@ fn exec_subcommand(cmd: &str, args: &[String]) -> i32 {
             }
             "--limit" if i + 1 < args.len() => {
                 i += 1;
-                limit = args[i].parse().ok();
+                limit = match args[i].parse() {
+                    Ok(limit) => Some(limit),
+                    Err(_) => {
+                        eprintln!("lenslet {cmd}: --limit takes a number, not '{}'", args[i]);
+                        return 2;
+                    }
+                };
             }
             other if other.starts_with('-') => {
                 eprintln!("lenslet {cmd}: unknown flag '{other}'");
@@ -673,6 +777,22 @@ fn exec_subcommand(cmd: &str, args: &[String]) -> i32 {
         i += 1;
     }
 
+    // As the endpoint reads them back.
+    let encoded = |v: String| {
+        v.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect::<String>()
+    };
+    let (service, region, run) = (
+        service.map(encoded),
+        region.map(encoded),
+        run.map(encoded),
+    );
     let path = match cmd {
         "status" => "/_lenslet/v1/status".to_string(),
         "diagnosis" => match run {
@@ -725,7 +845,10 @@ fn exec_subcommand(cmd: &str, args: &[String]) -> i32 {
         }
     };
     if status >= 400 {
-        eprintln!("{body}");
+        let error = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(str::to_string));
+        eprintln!("lenslet: {}", error.unwrap_or(body));
         return 1;
     }
     if as_json || cmd == "policy" {
@@ -787,6 +910,19 @@ fn print_status(v: &Value) {
 }
 
 fn print_diagnosis(v: &Value) {
+    if let Some(run) = v["run"].as_object() {
+        println!(
+            "Run #{}: {}",
+            run.get("id").and_then(Value::as_u64).unwrap_or(0),
+            run.get("command").and_then(Value::as_str).unwrap_or("")
+        );
+        let own = run.get("ownKeyCalls").and_then(Value::as_u64).unwrap_or(0);
+        if own > 0 {
+            println!(
+                "Note: {own} calls came in while it ran with access keys of their own, and are not counted as its (see --run all)."
+            );
+        }
+    }
     if v["failed"].as_bool() != Some(true) {
         println!("No failures.");
         return;
@@ -924,6 +1060,62 @@ mod tests {
         assert!(is_inspect_path("/_lenslet/v1/status"));
         assert!(!is_inspect_path("/_aws/execute-api/abc/prod"));
         assert!(!is_inspect_path("/"));
+    }
+
+    #[test]
+    fn asking_lenslet_is_not_a_run_to_diagnose() {
+        for command in [
+            "lenslet diagnosis",
+            "lenslet diagnosis --json | jq .cause",
+            "LENSLET_PORT=4511 ./target/debug/lenslet calls --failed",
+            "/Applications/Lenslet.app/Contents/MacOS/Lenslet status",
+            "lenslet --version",
+        ] {
+            assert!(inspects(command), "{command}");
+        }
+        for command in [
+            "pytest",
+            "python lenslet.py",
+            "lenslet diagnosis && pytest",
+            "lenslet",
+            "cat lenslet calls",
+        ] {
+            assert!(!inspects(command), "{command}");
+        }
+        let session = Session::default();
+        let seed = session.start_run("python seed.py".into());
+        session.end_run(1);
+        // Asked in the window's own terminal: it is running as it asks.
+        session.start_run("lenslet diagnosis".into());
+        assert_eq!(latest(&session.snapshot()).map(|r| r.id), Some(seed));
+        session.end_run(0);
+        session.start_run("./why.sh".into());
+        assert_eq!(latest(&session.snapshot()).map(|r| r.id), Some(seed));
+    }
+
+    #[test]
+    fn a_run_there_is_not_is_an_error_not_every_call() {
+        let session = Session::default();
+        assert_eq!(resolve_run(&session.snapshot(), None), Ok(None));
+        let id = session.start_run("pytest".into());
+        session.end_run(1);
+        let snap = session.snapshot();
+        let of = |param| resolve_run(&snap, Some(param)).map(|r| r.map(|r| r.id));
+        assert_eq!(of("all"), Ok(None));
+        assert_eq!(of("latest"), Ok(Some(id)));
+        assert_eq!(of(&id.to_string()), Ok(Some(id)));
+        assert!(of("99").unwrap_err().contains("no run #99"));
+        assert!(of("lastest").unwrap_err().contains("'lastest'"));
+    }
+
+    #[test]
+    fn reads_an_endpoints_address() {
+        assert_eq!(
+            endpoint_addr("http://127.0.0.1:4567/"),
+            Some(("127.0.0.1".into(), 4567))
+        );
+        assert_eq!(endpoint_addr("http://127.0.0.1"), None);
+        assert_eq!(endpoint_addr(""), None);
     }
 
     #[test]

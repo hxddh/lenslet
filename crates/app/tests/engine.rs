@@ -333,3 +333,267 @@ fn grants_stand_once_and_are_not_counted_as_calls_sent_again() {
     ));
     assert!(policy().contains("carts"));
 }
+
+/// One HTTP/1.1 request signed for `service`, at `path`.
+fn rest(port: u16, service: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\ncontent-type: application/json\r\n\
+         authorization: AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/{service}/aws4_request, SignedHeaders=host, Signature=0\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let body = response.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
+/// A command in the terminal that does `work`: its run.
+fn run(engine: &Engine, command: &str, work: impl FnOnce()) -> u64 {
+    use lenslet::shell::Mark;
+    let mark = engine.on_mark();
+    mark(Mark::Start(command.into()));
+    work();
+    mark(Mark::End(0));
+    // The next is told from it by its time.
+    std::thread::sleep(Duration::from_millis(5));
+    engine.snapshot().runs.last().unwrap().id
+}
+
+/// Your code goes on writing while the account is built again (a rewind, a
+/// saved account opened, a fix taken back): what it was told was done is in
+/// the account it goes on with.
+#[test]
+fn what_is_written_while_the_account_is_built_again_is_kept() {
+    let engine = Engine::start(0).expect("start");
+    let port = engine.port;
+    run(&engine, "seed", || {
+        assert_eq!(sqs(port, "CreateQueue", r#"{"QueueName":"seed"}"#).0, 200);
+    });
+    let undone = run(&engine, "undone", || {
+        assert_eq!(sqs(port, "CreateQueue", r#"{"QueueName":"undone"}"#).0, 200);
+    });
+    let write_through = |what: &str, done: std::thread::JoinHandle<Result<(), String>>| {
+        // One command starts while it is built, and is not undone by it.
+        let mut told = Vec::new();
+        let later = run(&engine, "later", || {
+            while !done.is_finished() {
+                let name = format!("{what}-{}", told.len());
+                let (status, body) =
+                    sqs(port, "CreateQueue", &format!(r#"{{"QueueName":"{name}"}}"#));
+                assert_eq!(status, 200, "{body}");
+                told.push(name);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+        done.join().unwrap().expect(what);
+        assert!(told.len() > 10, "{what}: only {} meanwhile", told.len());
+        for name in &told {
+            let (status, body) =
+                sqs(port, "GetQueueUrl", &format!(r#"{{"QueueName":"{name}"}}"#));
+            assert_eq!(status, 200, "{what} lost {name} of {}: {body}", told.len());
+        }
+        // It is in the account's history too.
+        let saved = runtime_block(engine.save_account()).unwrap();
+        assert!(saved.contains(told.last().unwrap()));
+        let snapshot = engine.snapshot();
+        assert!(!snapshot.runs.iter().find(|r| r.id == later).unwrap().undone);
+        assert_eq!(engine.rebuild_progress(), None);
+    };
+    let rewinding = engine.rewind(undone);
+    write_through(
+        "rewind",
+        std::thread::spawn(|| runtime_block(rewinding).map(|_| ())),
+    );
+    assert_eq!(
+        sqs(port, "GetQueueUrl", r#"{"QueueName":"undone"}"#).0,
+        400,
+        "the run is undone"
+    );
+    let saved = runtime_block(engine.save_account()).unwrap();
+    let opening = engine.open_account(saved);
+    write_through(
+        "open",
+        std::thread::spawn(|| runtime_block(opening).map(|_| ())),
+    );
+    let reverting = engine.revert("none".into());
+    write_through(
+        "revert",
+        std::thread::spawn(|| runtime_block(reverting).map(|_| ())),
+    );
+    // Asked for what cannot be: nothing is left busy.
+    assert!(runtime_block(engine.rewind(999)).is_err());
+    assert!(runtime_block(engine.open_account("not an account".into())).is_err());
+    runtime_block(engine.fresh()).expect("free to replace the account again");
+}
+
+/// A client that gives up on an answer made its call all the same.
+#[test]
+fn a_call_its_client_gave_up_on_is_recorded() {
+    let engine = Engine::start(0).expect("start");
+    let port = engine.port;
+    let (_, url) = sqs(port, "CreateQueue", r#"{"QueueName":"slow"}"#);
+    let url = url.split('"').nth(3).unwrap().to_string();
+    let body = format!(r#"{{"QueueUrl":"{url}","WaitTimeSeconds":2}}"#);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "POST / HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\ncontent-type: application/x-amz-json-1.0\r\nx-amz-target: AmazonSQS.ReceiveMessage\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    drop(stream);
+    wait_for("the call given up on", || {
+        engine
+            .snapshot()
+            .calls
+            .iter()
+            .any(|c| c.operation == "ReceiveMessage")
+    });
+}
+
+/// A REST API's calls name the ids the first account made up: the API's, its
+/// root's, a resource's.
+#[test]
+fn a_rest_api_survives_a_rewind_and_another() {
+    let engine = Engine::start(0).expect("start");
+    let port = engine.port;
+    let api = |method: &str, path: &str, body: &str| {
+        let (status, answer) = rest(port, "apigateway", method, path, body);
+        assert!(status < 300, "{method} {path}: {status} {answer}");
+        serde_json::from_str::<serde_json::Value>(&answer).unwrap_or_default()
+    };
+    run(&engine, "deploy", || {
+        let id = api("POST", "/restapis", r#"{"name":"shop"}"#)["id"].clone();
+        let id = id.as_str().unwrap();
+        // As code finds the root: by asking for the resources.
+        let resources = api("GET", &format!("/restapis/{id}/resources"), "");
+        let root = resources["item"][0]["id"]
+            .as_str()
+            .or_else(|| resources["_embedded"]["item"]["id"].as_str())
+            .or_else(|| resources["items"][0]["id"].as_str())
+            .unwrap_or_else(|| panic!("{resources}"))
+            .to_string();
+        let orders = api(
+            "POST",
+            &format!("/restapis/{id}/resources/{root}"),
+            r#"{"pathPart":"orders"}"#,
+        );
+        let orders = orders["id"].as_str().unwrap();
+        api(
+            "PUT",
+            &format!("/restapis/{id}/resources/{orders}/methods/GET"),
+            r#"{"authorizationType":"NONE"}"#,
+        );
+    });
+    let served = || {
+        let apis = api("GET", "/restapis", "");
+        let id = apis["item"][0]["id"]
+            .as_str()
+            .or_else(|| apis["items"][0]["id"].as_str())
+            .unwrap_or_else(|| panic!("{apis}"))
+            .to_string();
+        api("GET", &format!("/restapis/{id}/resources?embed=methods"), "").to_string()
+    };
+    assert!(served().contains("GET"));
+    for again in ["once", "twice"] {
+        let later = run(&engine, "later", || {});
+        let replayed = runtime_block(engine.rewind(later)).expect("rewind");
+        assert_eq!((replayed.sent, replayed.failed), (3, 0), "{again}");
+        let served = served();
+        assert!(served.contains("orders") && served.contains("GET"), "{served}");
+    }
+}
+
+/// Two fixes to one function are two: the second does not take the place of
+/// the first when the account is built again.
+#[test]
+fn both_of_a_functions_fixes_stand_through_a_rewind() {
+    use lenslet::fixes::Fix;
+    let engine = Engine::start(0).expect("start");
+    let port = engine.port;
+    let iam = |form: &str| send(port, "iam", None, "application/x-www-form-urlencoded", form);
+    let deploy = || {
+        let (status, body) = iam(
+            "Action=CreateRole&Version=2010-05-08&RoleName=fn-role&AssumeRolePolicyDocument=%7B%22Version%22%3A%222012-10-17%22%2C%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C%22Principal%22%3A%7B%22Service%22%3A%22lambda.amazonaws.com%22%7D%2C%22Action%22%3A%22sts%3AAssumeRole%22%7D%5D%7D",
+        );
+        assert_eq!(status, 200, "{body}");
+        // An archive of one empty file, `a`.
+        let (status, body) = rest(
+            port,
+            "lambda",
+            "POST",
+            "/2015-03-31/functions",
+            r#"{"FunctionName":"resize","Runtime":"python3.12","Handler":"a.b","Role":"arn:aws:iam::000000000000:role/fn-role","Code":{"ZipFile":"UEsDBAoAAAAAAAAAIQAAAAAAAAAAAAAAAAAEAAAAYS5weVBLAQIUAAoAAAAAAAAAIQAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAABhLnB5UEsFBgAAAAABAAEAMgAAACIAAAAAAA=="}}"#,
+        );
+        assert_eq!(status, 201, "{body}");
+    };
+    let deployed = run(&engine, "deploy", deploy);
+    let configuration = || {
+        rest(
+            port,
+            "lambda",
+            "GET",
+            "/2015-03-31/functions/resize/configuration",
+            "",
+        )
+        .1
+        .replace(' ', "")
+    };
+    wait_for("the function", || configuration().contains("Active"));
+    for fix in [
+        Fix::Timeout {
+            function: "resize".into(),
+            seconds: 30,
+        },
+        Fix::Memory {
+            function: "resize".into(),
+            memory_mb: 512,
+        },
+    ] {
+        runtime_block(engine.fix(fix)).expect("fix");
+    }
+    // Before the function: both wait for it to be made again.
+    runtime_block(engine.rewind(deployed)).expect("rewind");
+    let again = run(&engine, "deploy", deploy);
+    let both = || {
+        let now = configuration();
+        now.contains(r#""Timeout":30"#) && now.contains(r#""MemorySize":512"#)
+    };
+    wait_for("both fixes on the new function", both);
+    // After it: it is made again, and both with it.
+    let later = run(&engine, "later", || {});
+    runtime_block(engine.rewind(later)).expect("rewind");
+    assert!(both(), "{}", configuration());
+    assert_eq!(engine.snapshot().overrides.len(), 2);
+    assert!(again > deployed);
+}
+
+/// Asking for a run there is not is an error, and says so.
+#[test]
+fn inspecting_an_unknown_run_is_an_error() {
+    let engine = Engine::start(0).expect("start");
+    let port = engine.port;
+    run(&engine, "make", || {
+        sqs(port, "CreateQueue", r#"{"QueueName":"a"}"#);
+    });
+    for what in ["diagnosis", "calls", "policy"] {
+        let ask = |run: &str| {
+            rest(
+                port,
+                "aws",
+                "GET",
+                &format!("/_lenslet/v1/{what}?run={run}"),
+                "",
+            )
+        };
+        assert_eq!(ask("latest").0, 200, "{what}");
+        let (status, body) = ask("99");
+        assert_eq!(status, 404, "{what}: {body}");
+        assert!(body.contains("no run #99"), "{body}");
+    }
+}

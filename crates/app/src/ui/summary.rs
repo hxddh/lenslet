@@ -12,7 +12,7 @@ use lenslet_core::access::Access;
 use super::sidebar::service_title;
 use crate::{
     server::changes_resources,
-    session::{Call, Run},
+    session::{Call, ResourceId, Run},
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,7 +36,7 @@ pub struct Summary {
     pub groups: Vec<FailureGroup>,
     /// The dead-letter queues holding messages: each one's name, how many it
     /// holds, and how many came since the run started.
-    pub dead_letters: Vec<(String, u64, u64)>,
+    pub dead_letters: Vec<(ResourceId, u64, u64)>,
     /// Why it failed, and what to do.
     pub diagnosis: Option<crate::diagnosis::Diagnosis>,
     /// The diagnosis' chain, from what the run did to what failed first.
@@ -89,7 +89,7 @@ fn groups(scope: &[&Arc<Call>]) -> Vec<FailureGroup> {
 
 /// The dead-letter queues that hold messages, and how many came since
 /// `run` started (all of them, for no run).
-fn dead_letters(resources: &[crate::session::Group], run: Option<&Run>) -> Vec<(String, u64, u64)> {
+fn dead_letters(resources: &[crate::session::Group], run: Option<&Run>) -> Vec<(ResourceId, u64, u64)> {
     resources
         .iter()
         .filter(|g| g.service == "sqs")
@@ -102,13 +102,13 @@ fn dead_letters(resources: &[crate::session::Group], run: Option<&Run>) -> Vec<(
                     let then = run
                         .dead_letters
                         .iter()
-                        .find(|(name, _)| *name == q.name)
+                        .find(|(id, _)| *id == q.key("sqs"))
                         .map_or(0, |(_, n)| *n);
                     now.saturating_sub(then)
                 }
                 None => now,
             };
-            (came > 0).then(|| (q.name.clone(), now, came))
+            (came > 0).then(|| (q.key("sqs"), now, came))
         })
         .collect()
 }
@@ -509,6 +509,7 @@ mod tests {
             undone: false,
             cut: false,
             dead_letters: Vec::new(),
+            own_keys: Vec::new(),
         }
     }
 
@@ -697,10 +698,11 @@ mod tests {
             ],
         }];
         let mut r = run(1, "pytest");
-        r.dead_letters = vec![("orders-dlq".into(), 2), ("old-dlq".into(), 2)];
+        let id = |name: &str| ResourceId::new("sqs", None, name);
+        r.dead_letters = vec![(id("orders-dlq"), 2), (id("old-dlq"), 2)];
         assert_eq!(
             dead_letters(&resources, Some(&r)),
-            vec![("orders-dlq".to_string(), 5, 3)]
+            vec![(id("orders-dlq"), 5, 3)]
         );
         // Everything since Lenslet started: what each holds.
         assert_eq!(dead_letters(&resources, None).len(), 2);

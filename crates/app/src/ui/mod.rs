@@ -37,7 +37,7 @@ use nsh_core::{
 use crate::{
     copy_as,
     engine::Engine,
-    session::{Call, Snapshot},
+    session::{Call, ResourceId, Snapshot},
 };
 use style::*;
 
@@ -207,7 +207,7 @@ pub enum Page {
     /// One command run in the terminal, by its id.
     Run(u64),
     /// One resource: its service and name.
-    Resource(&'static str, String),
+    Resource(ResourceId),
 }
 
 /// Which calls the list shows.
@@ -531,11 +531,11 @@ impl Ui {
         // On a resource's page, the failed calls that touched it; else the
         // failed calls the list shows.
         let failed: Vec<usize> = match self.page.get_untracked() {
-            Page::Resource(service, name) => self.snap.with_untracked(|s| {
+            Page::Resource(id) => self.snap.with_untracked(|s| {
                 s.calls
                     .iter()
                     .rev()
-                    .filter(|c| c.failed() && !c.unsupported && c.touches(service, &name))
+                    .filter(|c| c.failed() && !c.unsupported && c.touches(&id))
                     .map(|c| c.seq)
                     .collect()
             }),
@@ -1261,7 +1261,7 @@ fn page(ui: Ui) -> AnyElement {
     enum Shows {
         Welcome,
         Calls(Option<u64>),
-        Resource(&'static str, String),
+        Resource(ResourceId),
     }
     let shows = computed(move || match ui.page.get() {
         Page::Activity if ui.snap.with(|s| s.calls.is_empty() && s.runs.is_empty()) => {
@@ -1269,7 +1269,7 @@ fn page(ui: Ui) -> AnyElement {
         }
         Page::Activity => Shows::Calls(None),
         Page::Run(id) => Shows::Calls(Some(id)),
-        Page::Resource(service, name) => Shows::Resource(service, name),
+        Page::Resource(id) => Shows::Resource(id),
     });
     dynamic(move || match shows.get() {
         Shows::Welcome => pages::welcome(ui),

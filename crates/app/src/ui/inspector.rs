@@ -7,7 +7,7 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 
 use super::{CopyAs, Lang, Page, Preview, Ui, calls, engine, lang, run::took, sidebar::service_title, style::*, t, ts};
-use crate::session::{Call, Exchange};
+use crate::session::{Call, Exchange, ResourceId};
 
 /// A call held for the views, compared by identity (bodies are large).
 #[derive(Clone)]
@@ -177,7 +177,7 @@ fn ways(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
     {
         return Some(
             push_button(format!("{} {role}", t("Show", "查看")), move || {
-                ui.open(Page::Resource("iam", role.clone()))
+                ui.open(Page::Resource(ResourceId::new("iam", None, role.clone())))
             })
             .into_element(),
         );

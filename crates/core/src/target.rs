@@ -379,13 +379,16 @@ fn dynamodb_target_summary(operation: &str, json: &Value) -> Option<String> {
         return Some("stream · shard iterator".to_string());
     }
     if let Some(req_items) = json.get("RequestItems").and_then(Value::as_object) {
-        let tables: Vec<&str> = req_items.keys().map(String::as_str).collect();
-        if !tables.is_empty() {
-            return Some(format!("tables: {}", tables.join(", ")));
+        if !req_items.is_empty() {
+            return several_tables(req_items.keys().map(String::as_str), None);
         }
     }
     if let Some(items) = json.get("TransactItems").and_then(Value::as_array) {
-        return Some(format!("tx · {} items", items.len()));
+        // Each item is one of `Put`, `Get`, `Update`, `Delete`, `ConditionCheck`.
+        let tables = items
+            .iter()
+            .filter_map(|item| item.as_object()?.values().next()?["TableName"].as_str());
+        return several_tables(tables, Some(format!("tx {} items", items.len())));
     }
     if let Some(stmt) = json.get("Statement").and_then(Value::as_str) {
         let compact: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -416,34 +419,34 @@ fn form_param(body: &str, key: &str) -> Option<String> {
 
 /// An API Gateway data-plane invoke: `api/{id} · GET /prod/orders`.
 fn execute_api_target(trace: &Trace) -> Option<String> {
-    let bare = trace.path.split('?').next().unwrap_or(&trace.path);
-    let (api_id, route) = if let Some(rest) = bare.strip_prefix("/_aws/execute-api/") {
-        match rest.split_once('/') {
-            Some((id, tail)) if !id.is_empty() => (id.to_string(), format!("/{tail}")),
-            None if !rest.is_empty() => (rest.to_string(), "/".to_string()),
-            _ => return None,
-        }
-    } else if let Some(rest) = bare.strip_prefix("/_aws/") {
-        let (host_seg, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        let (id, _) = host_seg.split_once(".execute-api.")?;
-        if id.is_empty() {
-            return None;
-        }
-        (id.to_string(), format!("/{tail}"))
-    } else if let Some((id, _)) = wire::strip_port(&trace.host).split_once(".execute-api.") {
-        if id.is_empty() {
-            return None;
-        }
-        (id.to_string(), bare.to_string())
-    } else {
-        return None;
-    };
+    let (api, route) = wire::execute_api(&trace.host, &trace.path)?;
     let method = if trace.method.is_empty() {
         "GET"
     } else {
         trace.method.as_str()
     };
-    Some(format!("api/{api_id} · {method} {route}"))
+    Some(format!("api/{api} · {method} {route}"))
+}
+
+/// The tables a batch or a transaction names, once each.
+fn several_tables<'a>(
+    names: impl Iterator<Item = &'a str>,
+    what: Option<String>,
+) -> Option<String> {
+    let names: std::collections::BTreeSet<&str> = names.collect();
+    let named = match names.len() {
+        0 => return what,
+        // One table: named as any other call to it.
+        1 => format!("table/{}", names.first()?),
+        _ => format!(
+            "tables: {}",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    };
+    Some(match what {
+        Some(what) => format!("{named} · {what}"),
+        None => named,
+    })
 }
 
 /// An API Gateway control-plane call: `api/{id}` or `api/{name}`.
@@ -592,6 +595,38 @@ mod tests {
             ..Trace::default()
         };
         assert_eq!(summary(&bare), None);
+
+        let batch = |operation: &str, body: &str| Trace {
+            service: "dynamodb".into(),
+            operation: operation.into(),
+            request: Message {
+                body: Some(BodyTrace {
+                    text: Some(body.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Trace::default()
+        };
+        for (operation, body, expected) in [
+            (
+                "BatchGetItem",
+                r#"{"RequestItems":{"orders":{}}}"#,
+                "table/orders",
+            ),
+            (
+                "BatchGetItem",
+                r#"{"RequestItems":{"orders":{},"carts":{}}}"#,
+                "tables: carts, orders",
+            ),
+            (
+                "TransactWriteItems",
+                r#"{"TransactItems":[{"Put":{"TableName":"orders"}},{"Delete":{"TableName":"orders"}}]}"#,
+                "table/orders · tx 2 items",
+            ),
+        ] {
+            assert_eq!(summary(&batch(operation, body)).as_deref(), Some(expected));
+        }
 
         // API Gateway data plane & control plane
         let apigw_invoke = Trace {

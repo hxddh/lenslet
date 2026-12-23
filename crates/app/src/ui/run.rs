@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     diagnosis::Cause,
-    session::{Override, OverrideKind},
+    session::{Override, OverrideKind, ResourceId},
 };
 
 /// The sides of what is on the page.
@@ -314,8 +314,9 @@ fn asides(ui: Ui) -> impl IntoElement {
     enum To {
         Nothing,
         Call(usize),
-        Queue(String),
+        Queue(ResourceId),
         Changes,
+        Activity,
     }
     let said = computed(move || {
         let zh = zh();
@@ -394,11 +395,26 @@ fn asides(ui: Ui) -> impl IntoElement {
                         To::Nothing,
                     ));
                 }
+                let own = run.own_key_calls();
+                if own > 0 {
+                    said.push((
+                        if zh {
+                            format!("另有 {own} 次调用用了自己的密钥，记在全部活动里")
+                        } else {
+                            format!(
+                                "{} signed with other keys, under All activity",
+                                count(own, "more call", "more calls", "")
+                            )
+                        },
+                        true,
+                        To::Activity,
+                    ));
+                }
                 if run.cut {
                     said.push((
                         ts(
-                            "Its first calls are no longer kept (the latest 20,000 are)",
-                            "最早的调用已不再保留（只保留最近 20,000 次）",
+                            "Its first calls are no longer kept",
+                            "最早的调用已不再保留",
                         ),
                         true,
                         To::Nothing,
@@ -438,7 +454,8 @@ fn asides(ui: Ui) -> impl IntoElement {
                 To::Nothing => label.into_element(),
                 to => pressable(move || match &to {
                     To::Call(seq) => ui.show_call(*seq),
-                    To::Queue(name) => ui.open(Page::Resource("sqs", name.clone())),
+                    To::Queue(name) => ui.open(Page::Resource(name.clone())),
+                    To::Activity => ui.open(Page::Activity),
                     To::Changes => ui.view.set(Tab::Changes),
                     To::Nothing => {}
                 })
@@ -549,6 +566,10 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
             "The queue's visibility timeout is shorter than the function's timeout",
             "队列的可见性超时短于函数的超时",
         ),
+        Cause::YourApi { status } if zh => format!("你自己的 API 返回了 {status}"),
+        Cause::YourApi { status } => format!("Your own API answered {status}"),
+        Cause::ApiGateway { status } if zh => format!("API Gateway 拒绝了请求（{status}）"),
+        Cause::ApiGateway { status } => format!("API Gateway refused the request ({status})"),
         Cause::NotEmulated => ts(
             "AWS Emulator does not serve this operation",
             "AWS Emulator 不支持这个操作",
@@ -588,10 +609,11 @@ fn told(cause: &Cause, message: &str) -> String {
                 ));
             }
             if !m.like.is_empty() {
+                let like: Vec<String> = m.like.iter().map(ResourceId::label).collect();
                 parts.push(if zh {
-                    format!("是不是指 {}？", m.like.join("、"))
+                    format!("是不是指 {}？", like.join("、"))
                 } else {
-                    format!("Did you mean {}?", m.like.join(", "))
+                    format!("Did you mean {}?", like.join(", "))
                 });
             }
             if parts.is_empty() {
@@ -601,6 +623,14 @@ fn told(cause: &Cause, message: &str) -> String {
             }
         }
         Cause::KnownGap { title, .. } => title.to_string(),
+        Cause::YourApi { .. } => ts(
+            "The function or integration behind the route chose this status.",
+            "这个状态码由路由背后的函数或集成决定。",
+        ),
+        Cause::ApiGateway { .. } => ts(
+            "It never reached your integration: check the route, its method and its authorizer.",
+            "请求没有到达你的集成：检查路由、方法和授权方。",
+        ),
         Cause::Throttled { .. } => ts(
             "The SDK retried, then gave up.",
             "SDK 重试之后放弃了。",
@@ -769,7 +799,7 @@ fn acts(
             role: Some(role), ..
         } => row()
             .child(main_button(ts("Show the Role", "查看角色"), move || {
-                ui.open(Page::Resource("iam", role.clone()))
+                ui.open(Page::Resource(ResourceId::new("iam", None, role.clone())))
             }))
             .into_element(),
         Cause::ResourcePolicy {
@@ -788,16 +818,8 @@ fn acts(
             .into_element(),
         Cause::Missing(m) => {
             let went = m.deleted_by.map(|d| d.0).or(m.made_before);
-            let like = m.like.first().cloned().and_then(|name| {
-                let service = ui.snap.with_untracked(|s| {
-                    s.calls
-                        .iter()
-                        .find(|c| c.seq == diagnosis.root)
-                        .map(|c| c.service.clone())
-                })?;
-                let listed = crate::resources::LISTED.iter().find(|l| **l == service)?;
-                Some((*listed, name))
-            });
+            // An object has no page of its own to open.
+            let like = m.like.first().filter(|_| m.bucket.is_none()).cloned();
             if went.is_none() && like.is_none() {
                 return None;
             }
@@ -808,10 +830,10 @@ fn acts(
                     move || ui.show_call(seq),
                 ));
             }
-            if let Some((service, name)) = like {
+            if let Some(like) = like {
                 buttons = buttons.child(push_button(
-                    format!("{} {name}", t("Open", "打开")),
-                    move || ui.open(Page::Resource(service, name.clone())),
+                    format!("{} {}", t("Open", "打开"), like.label()),
+                    move || ui.open(Page::Resource(like.clone())),
                 ));
             }
             buttons.into_element()

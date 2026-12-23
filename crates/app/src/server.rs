@@ -181,6 +181,29 @@ async fn handle(
                 .expect("static response"));
         }
     };
+    // On a task of its own: a client that gives up on the answer (a timeout,
+    // Ctrl-C) drops this one, and AWS did what it was asked all the same.
+    let answered = tokio::spawn(answer(
+        parts, body, at_ms, started, emulator, session, refresher,
+    ));
+    Ok(answered.await.unwrap_or_else(|_| {
+        Response::builder()
+            .status(500)
+            .body(Full::new(Bytes::new()))
+            .expect("static response")
+    }))
+}
+
+/// Send one call to the emulator and record it: its answer.
+async fn answer(
+    parts: http::request::Parts,
+    body: Bytes,
+    at_ms: u64,
+    started: Instant,
+    emulator: Emulator,
+    session: Session,
+    refresher: Refresher,
+) -> Response<Full<Bytes>> {
     // The calls this one causes inside the emulator hang under its id: on its
     // task, and through the tracing header AWS carries onto its deliveries.
     let id = crate::observe::next_id();
@@ -195,129 +218,145 @@ async fn handle(
     let key = lenslet_core::wire::wire_info(&parts.headers, path).access_key_id;
     let client = header(&parts.headers, "user-agent").and_then(|ua| crate::session::client_of(&ua));
     session.arrive(id, key.as_deref(), client.as_deref());
-    let request = http::Request::from_parts(sent, body.clone());
-    // The account this call goes to, told as it takes the engine: an account
-    // that takes its place meanwhile does not get it in its log.
-    let (response, generation) = emulator
-        .handle_traced(request, id, || session.generation())
-        .await;
-    let (rparts, rbody) = response.into_parts();
-    let mut call = record(
-        Sent {
-            method: &parts.method,
-            uri: &parts.uri,
-            headers: &parts.headers,
-        },
-        &body,
-        Answered {
-            status: rparts.status,
-            headers: &rparts.headers,
-        },
-        &rbody,
-        at_ms,
-        started.elapsed().as_millis() as u64,
-    );
-    call.id = id;
-    // Read under its encodings: an id the request carried, gzip'd or framed,
-    // is the code's own, not one the emulator made up.
-    let issued = crate::replay::issued_ids(
-        &call.operation,
-        &lenslet_core::body::decode(&parts.headers, &body).bytes,
-        &rbody,
-    );
-    // A receive that took messages changed the queue, and the handles it got
-    // are what the deletes after it name.
-    let received = call.operation == "ReceiveMessage" && !issued.is_empty();
-    if changes_resources(&call) || received {
-        refresher.poke();
-        if !call.unsupported && call.status < 400 {
-            let sent = crate::session::Sent {
-                at_ms,
-                method: parts.method.clone(),
-                uri: parts.uri.clone(),
-                headers: parts.headers.clone(),
-                body: body.clone(),
-                issued,
-                grant: None,
-                fix: None,
-            };
-            // A role created again gets what Lenslet allowed it before.
-            if let Some(role) = sent.created_role() {
-                for grant in session.grants_for(&role) {
-                    emulator.handle(grant.request()).await;
+    // Asked again of the account that took over while this one answered: what
+    // your code changed must be in the one it goes on with.
+    let mut asked = 0;
+    let (rparts, rbody, call) = loop {
+        asked += 1;
+        session.admitted().await;
+        let request = http::Request::from_parts(sent.clone(), body.clone());
+        // The account this call goes to, told as it takes the engine: an account
+        // that takes its place meanwhile does not get it in its log.
+        let (response, generation) = emulator
+            .handle_traced(request, id, || session.generation())
+            .await;
+        let (rparts, rbody) = response.into_parts();
+        let mut call = record(
+            Sent {
+                method: &parts.method,
+                uri: &parts.uri,
+                headers: &parts.headers,
+            },
+            &body,
+            Answered {
+                status: rparts.status,
+                headers: &rparts.headers,
+            },
+            &rbody,
+            at_ms,
+            started.elapsed().as_millis() as u64,
+        );
+        call.id = id;
+        // Read under its encodings: an id the request carried, gzip'd or framed,
+        // is the code's own, not one the emulator made up.
+        let issued = crate::replay::issued_ids(
+            &call.operation,
+            &lenslet_core::body::decode(&parts.headers, &body).bytes,
+            &rbody,
+        );
+        // A receive that took messages changed the queue, and the handles it got
+        // are what the deletes after it name.
+        let received = call.operation == "ReceiveMessage" && !issued.is_empty();
+        if changes_resources(&call) || received {
+            refresher.poke();
+            if !call.unsupported && call.status < 400 {
+                let sent = crate::session::Sent {
+                    at_ms,
+                    method: parts.method.clone(),
+                    uri: parts.uri.clone(),
+                    headers: parts.headers.clone(),
+                    body: body.clone(),
+                    issued,
+                    grant: None,
+                    fix: None,
+                };
+                // A role created again gets what Lenslet allowed it before.
+                if let Some(role) = sent.created_role() {
+                    for grant in session.grants_for(&role) {
+                        emulator.handle(grant.request()).await;
+                    }
                 }
-            }
-            // A function, table or queue created again gets Lenslet's fixes
-            // to it back (unless the create call already satisfies the fix,
-            // or your code changes that setting meanwhile).
-            if call.status < 300
-                && let Some(target) = sent.created()
-            {
-                session.retire_fixes(&sent);
-                let fixes = session.fixes_for(&target);
-                if !fixes.is_empty() {
-                    let (emulator, session) = (emulator.clone(), session.clone());
-                    tokio::spawn(async move {
-                        for fix in fixes {
-                            let Some(setting) = fix.fix_setting() else {
-                                continue;
-                            };
-                            crate::replay::when_ready_while(&emulator, &fix, || {
-                                session.fix_still_stands(&target, setting, generation)
-                                    && !session.code_changed_since(&target, setting, at_ms)
-                            })
-                            .await;
-                        }
-                    });
+                // A function, table or queue created again gets Lenslet's fixes
+                // to it back (unless the create call already satisfies the fix,
+                // or your code changes that setting meanwhile).
+                if call.status < 300
+                    && let Some(target) = sent.created()
+                {
+                    session.retire_fixes(&sent);
+                    let fixes = session.fixes_for(&target);
+                    if !fixes.is_empty() {
+                        let (emulator, session) = (emulator.clone(), session.clone());
+                        tokio::spawn(async move {
+                            for fix in fixes {
+                                let Some(setting) = fix.fix_setting() else {
+                                    continue;
+                                };
+                                crate::replay::when_ready_while(&emulator, &fix, || {
+                                    session.fix_still_stands(&target, setting, generation)
+                                        && !session.code_changed_since(&target, setting, at_ms)
+                                })
+                                .await;
+                            }
+                        });
+                    }
                 }
-            }
-            if let Some(target) = sent.changed() {
-                session.code_changed(target, &sent);
-                // What your code sets itself, Lenslet stops setting for it.
-                session.retire_fixes(&sent);
-            }
-            session.keep(sent, generation);
-            // Your code gave a role a policy of its own: Lenslet's grants it
-            // now covers are retired (and their policies taken away), so the
-            // account is what your code makes it. AWS's own managed policies
-            // never count: they are not your code's to keep.
-            if matches!(
-                call.operation.as_str(),
-                "PutRolePolicy"
-                    | "AttachRolePolicy"
-                    | "CreatePolicyVersion"
-                    | "SetDefaultPolicyVersion"
-            ) && call.service == "iam"
-            {
-                let grants = session.grant_overrides();
-                if !grants.is_empty() {
-                    let (emulator, session) = (emulator.clone(), session.clone());
-                    tokio::spawn(async move {
-                        for grant in grants {
-                            let crate::session::OverrideKind::Grant { role, allowed } = &grant.what
-                            else {
-                                continue;
-                            };
-                            if session.generation() != generation {
-                                break;
+                if let Some(target) = sent.changed() {
+                    session.code_changed(target, &sent);
+                    // What your code sets itself, Lenslet stops setting for it.
+                    session.retire_fixes(&sent);
+                }
+                if !session.keep(sent, generation) && asked < 3 {
+                    continue;
+                }
+                // Your code gave a role a policy of its own: Lenslet's grants it
+                // now covers are retired (and their policies taken away), so the
+                // account is what your code makes it. AWS's own managed policies
+                // never count: they are not your code's to keep.
+                if matches!(
+                    call.operation.as_str(),
+                    "PutRolePolicy"
+                        | "AttachRolePolicy"
+                        | "CreatePolicyVersion"
+                        | "SetDefaultPolicyVersion"
+                ) && call.service == "iam"
+                {
+                    let grants = session.grant_overrides();
+                    if !grants.is_empty() {
+                        let (emulator, session) = (emulator.clone(), session.clone());
+                        tokio::spawn(async move {
+                            for grant in grants {
+                                let crate::session::OverrideKind::Grant { role, allowed } = &grant.what
+                                else {
+                                    continue;
+                                };
+                                if session.generation() != generation {
+                                    break;
+                                }
+                                if crate::resources::own_policies_allow(
+                                    &emulator,
+                                    role,
+                                    allowed,
+                                    &session.regions_of(allowed),
+                                )
+                                .await
+                                    && session.retire_if_unchanged(&grant.key, grant.at_ms, generation)
+                                {
+                                    let policy = grant.key.rsplit(':').next().unwrap_or_default();
+                                    crate::resources::take_back(&emulator, role, policy).await;
+                                }
                             }
-                            if crate::resources::own_policies_allow(&emulator, role, allowed).await
-                                && session.retire_if_unchanged(&grant.key, grant.at_ms, generation)
-                            {
-                                let policy = grant.key.rsplit(':').next().unwrap_or_default();
-                                crate::resources::take_back(&emulator, role, policy).await;
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
             }
         }
-    }
-    if let Some(failure) = crate::executions::sync_failure(&call) {
-        call.failure = Some(failure);
-    }
+        if let Some(failure) = crate::executions::sync_failure(&call) {
+            call.failure = Some(failure);
+        }
+        break (rparts, rbody, call);
+    };
     session.record(call);
-    Ok(Response::from_parts(rparts, Full::new(rbody)))
+    Response::from_parts(rparts, Full::new(rbody))
 }
 
 /// Whether a request's `Host` names this machine: 127.0.0.1, ::1,
@@ -397,8 +436,12 @@ pub fn record(
         ..Default::default()
     };
     let (own, implied) = access::derive(&trace);
-    trace.problem =
-        problem::from_response(status, &trace.response.headers, Some(&response_text.shown));
+    let read = if trace.service == "execute-api" {
+        problem::api_response
+    } else {
+        problem::from_response
+    };
+    trace.problem = read(status, &trace.response.headers, Some(&response_text.shown));
     let target = lenslet_core::target::summary(&trace);
     let failure = trace.problem.as_ref().map(|p| Failure {
         code: p.code.clone(),

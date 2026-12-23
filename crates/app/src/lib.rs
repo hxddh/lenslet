@@ -15,11 +15,13 @@ pub mod inspect;
 pub mod observe;
 pub mod project;
 pub mod replay;
+pub mod resource_id;
 pub mod resources;
 pub mod server;
 pub mod session;
 pub mod shell;
 mod ui;
+pub mod windows;
 
 pub use ui::App;
 

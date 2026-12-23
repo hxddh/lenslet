@@ -297,7 +297,7 @@ fn resources(ui: Ui) -> impl IntoElement {
         let present: Vec<String> = lines.with(|l| {
             l.iter()
                 .filter_map(|l| match l {
-                    Line::One(service, r) => Some(format!("{service}/{}", r.name)),
+                    Line::One(service, r) => Some(format!("{service}/{}", r.label())),
                     Line::Service(_) => None,
                 })
                 .collect()
@@ -324,7 +324,7 @@ fn resources(ui: Ui) -> impl IntoElement {
         move || lines.get(),
         |l: &Line| match l {
             Line::Service(s) => format!("{s}/"),
-            Line::One(s, r) => format!("{s}/{}", r.name),
+            Line::One(s, r) => format!("{s}/{}", r.label()),
         },
         move |held, _| match held.get_untracked() {
             Line::Service(service) => view()
@@ -334,7 +334,7 @@ fn resources(ui: Ui) -> impl IntoElement {
                 .child(note(move || service_title(service)).text_color(ink3()))
                 .into_element(),
             Line::One(service, r) => {
-                let key = format!("{service}/{}", r.name);
+                let key = format!("{service}/{}", r.label());
                 let is_new = computed(move || {
                     let at = now.get();
                     first_seen.with(|s| {
@@ -343,9 +343,9 @@ fn resources(ui: Ui) -> impl IntoElement {
                         })
                     })
                 });
-                row(ui, Page::Resource(service, r.name.clone()), 30.0)
+                row(ui, Page::Resource(r.key(service)), 30.0)
                     .child(icon(Icon::of_service(service), 16.0))
-                    .child(words(r.name.clone()).flex_1().truncate())
+                    .child(words(r.label()).flex_1().truncate())
                     .child(when(
                         move || is_new.get(),
                         || {

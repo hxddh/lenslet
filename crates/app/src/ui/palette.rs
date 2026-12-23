@@ -55,14 +55,14 @@ fn entries(ui: Ui, query: &str) -> Vec<Entry> {
         resources
             .iter()
             .flat_map(|g| g.items.iter().map(move |r| (g.service, r)))
-            .filter(|(service, r)| has(&[&r.name, &service_title(service)]))
+            .filter(|(service, r)| has(&[&r.label(), &service_title(service)]))
             .take(most)
             .map(|(service, r)| Entry {
-                item: CommandItem::new(format!("res:{service}/{}", r.name), r.name.clone())
+                item: CommandItem::new(format!("res:{service}/{}", r.label()), r.label())
                     .group(group.clone()),
                 icon: Icon::of_service(service),
                 note: service_title(service),
-                does: Does::Open(Page::Resource(service, r.name.clone())),
+                does: Does::Open(Page::Resource(r.key(service))),
             }),
     );
     let group = ts("Actions", "操作");

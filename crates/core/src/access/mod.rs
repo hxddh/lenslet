@@ -112,6 +112,7 @@ pub fn is_unmapped(trace: &Trace) -> bool {
                 trace.operation.as_str(),
                 "GetCallerIdentity" | "AssumeRoleWithWebIdentity" | "AssumeRoleWithSAML"
             ))
+        && !open_route(trace)
         && !(trace.service == "aws"
             && matches!(
                 trace.operation.as_str(),
@@ -173,7 +174,7 @@ pub fn derive(trace: &Trace) -> (Vec<Access>, Vec<Access>) {
 
 /// Whether Lenslet can say what the call needs at all.
 fn derivable(trace: &Trace) -> bool {
-    mapped_operation(trace) || is_apigateway_management(trace)
+    !open_route(trace) && (mapped_operation(trace) || is_apigateway_management(trace))
 }
 
 /// Footprint and concrete access for one call, parsing its body once.
@@ -1608,27 +1609,13 @@ fn scheduler_resource(mode: Mode, trace: &Trace, body: &Body) -> Option<String> 
     }
 }
 
-/// `execute-api:Invoke` on `{api-id}/{stage}/{METHOD}/{path}`: the API id from
-/// the `{id}.execute-api.` host, or from an emulator's
-/// `/restapis/{id}/{stage}/_user_request_/{path}`. The id is generated, so
-/// the footprint has `*` for it.
+/// `execute-api:Invoke` on `{api-id}/{stage}/{METHOD}/{path}`. The id is
+/// generated, so the footprint has `*` for it.
 fn execute_api_resource(mode: Mode, trace: &Trace) -> Option<String> {
-    let host = wire::strip_port(&trace.host);
-    let bare = trace.path.split('?').next().unwrap_or(&trace.path);
-    let (api, rest) = if let Some((api, _)) = host.split_once(".execute-api.") {
-        (api.to_string(), bare.trim_start_matches('/').to_string())
-    } else {
-        let after = bare.strip_prefix("/restapis/")?;
-        let (api, rest) = after.split_once('/')?;
-        let (stage, rest) = rest.split_once('/').unwrap_or((rest, ""));
-        let rest = rest.strip_prefix("_user_request_").unwrap_or(rest);
-        (
-            api.to_string(),
-            format!("{stage}/{}", rest.trim_start_matches('/')),
-        )
-    };
-    let (stage, path) = rest.split_once('/').unwrap_or((&rest, ""));
-    if api.is_empty() || stage.is_empty() {
+    let (api, rest) = wire::execute_api(&trace.host, &trace.path)?;
+    let rest = rest.trim_start_matches('/');
+    let (stage, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if stage.is_empty() {
         return None;
     }
     let path = wire::percent_decode_path(path);
@@ -1642,6 +1629,12 @@ fn execute_api_resource(mode: Mode, trace: &Trace) -> Option<String> {
         Mode::Concrete => format!("{api}/{stage}/{}/{path}", trace.method),
     };
     Some(arn_for(mode, trace, "execute-api", &resource))
+}
+
+/// A call to a deployed API that carries no signature: the route is open to
+/// anyone (or has an authorizer of its own), and needs nothing from IAM.
+fn open_route(trace: &Trace) -> bool {
+    trace.service == "execute-api" && !trace.authorization && trace.region.is_none()
 }
 
 /// API Gateway management calls (v1 REST and v2 HTTP / WebSocket APIs alike)
@@ -2523,6 +2516,48 @@ mod tests {
             .into_iter()
             .map(|access| (access.action, access.resource))
             .collect()
+    }
+
+    #[test]
+    fn an_apis_open_route_needs_nothing_and_a_signed_one_names_it() {
+        let path = "/_aws/execute-api/abc123def0/prod/orders?limit=5";
+        let mut invoke = call("execute-api", "Invoke", "GET", path, None);
+        assert_eq!(
+            access(&invoke),
+            (
+                "execute-api:Invoke".into(),
+                "arn:aws:execute-api:*:*:*/prod/GET/orders".into()
+            )
+        );
+        invoke.authorization = false;
+        invoke.region = None;
+        assert!(derive(&invoke).0.is_empty());
+        assert!(!is_unmapped(&invoke));
+    }
+
+    #[test]
+    fn a_senders_name_is_not_part_of_its_identity() {
+        let send = call(
+            "ses",
+            "SendEmail",
+            "POST",
+            "/v2/email/outbound-emails",
+            Some(r#"{"FromEmailAddress":"Shop <no-reply@shop.dev>"}"#),
+        );
+        assert_eq!(
+            access(&send).1,
+            "arn:aws:ses:*:*:identity/no-reply@shop.dev"
+        );
+        // boto3 signs SES v2 as `ses`: its operation is told by the path.
+        assert_eq!(
+            wire::fallback_operation(
+                "ses",
+                "POST",
+                "/v2/email/outbound-emails",
+                &http::HeaderMap::new()
+            ),
+            "SendEmail"
+        );
     }
 
     #[test]

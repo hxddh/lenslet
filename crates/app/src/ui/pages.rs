@@ -15,7 +15,7 @@ use super::{
     timeline::Scale,
     ts,
 };
-use crate::resources::Contents;
+use crate::{resources::Contents, session::ResourceId};
 
 // -- Welcome ---------------------------------------------------------------------
 
@@ -185,17 +185,15 @@ fn table_of(
 
 pub fn resource(ui: Ui) -> AnyElement {
     let which = computed(move || match ui.page.get() {
-        Page::Resource(service, name) => Some((service, name)),
+        Page::Resource(id) => Some(id),
         _ => None,
     });
     let holder = computed(move || {
-        let (service, name) = which.get()?;
+        let id = which.get()?;
         ui.snap.with(|s| {
-            s.resources
-                .iter()
-                .find(|g| g.service == service)
-                .and_then(|g| g.items.iter().find(|r| r.name == name).cloned())
-                .map(|r| (service, r))
+            let group = s.resources.iter().find(|g| g.service == id.service)?;
+            let held = group.items.iter().find(|r| r.key(group.service) == id)?;
+            Some((group.service, held.clone()))
         })
     });
     let contents = signal(None::<Contents>);
@@ -256,14 +254,14 @@ pub fn resource(ui: Ui) -> AnyElement {
         }
     });
     let touched = computed(move || {
-        let Some((service, name)) = which.get() else {
+        let Some(id) = which.get() else {
             return Vec::new();
         };
         ui.snap.with(|s| {
             s.calls
                 .iter()
                 .rev()
-                .filter(|c| c.touches(service, &name))
+                .filter(|c| c.touches(&id))
                 .take(200)
                 .map(|c| calls::Row {
                     call: c.clone(),
@@ -275,12 +273,15 @@ pub fn resource(ui: Ui) -> AnyElement {
 
     // How it is doing, from the calls that touched it.
     let health = computed(move || {
-        let Some((service, name)) = which.get() else {
+        let Some(id) = which.get() else {
             return super::health::Health::default();
         };
         ui.snap
-            .with(|s| super::health::of(&s.calls, &s.resources, service, &name))
+            .with(|s| super::health::of(&s.calls, &s.resources, &id))
     });
+    let of = which.get_untracked();
+    let region = of.as_ref().and_then(|id| id.region.clone());
+    let of = of.map_or("s3".to_string(), |id| id.service);
     let asides = dynamic(move || {
         let h = health.get();
         let zh = super::lang().get() == super::Lang::Zh;
@@ -330,8 +331,10 @@ pub fn resource(ui: Ui) -> AnyElement {
                         name.clone()
                     };
                     let row = std::mem::replace(&mut line, view());
+                    // In the queue's own Region.
+                    let id = ResourceId::new(service, region.as_deref(), name);
                     line = row.child(link(label, move || {
-                        ui.open(Page::Resource(service, name.clone()))
+                        ui.open(Page::Resource(id.clone()))
                     }));
                 }
             };
@@ -349,7 +352,6 @@ pub fn resource(ui: Ui) -> AnyElement {
         }
         line
     });
-    let of = which.get_untracked().map_or("s3", |w| w.0);
     let header = view()
         .flex_row()
         .items_start()
@@ -363,13 +365,13 @@ pub fn resource(ui: Ui) -> AnyElement {
                 .justify_center()
                 .rounded(px(9.0))
                 .bg(sink())
-                .child(icon_in(Icon::of_service(of), 21.0, accent)),
+                .child(icon_in(Icon::of_service(&of), 21.0, accent)),
         )
         .child(
             view()
                 .flex_1()
                 .child(
-                    title(move || which.get().map(|w| w.1).unwrap_or_default()).selectable(true),
+                    title(move || which.get().map(|id| id.name).unwrap_or_default()).selectable(true),
                 )
                 .child(
                     note(move || {
@@ -445,7 +447,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                 .child(
                     view()
                         .flex_row()
-                        .child(section(move || match which.get().map(|w| w.0) {
+                        .child(section(move || match which.get().as_ref().map(|id| id.service.as_str()) {
                             Some("s3") => ts("Objects", "对象"),
                             Some("dynamodb") => ts("Items", "表项"),
                             Some("logs") => ts("Log events", "日志事件"),

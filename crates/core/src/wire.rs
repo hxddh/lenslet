@@ -100,24 +100,72 @@ fn unsigned_service(headers: &HeaderMap, path: &str) -> Option<&'static str> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let path = path.split('?').next().unwrap_or(path);
-    let cognito = target.starts_with("AWSCognitoIdentityProviderService.")
-        || path.starts_with("/oauth2/")
-        || path.contains("/.well-known/");
-    if cognito {
-        return Some("cognito-idp");
-    }
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
-        .map(strip_port)
         .unwrap_or_default();
-    let execute_api = path.starts_with("/_aws/execute-api/")
-        || path
-            .strip_prefix("/_aws/")
-            .and_then(|rest| rest.split('/').next())
-            .is_some_and(|seg| seg.contains(".execute-api."))
-        || host.contains(".execute-api.");
-    execute_api.then_some("execute-api")
+    // First: a route of your API's is its own, whatever it is called
+    // (`/oauth2/token`, `/.well-known/jwks.json`).
+    if execute_api(host, path).is_some() {
+        return Some("execute-api");
+    }
+    let cognito = target.starts_with("AWSCognitoIdentityProviderService.")
+        || path.starts_with("/oauth2/")
+        || user_pool_document(path);
+    cognito.then_some("cognito-idp")
+}
+
+/// Whether `path` is a user pool's own document
+/// (`/us-east-1_AbC123/.well-known/jwks.json`), not an object or a route
+/// that happens to be under a `.well-known`.
+fn user_pool_document(path: &str) -> bool {
+    let Some((pool, _)) = path.trim_start_matches('/').split_once("/.well-known/") else {
+        return false;
+    };
+    pool.split_once('_').is_some_and(|(region, id)| {
+        region.split('-').count() >= 3
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// The API an `execute-api` request names, and the path it asks of it
+/// (`/{stage}/{route}`): the id from the `{id}.execute-api.` host, or from
+/// the path in the forms the emulator serves (`/_aws/execute-api/{id}/…`,
+/// `/_aws/{id}.execute-api.…/…`, `/restapis/{id}/{stage}/_user_request_/…`).
+pub fn execute_api(host: &str, path: &str) -> Option<(String, String)> {
+    let bare = path.split('?').next().unwrap_or(path);
+    let named = |id: &str, rest: &str| {
+        (!id.is_empty()).then(|| (id.to_string(), format!("/{}", rest.trim_start_matches('/'))))
+    };
+    if let Some((id, _)) = strip_port(host).split_once(".execute-api.") {
+        return named(id, bare);
+    }
+    let split = |rest: &str| -> (String, String) {
+        let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        (id.to_string(), tail.to_string())
+    };
+    if let Some(rest) = bare.strip_prefix("/_aws/execute-api/") {
+        let (id, tail) = split(rest);
+        return named(&id, &tail);
+    }
+    if let Some(rest) = bare.strip_prefix("/_aws/") {
+        let (host, tail) = split(rest);
+        return named(host.split_once(".execute-api.")?.0, &tail);
+    }
+    let (id, tail) = split(bare.strip_prefix("/restapis/")?);
+    let (stage, route) = tail.split_once("/_user_request_")?;
+    named(&id, &format!("{stage}{route}"))
+}
+
+/// The address in a mail header's value: `a@b.c` from `Shop <a@b.c>`, or the
+/// value itself when it is only an address.
+pub fn email_address(value: &str) -> &str {
+    let value = value.trim();
+    match (value.rfind('<'), value.rfind('>')) {
+        (Some(open), Some(close)) if open < close => value[open + 1..close].trim(),
+        _ => value,
+    }
 }
 
 /// Parse `attempt=2; max=3` from `amz-sdk-request`.
@@ -860,6 +908,19 @@ mod tests {
             "cognito-idp"
         );
         assert_eq!(wire_info(&none, "/").service, "aws");
+        // An API's own route, or an object, under a `.well-known` is not Cognito's.
+        assert_eq!(
+            wire_info(
+                &none,
+                "/_aws/execute-api/abc123def0/prod/.well-known/openid-configuration"
+            )
+            .service,
+            "execute-api"
+        );
+        assert_eq!(
+            wire_info(&none, "/site/.well-known/assetlinks.json").service,
+            "aws"
+        );
         assert_eq!(
             wire_info(&none, "/_aws/execute-api/abc123def0/prod/orders").service,
             "execute-api"
@@ -881,5 +942,22 @@ mod tests {
             wire_info(&apigw_host, "/prod/orders").service,
             "execute-api"
         );
+        assert_eq!(
+            wire_info(&apigw_host, "/oauth2/token").service,
+            "execute-api"
+        );
+    }
+
+    #[test]
+    fn reads_the_address_out_of_a_mail_header() {
+        assert_eq!(
+            email_address("Shop <no-reply@shop.dev>"),
+            "no-reply@shop.dev"
+        );
+        assert_eq!(
+            email_address("\"Shop <EU>\" <no-reply@shop.dev>"),
+            "no-reply@shop.dev"
+        );
+        assert_eq!(email_address(" no-reply@shop.dev "), "no-reply@shop.dev");
     }
 }

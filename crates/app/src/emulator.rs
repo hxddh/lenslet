@@ -180,15 +180,7 @@ impl Emulator {
             }
         };
         let matches_identity = |from: &str| -> bool {
-            let Some(id) = identity else { return true };
-            if from.eq_ignore_ascii_case(id) {
-                return true;
-            }
-            // Domain identity matches `user@domain`.
-            !id.contains('@')
-                && from
-                    .rsplit_once('@')
-                    .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(id))
+            identity.is_none_or(|id| sent_from(from, id))
         };
         let engine = self
             .router
@@ -334,6 +326,17 @@ impl Emulator {
         };
         (response, pinned)
     }
+}
+
+/// Whether an email's `From` (`a@b.c`, or `Shop <a@b.c>`) is of `identity`:
+/// that address, or any at that domain.
+pub fn sent_from(from: &str, identity: &str) -> bool {
+    let from = lenslet_core::wire::email_address(from);
+    from.eq_ignore_ascii_case(identity)
+        || (!identity.contains('@')
+            && from
+                .rsplit_once('@')
+                .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(identity)))
 }
 
 /// The fields of the emulator's answers that carry an address it made up
@@ -596,6 +599,15 @@ mod tests {
             .header("location", "https://shop.localhost:4510/a.txt")
             .body(Bytes::from(body.to_string()))
             .unwrap()
+    }
+
+    #[test]
+    fn an_emails_sender_can_have_a_name() {
+        assert!(sent_from("Shop <no-reply@shop.dev>", "no-reply@shop.dev"));
+        assert!(sent_from("Shop <no-reply@shop.dev>", "Shop.dev"));
+        assert!(sent_from("no-reply@shop.dev", "shop.dev"));
+        assert!(!sent_from("Shop <no-reply@shop.dev>", "dev"));
+        assert!(!sent_from("shop.dev <a@b.c>", "shop.dev"));
     }
 
     #[test]
