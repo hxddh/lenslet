@@ -1,927 +1,648 @@
-//! The inspector: everything about the selected call. A summary (what went
-//! wrong and why, what it acted on, who sent it, how long it took, the forms
-//! to replay it), the request and the response (headers and body), and the
-//! IAM permissions it needed.
+//! What is beside the work: everything about the call on show, in the order
+//! it is asked for (what came back and the way past it, where it came from,
+//! what it sent and got), or what was opened of a resource.
 
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
 
-use super::{CopyAs, Lang, Tab, Ui, calls, lang, sidebar::service_title, style::*, t, ts};
-use crate::{resources::clock, session::Call};
-
-pub fn inspector(ui: Ui) -> impl IntoElement {
-    // A call that left the list (the oldest go past 20,000) is no longer
-    // selected.
-    let has_call = move || ui.call().is_some();
-    view()
-        .flex_1()
-        .bg(content_bg())
-        .border_l_1()
-        .border_color(separator())
-        .child(when(move || !has_call(), move || nothing_selected(ui)))
-        .child(when(has_call, move || selected(ui)))
-}
-
-fn nothing_selected(ui: Ui) -> impl IntoElement {
-    view()
-        .flex_1()
-        .items_center()
-        .justify_center()
-        .p(px(24.0))
-        .child(
-            text(move || {
-                if ui.snap.with(|s| s.calls.is_empty()) {
-                    ts(
-                        "Calls appear here as your code makes them.",
-                        "代码发出调用后，会显示在这里。",
-                    )
-                } else {
-                    ts(
-                        "Select a call to see everything about it.",
-                        "选中一次调用，查看它的全部信息。",
-                    )
-                }
-            })
-            .text_size(body())
-            .text_color(tertiary_text()),
-        )
-}
-
-fn selected(ui: Ui) -> impl IntoElement {
-    let call = computed(move || ui.call().map(CallRef));
-    let header = view()
-        .px(px(14.0))
-        .pt(px(12.0))
-        .pb(px(8.0))
-        .gap(px(3.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text(move || {
-                        call.with(|c| {
-                            c.as_ref()
-                                .map(|c| c.0.operation.clone())
-                                .unwrap_or_default()
-                        })
-                    })
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .selectable(true),
-                )
-                .child(status_pill(call)),
-        )
-        .child(
-            text(move || {
-                call.with(|c| {
-                    c.as_ref()
-                        .map(|c| {
-                            format!(
-                                "{} · {} · {} ms",
-                                service_title(&c.0.service),
-                                clock(c.0.at_ms),
-                                c.0.ms
-                            )
-                        })
-                        .unwrap_or_default()
-                })
-            })
-            .text_size(small())
-            .text_color(secondary_text()),
-        );
-    let tab = move |which: Tab, label: fn() -> String| {
-        let on = move || ui.tab.get() == which;
-        nsh_base::tab()
-            .selected(on)
-            .on_press(move || ui.tab.set(which))
-            .px(px(10.0))
-            .h(px(24.0))
-            .items_center()
-            .justify_center()
-            .rounded(radius())
-            .bg(move || {
-                if on() {
-                    fill_bg()
-                } else {
-                    AdaptiveColor::rgb(0, 0).opacity(0.0)
-                }
-            })
-            .hover(|s| s.bg(hover_bg()))
-            .child(
-                text(label)
-                    .text_size(small())
-                    .text_color(move || if on() { label_text() } else { secondary_text() }),
-            )
-    };
-    let tabs = nsh_base::tabs()
-        .flex_row()
-        .gap(px(2.0))
-        .px(px(10.0))
-        .pb(px(8.0))
-        .child(tab(Tab::Summary, || ts("Summary", "概览")))
-        .child(tab(Tab::Request, || ts("Request", "请求")))
-        .child(tab(Tab::Response, || ts("Response", "响应")))
-        .child(tab(Tab::Access, || ts("Permissions", "权限")));
-    let tab_kind = computed(move || ui.tab.get());
-    let body = scroll().flex_1().child(dynamic(move || {
-        let which = tab_kind.get();
-        view()
-            .px(px(14.0))
-            .pb(px(16.0))
-            .gap(px(14.0))
-            .child(match which {
-                Tab::Summary => summary(ui, call).into_element(),
-                Tab::Request => exchange(call, true).into_element(),
-                Tab::Response => exchange(call, false).into_element(),
-                Tab::Access => access(ui, call).into_element(),
-            })
-    }));
-    view()
-        .flex_1()
-        .child(header)
-        .child(tabs)
-        .child(hairline())
-        .child(body)
-}
+use super::{
+    CopyAs, Lang, Page, Preview, Ui, calls, engine, lang, run::took, sidebar::service_title,
+    style::*, t, ts,
+};
+use crate::session::{Call, Exchange, ResourceId};
 
 /// A call held for the views, compared by identity (bodies are large).
 #[derive(Clone)]
-pub struct CallRef(pub Arc<Call>);
+struct Held(Arc<Call>);
 
-impl PartialEq for CallRef {
+impl PartialEq for Held {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-type Held = Memo<Option<CallRef>>;
-
-fn status_pill(call: Held) -> impl IntoElement {
-    let color = move || {
-        call.with(|c| match c {
-            Some(c) if c.0.unsupported => orange(),
-            Some(c) if c.0.failed() => red(),
-            _ => green(),
-        })
+pub fn inspector(ui: Ui) -> impl IntoElement {
+    let call = computed(move || ui.call().map(Held));
+    let page = |content: View| {
+        scroll()
+            .flex_1()
+            .child(content.px(px(18.0)).pt(px(16.0)).pb(px(22.0)).gap(px(18.0)))
+            .into_element()
     };
-    text(move || {
-        call.with(|c| {
-            c.as_ref()
-                .map(|c| calls::status_text(&c.0))
-                .unwrap_or_default()
-        })
-    })
-    .text_size(small())
-    .font_weight(FontWeight::SEMIBOLD)
-    .px(px(6.0))
-    .py(px(1.0))
-    .rounded(px(4.0))
-    .text_color(color)
-    .border_1()
-    .border_color(color)
+    view().flex_1().child(dynamic(move || {
+        if let Some(p) = ui.preview.get() {
+            return page(preview(ui, p));
+        }
+        match call.get() {
+            Some(Held(call)) => page(about(ui, call)),
+            None => view().into_element(),
+        }
+    }))
 }
 
-fn summary(ui: Ui, call: Held) -> impl IntoElement {
-    let field = |label: fn() -> String, value: Box<dyn Fn(&Call) -> Option<String>>| {
-        let value = std::rc::Rc::new(value);
-        let shown = {
-            let value = value.clone();
-            move || call.with(|c| c.as_ref().and_then(|c| value(&c.0)).is_some())
-        };
-        when(shown, move || {
-            let value = value.clone();
-            view()
-                .flex_row()
-                .gap(px(10.0))
-                .py(px(2.0))
-                .child(
-                    text(label)
-                        .w(px(96.0))
-                        .text_size(small())
-                        .text_color(secondary_text()),
-                )
-                .child(
-                    text(move || {
-                        call.with(|c| c.as_ref().and_then(|c| value(&c.0)).unwrap_or_default())
-                    })
-                    .flex_1()
-                    .text_size(small())
-                    .font_family(MONO)
-                    .selectable(true),
-                )
-        })
-    };
-    let failure = when(
-        move || {
-            call.with(|c| {
-                c.as_ref()
-                    .is_some_and(|c| c.0.failure.is_some() || c.0.unsupported)
-            })
-        },
-        move || failure_box(call),
-    );
-    let facts = view()
-        .gap(px(2.0))
-        .child(super::style::section(|| ts("Details", "详细信息")))
-        .child(field(
-            || ts("Resource", "资源"),
-            Box::new(|c| c.target.clone()),
-        ))
-        .child(field(
-            || ts("Status", "状态"),
-            Box::new(|c| Some(c.status.to_string())),
-        ))
-        .child(field(
-            || ts("Duration", "耗时"),
-            Box::new(|c| Some(format!("{} ms", c.ms))),
-        ))
-        .child(field(
-            || ts("Function", "函数运行"),
-            Box::new(|c| {
-                let r = c.function.as_ref()?;
-                let mut line = r.line();
-                if r.near_timeout() {
-                    line.push_str(t(" · near its timeout", " · 接近超时"));
-                }
-                if r.near_memory() {
-                    line.push_str(t(" · near its memory size", " · 接近内存上限"));
-                }
-                Some(line)
-            }),
-        ))
-        .child(field(
-            || ts("Client", "客户端"),
-            Box::new(|c| c.client.clone()),
-        ))
-        .child(field(
-            || ts("Attempt", "第几次尝试"),
-            Box::new(|c| {
-                c.attempt.map(|a| match c.max_attempts {
-                    Some(m) => format!("{a} / {m}"),
-                    None => a.to_string(),
-                })
-            }),
-        ))
-        .child(field(
-            || ts("Region", "区域"),
-            Box::new(|c| c.region.clone()),
-        ))
-        .child(field(
-            || ts("Request ID", "请求 ID"),
-            Box::new(|c| c.request_id.clone()),
-        ))
-        .child(field(
-            || ts("Request", "请求"),
-            Box::new(|c| Some(format!("{} {}", c.method, c.path))),
-        ))
-        .child(field(
-            || ts("Sizes", "大小"),
-            Box::new(|c| {
-                Some(format!(
-                    "{} → {}",
-                    crate::resources::bytes_label(c.request.bytes as u64),
-                    crate::resources::bytes_label(c.response.bytes as u64)
-                ))
-            }),
-        ));
-    let replay = view()
-        .gap(px(6.0))
-        .child(super::style::section(|| ts("Replay", "重放")))
+/// An object, a message, an item, opened on a resource's page.
+fn preview(ui: Ui, p: Preview) -> View {
+    let copied = p.body.clone();
+    view()
         .child(
             view()
                 .flex_row()
-                .gap(px(6.0))
-                .flex_wrap()
-                .child(when(
-                    move || {
-                        call.with(|c| {
-                            c.as_ref()
-                                .is_some_and(|c| crate::copy_as::aws_cli(&c.0).is_some())
-                        })
-                    },
-                    move || {
-                        push_button(
-                            || ts("Copy as AWS CLI", "复制为 AWS CLI"),
-                            move || ui.copy_call_as(CopyAs::Cli),
-                        )
-                    },
-                ))
-                .child(push_button(
-                    || ts("Copy as curl", "复制为 curl"),
-                    move || ui.copy_call_as(CopyAs::Curl),
-                ))
-                .child(when(
-                    move || {
-                        call.with(|c| {
-                            c.as_ref()
-                                .is_some_and(|c| crate::copy_as::boto3(&c.0).is_some())
-                        })
-                    },
-                    move || {
-                        push_button(
-                            || ts("Copy as boto3", "复制为 boto3"),
-                            move || ui.copy_call_as(CopyAs::Boto3),
-                        )
-                    },
+                .items_start()
+                .gap(px(8.0))
+                .child(heading(p.title).flex_1().selectable(true))
+                .child(tool_button(
+                    Icon::Close,
+                    || ts("Close", "关闭"),
+                    || false,
+                    move || ui.preview.set(None),
                 )),
-        );
-    let show_resource = when(
-        move || {
-            // As the resources change: a bucket shows up a moment after
-            // the call that made it.
-            call.with(|c| {
-                c.as_ref().is_some_and(|c| {
-                    ui.snap
-                        .with(|s| calls::resource_page(&c.0, &s.resources).is_some())
-                })
-            })
-        },
-        move || {
-            view().flex_row().child(push_button(
-                || ts("Show Resource", "查看资源"),
-                move || {
-                    if let Some(page) = call.with_untracked(|c| {
-                        c.as_ref().and_then(|c| {
-                            ui.snap
-                                .with_untracked(|s| calls::resource_page(&c.0, &s.resources))
-                        })
-                    }) {
-                        ui.page.set(page);
-                    }
-                },
-            ))
-        },
-    );
-    // Where the call came from: the call it happened inside, and the command.
-    let cause = move || {
-        let parent = call.with(|c| c.as_ref().and_then(|c| c.0.parent))?;
-        ui.snap
-            .with(|s| s.calls.iter().rev().find(|c| c.id == parent).cloned())
-    };
-    let origin = view()
-        .gap(px(4.0))
-        .child(when(
-            move || call.with(|c| c.as_ref().is_some_and(|c| c.0.internal)),
-            move || {
-                text(move || {
-                    ts(
-                        "AWS made this call, not your code: a delivery, a trigger, or a function's own call.",
-                        "这次调用由 AWS 发起，不是你的代码：一次投递、一次触发，或函数自己的调用。",
-                    )
-                })
-                .text_size(small())
-                .text_color(accent())
-            },
-        ))
-        .child(when(
-            move || cause().is_some(),
-            move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(text(move || ts("Caused by", "起因")).w(px(96.0)).text_size(small()).text_color(secondary_text()))
-                    .child(
-                        nsh_base::button()
-                            .on_press(move || {
-                                if let Some(parent) = cause() {
-                                    ui.show_call(parent.seq);
-                                }
-                            })
-                            .rounded(radius())
-                            .hover(|s| s.bg(hover_bg()))
-                            .child(
-                                text(move || {
-                                    let after = call.with(|c| c.as_ref().map(|c| c.0.at_ms)).unwrap_or(0);
-                                    cause()
-                                        .map(|p| {
-                                            let name = format!("{} {} ↗", service_title(&p.service), p.operation);
-                                            // How long AWS took to act on it: a trigger or a
-                                            // delivery, not a function's own call.
-                                            if crate::functions::invoked(&p).is_some() {
-                                                return name;
-                                            }
-                                            let lag = after.saturating_sub(p.at_ms);
-                                            format!(
-                                                "{name} · {} {}",
-                                                crate::functions::ms_label(lag as f64),
-                                                t("later", "之后")
-                                            )
-                                        })
-                                        .unwrap_or_default()
-                                })
-                                .text_size(small())
-                                .text_color(accent()),
-                            ),
-                    )
-            },
-        ))
-        .child(when(
-            move || call.with(|c| c.as_ref().is_some_and(|c| c.0.run.is_some())),
-            move || {
-                view()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(text(move || ts("Run", "所属运行")).w(px(96.0)).text_size(small()).text_color(secondary_text()))
-                    .child(
-                        text(move || {
-                            let run = call.with(|c| c.as_ref().and_then(|c| c.0.run));
-                            ui.snap.with(|s| s.runs.iter().find(|r| Some(r.id) == run).map(|r| r.command.clone()).unwrap_or_default())
-                        })
-                        .flex_1()
-                        .text_size(small())
-                        .font_family(MONO),
-                    )
-            },
-        ));
-    // A call denied to a role (a function's): allow the role what it needed.
-    let denied_role = move || {
-        call.with(|c| {
-            let c = c.as_ref()?;
-            let f = c.0.failure.as_ref()?;
-            if c.0.access.is_empty() {
-                return None;
-            }
-            let message = f.message.as_deref()?;
-            // Only where allowing the role more lets the call through: not a
-            // Deny, a boundary, or a resource's own policy.
-            let denial = lenslet_core::problem::denial(&f.code, message);
-            if !denial.is_none_or(|d| d.grantable()) || !f.code.contains("AccessDenied") {
-                return None;
-            }
-            crate::resources::denied_role(message)
-        })
-    };
-    let grant = when(
-        move || denied_role().is_some(),
-        move || {
-            view().flex_row().child(push_button(
-                move || {
-                    format!(
-                        "{} {}",
-                        t("Allow for role", "允许角色"),
-                        denied_role().unwrap_or_default()
-                    )
-                },
-                move || {
-                    let Some(role) = denied_role() else { return };
-                    let accesses = call.with_untracked(|c| {
-                        c.as_ref().map(|c| c.0.access.clone()).unwrap_or_default()
-                    });
-                    let done = super::engine().grant(role.clone(), accesses);
-                    ui.spawn(async move {
-                        match done.await {
-                            Ok(()) => ui.say(format!("{} {role}", t("Allowed for", "已授权给"))),
-                            Err(e) => ui.say(super::engine_error(e)),
-                        }
-                    });
-                },
-            ))
-        },
-    );
-    // A failure that asks for a fix Lenslet can make (a timeout, a table's
-    // billing, a queue's visibility timeout): the fix, which stays through
-    // a rewind.
-    let fix_for = move || {
-        call.with(|c| {
-            let c = c.as_ref()?;
-            c.0.failure.as_ref()?;
-            let cause = ui
-                .snap
-                .with(|s| crate::diagnosis::cause(&c.0, &s.calls, &s.runs, &s.resources));
-            let fix = match cause {
-                crate::diagnosis::Cause::TimedOut { fix, .. }
-                | crate::diagnosis::Cause::OutOfMemory { fix, .. }
-                | crate::diagnosis::Cause::Throttled { fix, .. } => Some(fix),
-                crate::diagnosis::Cause::Visibility { fix } => fix,
-                _ => None,
-            }?;
-            Some((fix, c.0.region.clone()))
-        })
-    };
-    let fix = when(
-        move || fix_for().is_some(),
-        move || {
-            view().flex_row().child(push_button(
-                move || fix_for().map(|(f, _)| f.label()).unwrap_or_default(),
-                move || {
-                    let Some((fix, region)) = fix_for() else {
-                        return;
-                    };
-                    let done = super::engine().fix_in(fix, region);
-                    ui.spawn(async move {
-                        match done.await {
-                            Ok(()) => ui.say(t(
-                                "Fixed: it stays through Rewind. Rewind and Run Again to try it.",
-                                "已修复：回到之前后依然保留。点“回到之前并再运行”试试。",
-                            )),
-                            Err(e) => ui.say(super::engine_error(e)),
-                        }
-                    });
-                },
-            ))
-        },
-    );
-    // A call a role's own policies keep from it (a Deny, its boundary, the
-    // session's policy): the fix is on the role, so open it.
-    let blocking_role = move || {
-        call.with(|c| {
-            let c = c.as_ref()?;
-            let f = c.0.failure.as_ref()?;
-            let message = f.message.as_deref()?;
-            use lenslet_core::problem::Denial;
-            match lenslet_core::problem::denial(&f.code, message)? {
-                Denial::Denied | Denial::Boundary | Denial::Session => {
-                    crate::resources::denied_role(message)
-                }
-                _ => None,
-            }
-        })
-    };
-    let show_role = when(
-        move || blocking_role().is_some(),
-        move || {
-            view().flex_row().child(push_button(
-                move || {
-                    format!(
-                        "{} {}",
-                        t("Show Role", "查看角色"),
-                        blocking_role().unwrap_or_default()
-                    )
-                },
-                move || {
-                    if let Some(role) = blocking_role() {
-                        ui.page.set(super::Page::Resource("iam", role));
-                    }
-                },
-            ))
-        },
-    );
-    // A call a resource's own policy denied: the statement that policy needs
-    // for the caller, to add there. Lenslet does not change the policy.
-    let resource_statement = move || {
-        call.with(|c| {
-            let c = c.as_ref()?;
-            let f = c.0.failure.as_ref()?;
-            let message = f.message.as_deref()?;
-            if c.0.access.is_empty()
-                || lenslet_core::problem::denial(&f.code, message)
-                    != Some(lenslet_core::problem::Denial::Resource)
-                || !message.contains("resource-based policy")
-            {
-                return None;
-            }
-            let who = lenslet_core::policy::caller(message)?;
-            Some(lenslet_core::policy::resource_statement(&who, &c.0.access))
-        })
-    };
-    let statement = when(
-        move || resource_statement().is_some(),
-        move || {
-            view().flex_row().child(push_button(
-                || {
-                    ts(
-                        "Copy Statement for the Resource Policy",
-                        "复制资源策略所需的语句",
-                    )
-                },
-                move || {
-                    if let Some(text) = resource_statement() {
-                        ui.copy(
-                            text,
-                            "Copied: add it to the resource's policy",
-                            "已复制：把它加入该资源的策略",
-                        );
-                    }
-                },
-            ))
-        },
-    );
-    // What the function a call invoked printed in that run, read from its
-    // log group when the call is selected.
-    // `None` while it is read; `Some(None)` when nothing of it is logged.
-    let output = signal(None::<Option<crate::functions::Run>>);
-    let invokes = move || {
-        call.with(|c| {
-            c.as_ref()
-                .is_some_and(|c| crate::functions::invoked(&c.0).is_some())
-        })
-    };
-    effect(move || {
-        let held = call.get();
-        output.set(None);
-        let Some(held) = held.filter(|c| crate::functions::invoked(&c.0).is_some()) else {
-            return;
-        };
-        let (asked, fetch) = (held.0.seq, super::engine().function_run(&held.0));
-        ui.spawn(async move {
-            let run = fetch.await;
-            // Another call may be selected meanwhile.
-            if untracked(|| call.try_get())
-                .flatten()
-                .is_some_and(|c| c.0.seq == asked)
-            {
-                output.set(Some(run));
-            }
-        });
-    });
-    let printed = when(invokes, move || {
-        view()
-            .gap(px(6.0))
-            .child(section(|| ts("What the function printed", "函数的输出")))
-            .child(
-                text(move || {
-                    output.with(|o| match o {
-                        Some(Some(run)) if !run.lines.is_empty() => run.lines.join("\n"),
-                        Some(_) => ts(
-                            "Nothing logged for this run. A function writes its log only when its role may (logs:CreateLogStream, logs:PutLogEvents).",
-                            "这次运行没有日志。函数的角色有权限（logs:CreateLogStream、logs:PutLogEvents）时才会写日志。",
-                        ),
-                        None => ts("Reading its log…", "正在读取日志…"),
-                    })
-                })
-                .font_family(MONO)
-                .text_size(px(11.5))
-                .selectable(true)
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .bg(fill_bg()),
-            )
-    });
-    view()
-        .gap(px(16.0))
-        .pt(px(12.0))
-        .child(failure)
-        .child(grant)
-        .child(fix)
-        .child(show_role)
-        .child(statement)
-        .child(printed)
-        .child(origin)
-        .child(facts)
-        .child(replay)
-        .child(show_resource)
-}
-
-fn failure_box(call: Held) -> impl IntoElement {
-    let unsupported = move || call.with(|c| c.as_ref().is_some_and(|c| c.0.unsupported));
-    let color = move || if unsupported() { orange() } else { red() };
-    view()
-        .gap(px(4.0))
-        .p(px(10.0))
-        .rounded(px(8.0))
-        .bg(move || color().opacity(0.1))
+        )
+        .child(json_block(p.body))
         .child(
             view()
                 .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(dynamic(move || icon_colored(Icon::Warning, 15.0, if unsupported() { orange() } else { red() })))
-                .child(
-                    text(move || {
-                        if unsupported() {
-                            ts("Not emulated", "未模拟")
-                        } else {
-                            call.with(|c| c.as_ref().and_then(|c| c.0.failure.as_ref().map(|f| f.code.clone())).unwrap_or_default())
-                        }
-                    })
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color)
-                    .selectable(true),
-                ),
+                .child(push_button(ts("Copy", "复制"), move || {
+                    ui.copy(copied.clone(), "Copied", "已复制")
+                })),
         )
-        .child(
-            text(move || {
-                if unsupported() {
-                    ts(
-                        "AWS Emulator does not serve this service or operation yet, or Lenslet does not include it. Your code may be right.",
-                        "AWS Emulator 还不支持这个服务或操作，或者 Lenslet 没有内置它。你的代码可能没有问题。",
-                    )
-                } else {
-                    call.with(|c| c.as_ref().and_then(|c| c.0.failure.as_ref().and_then(|f| f.message.clone())).unwrap_or_default())
-                }
+}
+
+/// A part under its title.
+fn part(title: String) -> View {
+    view().child(section(title).pb(px(7.0)))
+}
+
+fn about(ui: Ui, call: Arc<Call>) -> View {
+    let c = call.as_ref();
+    let mut line = vec![service_title(&c.service), took(c.ms)];
+    line.push(if c.unsupported {
+        ts("not emulated", "未模拟")
+    } else {
+        match &c.failure {
+            Some(f) if c.failed() => f.code.clone(),
+            _ => c.status.to_string(),
+        }
+    });
+    let mut page = view().child(
+        view()
+            .child(heading(c.operation.clone()).selectable(true))
+            .child(note(line.join(" · ")).selectable(true)),
+    );
+    if c.failure.is_some() || c.unsupported {
+        page = page.child(returned(ui, &call));
+    }
+    if crate::functions::invoked(c).is_some() {
+        page = page.child(printed(ui, &call));
+    }
+    page = page.child(origin(ui, &call));
+    if !c.request.body.is_empty() {
+        page = page.child(part(ts("Request", "请求")).child(body(&c.request)));
+    }
+    if !c.response.body.is_empty() {
+        page = page.child(part(ts("Response", "响应")).child(body(&c.response)));
+    }
+    if !c.access.is_empty() {
+        page = page.child(access(ui, &call));
+    }
+    page.child(more(ui, &call))
+}
+
+/// The most of a body shown: past it, the window would stall over text no
+/// one reads there. Copying takes all of it.
+const SHOWN: usize = 60_000;
+
+fn body(e: &Exchange) -> AnyElement {
+    if e.body.len() > SHOWN {
+        let end = (0..=SHOWN)
+            .rev()
+            .find(|i| e.body.is_char_boundary(*i))
+            .unwrap_or(0);
+        return code_block(format!("{}…", &e.body[..end])).into_element();
+    }
+    let kind = e.content_type.as_deref().unwrap_or_default();
+    if kind.starts_with("application/x-www-form-urlencoded") {
+        return code_block(form_lines(&e.body)).into_element();
+    }
+    if e.body.trim_start().starts_with('<') {
+        return code_block(xml_lines(&e.body)).into_element();
+    }
+    json_block(e.body.clone()).into_element()
+}
+
+/// A Query call's body, a parameter to a line, decoded.
+fn form_lines(body: &str) -> String {
+    body.split('&')
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let said = |s: &str| lenslet_core::wire::percent_decode_path(&s.replace('+', " "));
+            format!("{}: {}", said(name), said(value))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// XML on one line, an element to a line; as it is where it has lines.
+fn xml_lines(body: &str) -> String {
+    let body = body.trim();
+    if body.lines().count() > 3 {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len() * 2);
+    let mut depth = 0usize;
+    for (i, part) in body.replace("><", ">\n<").lines().enumerate() {
+        let closes = part.starts_with("</");
+        if closes {
+            depth = depth.saturating_sub(1);
+        }
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&"  ".repeat(depth));
+        out.push_str(part);
+        let alone = part.starts_with("<?") || part.ends_with("/>") || part.contains("</");
+        if !closes && !alone {
+            depth += 1;
+        }
+    }
+    out
+}
+
+// -- What came back -----------------------------------------------------------------------
+
+/// The failure in its own words, what is known of it, and the ways past it.
+fn returned(ui: Ui, call: &Arc<Call>) -> View {
+    let c = call.as_ref();
+    let message = if c.unsupported {
+        ts(
+            "AWS Emulator does not serve this service or operation yet, or Lenslet does not include it. Your code may be right.",
+            "AWS Emulator 还不支持这个服务或操作，或者 Lenslet 没有内置它。你的代码可能没有问题。",
+        )
+    } else {
+        c.failure
+            .as_ref()
+            .and_then(|f| f.message.clone())
+            .unwrap_or_default()
+    };
+    let mut it = part(ts("What came back", "返回"));
+    if !message.is_empty() {
+        it = it.child(code_block(message));
+    }
+    if let Some(hint) = c.failure.as_ref().and_then(|f| f.hint.clone()) {
+        it = it.child(
+            words(hint_said(&hint))
+                .pt(px(8.0))
+                .text_color(ink2())
+                .selectable(true),
+        );
+    }
+    if let Some(gap) = known_gap(c) {
+        it = it.child(gap);
+    }
+    if let Some(ways) = ways(ui, call) {
+        it = it.child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .pt(px(10.0))
+                .child(ways),
+        );
+    }
+    it
+}
+
+/// A hint in the language of the window: the core writes them in English,
+/// for the command line too.
+fn hint_said(hint: &str) -> String {
+    if lang().get() == Lang::En {
+        return hint.to_string();
+    }
+    const ZH: &[(&str, &str)] = &[
+        (
+            "No policy of the caller's",
+            "调用者的策略都没有允许这个操作：给它的角色加上所需的权限即可。",
+        ),
+        (
+            "A policy of the caller's denies",
+            "调用者的策略明确拒绝了这个操作：要去掉那条 Deny，加 Allow 没有用。",
+        ),
+        (
+            "The session's own policy",
+            "担任角色时传入的会话策略没有包含这个操作：在那里允许它。",
+        ),
+        (
+            "The role's permissions boundary",
+            "角色的权限边界没有包含这个操作：在边界里允许它。",
+        ),
+        (
+            "The resource's own policy",
+            "资源自己的策略（存储桶、密钥、队列或函数的）不允许：在那里允许调用者。",
+        ),
+        (
+            "The function's own run failed",
+            "函数在被调用之后运行失败，它的输出就在下面。",
+        ),
+        (
+            "The execution failed",
+            "执行在启动之后失败：打开状态机查看它的历史。",
+        ),
+        (
+            "The function's own code failed",
+            "函数自己的代码出错了：这是它的运行时给出的错误，它的输出就在下面。",
+        ),
+        (
+            "API Gateway refused this",
+            "API Gateway 直接拒绝了请求，没有到达你的集成：检查路由、方法或授权方。",
+        ),
+        (
+            "Your own API answered",
+            "这是你自己的 API 的回答：状态码由路由背后的函数或集成决定。",
+        ),
+        (
+            "The SigV4 signature",
+            "SigV4 签名没有通过：请求在签名后被改过，或密钥不对。",
+        ),
+        (
+            "The emulator does not know these",
+            "模拟器不认识这组凭证。请用 Lenslet 终端里的变量（文件 → 复制环境变量），不要用真实的 AWS 密钥。",
+        ),
+        (
+            "Region mismatch",
+            "区域不一致：请求签名用的区域与资源所在的区域不同。",
+        ),
+        (
+            "Denied by the emulator's IAM",
+            "模拟器的 IAM 判定拒绝了这个调用者。",
+        ),
+        (
+            "The emulator does not implement",
+            "模拟器没有实现这个操作，或 SDK 发来了未知的操作。",
+        ),
+        (
+            "The resource does not exist",
+            "账户里没有这个资源。它是在这次运行、同一个区域里创建的吗？",
+        ),
+        (
+            "The resource already exists",
+            "资源已经存在，多半是之前的运行留下的。",
+        ),
+        ("Throttled.", "被限流了。退避后重试。"),
+        (
+            "The emulator rejected",
+            "请求参数没有通过校验，上面的信息指出了是哪个字段。",
+        ),
+        (
+            "The emulator failed internally",
+            "模拟器内部出错：是模拟器的缺陷或不支持的输入，不是你的错误。",
+        ),
+    ];
+    ZH.iter()
+        .find(|(start, _)| hint.starts_with(start))
+        .map_or_else(|| hint.to_string(), |(_, said)| said.to_string())
+}
+
+/// One button for what the failure asks for, where Lenslet can do it.
+fn ways(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
+    use lenslet_core::problem::{self, Denial};
+    let f = call.failure.as_ref()?;
+    let message = f.message.as_deref().unwrap_or_default();
+    let denial = problem::denial(&f.code, message);
+    let role = crate::resources::denied_role(message);
+    // A role its own policies do not allow: allow it what the call needed.
+    // Only where that lets the call through: not a Deny, a boundary, or a
+    // resource's own policy.
+    if let Some(role) = role.clone()
+        && !call.access.is_empty()
+        && f.code.contains("AccessDenied")
+        && denial.is_none_or(|d| d.grantable())
+    {
+        let accesses = call.access.clone();
+        return Some(
+            push_button(format!("{} {role}", t("Allow", "允许")), move || {
+                ui.then_rerun(engine().grant(role.clone(), accesses.clone()), None)
             })
-            .text_size(body())
-            .selectable(true),
-        )
-        .child(when(
-            move || call.with(|c| c.as_ref().is_some_and(|c| c.0.failure.as_ref().is_some_and(|f| f.hint.is_some()))),
-            move || {
-                text(move || call.with(|c| c.as_ref().and_then(|c| c.0.failure.as_ref().and_then(|f| f.hint.clone())).unwrap_or_default()))
-                    .text_size(small())
-                    .text_color(secondary_text())
-            },
-        ))
-        .child(known_gap(call))
+            .into_element(),
+        );
+    }
+    // A Deny, a boundary, the session's policy: the fix is on the role.
+    if let (Some(role), Some(Denial::Denied | Denial::Boundary | Denial::Session)) = (role, denial)
+    {
+        return Some(
+            push_button(format!("{} {role}", t("Show", "查看")), move || {
+                ui.open(Page::Resource(ResourceId::new("iam", None, role.clone())))
+            })
+            .into_element(),
+        );
+    }
+    // A resource's own policy: the statement it needs, to add there.
+    if denial == Some(Denial::Resource)
+        && !call.access.is_empty()
+        && message.contains("resource-based policy")
+        && let Some(who) = lenslet_core::policy::caller(message)
+    {
+        let statement = lenslet_core::policy::resource_statement(&who, &call.access);
+        return Some(
+            push_button(
+                ts("Copy the Statement It Needs", "复制所需的语句"),
+                move || {
+                    ui.copy(
+                        statement.clone(),
+                        "Copied: add it to the resource's policy",
+                        "已复制：把它加入该资源的策略",
+                    )
+                },
+            )
+            .into_element(),
+        );
+    }
+    // A fix Lenslet can make: a timeout, memory, a table's billing, a
+    // queue's visibility timeout.
+    use crate::diagnosis::Cause;
+    let cause = ui
+        .snap
+        .with_untracked(|s| crate::diagnosis::cause(call, &s.calls, &s.runs, &s.resources));
+    let fix = match cause {
+        Cause::TimedOut { fix, .. }
+        | Cause::OutOfMemory { fix, .. }
+        | Cause::Throttled { fix, .. }
+        | Cause::Visibility { fix: Some(fix) } => fix,
+        _ => return None,
+    };
+    let region = call.region.clone();
+    Some(
+        push_button(fix.label(), move || {
+            ui.then_rerun(engine().fix_in(fix.clone(), region.clone()), None)
+        })
+        .into_element(),
+    )
 }
 
 /// Whether AWS Emulator is known to get this call wrong: then the failure
 /// may be the emulator's, not your code's.
-fn known_gap(call: Held) -> impl IntoElement {
-    let known = computed(move || {
-        call.with(|c| {
-            let c = &c.as_ref()?.0;
-            crate::gaps::known(
-                &c.service,
-                &c.operation,
-                c.failure.as_ref().map(|f| f.code.as_str()),
+fn known_gap(c: &Call) -> Option<AnyElement> {
+    let code = c.failure.as_ref().map(|f| f.code.clone());
+    let k = crate::gaps::known(&c.service, &c.operation, code.as_deref())?;
+    let (op, code) = (&c.operation, code.unwrap_or_default());
+    // IAM said why it refused: other differences there have no part in it.
+    let message = c.failure.as_ref().and_then(|f| f.message.as_deref());
+    if !k.exact && lenslet_core::problem::denial(&code, message.unwrap_or_default()).is_some() {
+        return None;
+    }
+    // Only an operation the emulator does not do yet is surely its fault;
+    // otherwise this is what it is known to get wrong there, for you to weigh.
+    let missing = k.exact && code == "NotImplemented";
+    let said = match (missing, k.exact, lang().get()) {
+        (true, _, Lang::Zh) => format!("AWS Emulator 还没有实现这个操作：{}", k.title),
+        (true, _, Lang::En) => format!("AWS Emulator does not do this yet: {}", k.title),
+        (false, true, Lang::Zh) => {
+            format!(
+                "AWS Emulator 列出了 {op} 返回 {code} 时的已知差异：{}",
+                k.title
             )
-        })
-    });
-    when(
-        move || known.with(|k| k.is_some()),
-        move || {
-            view()
-                .gap(px(4.0))
-                .mt(px(4.0))
-                .pt(px(6.0))
-                .border_t_1()
-                .border_color(separator())
-                .child(
-                    text(move || {
-                        known.with(|k| {
-                            let Some(k) = k else { return String::new() };
-                            let op = call.with(|c| {
-                                c.as_ref()
-                                    .map(|c| c.0.operation.clone())
-                                    .unwrap_or_default()
-                            });
-                            let code = call.with(|c| {
-                                c.as_ref()
-                                    .and_then(|c| c.0.failure.as_ref().map(|f| f.code.clone()))
-                                    .unwrap_or_default()
-                            });
-                            // Only an operation the emulator does not do yet is
-                            // surely its fault; otherwise this is what it is known
-                            // to get wrong there, for you to weigh.
-                            let missing = k.exact && code == "NotImplemented";
-                            match (missing, k.exact, lang().get()) {
-                                (true, _, Lang::Zh) => format!("AWS Emulator 还没有实现这个操作：{}", k.title),
-                                (true, _, Lang::En) => format!("AWS Emulator does not do this yet: {}", k.title),
-                                (false, true, Lang::Zh) => format!(
-                                    "AWS Emulator 列出了 {op} 返回 {code} 时的已知差异：{}",
-                                    k.title
-                                ),
-                                (false, true, Lang::En) => format!(
-                                    "AWS Emulator lists a known difference from AWS for {op} answering {code}: {}",
-                                    k.title
-                                ),
-                                (false, false, Lang::Zh) => format!(
-                                    "AWS Emulator 列出了 {op} 的 {} 个已知差异，例如：{}",
-                                    k.count, k.title
-                                ),
-                                (false, false, Lang::En) => format!(
-                                    "AWS Emulator lists {} known differences from AWS in {op}, such as: {}",
-                                    k.count, k.title
-                                ),
-                            }
-                        })
-                    })
-                    .text_size(small())
-                    .selectable(true),
-                )
-                .child(
-                    nsh_base::button()
-                        .on_press(move || {
-                            if let Some(k) = known.get_untracked() {
-                                drop(open_url(&k.url));
-                            }
-                        })
-                        .child(
-                            text(move || ts("Open the issue", "查看这个问题"))
-                                .text_size(small())
-                                .text_color(accent()),
-                        ),
-                )
-        },
+        }
+        (false, true, Lang::En) => format!(
+            "AWS Emulator lists a known difference from AWS for {op} answering {code}: {}",
+            k.title
+        ),
+        (false, false, Lang::Zh) => format!(
+            "AWS Emulator 列出了 {op} 的 {} 个已知差异，例如：{}",
+            k.count, k.title
+        ),
+        (false, false, Lang::En) => format!(
+            "AWS Emulator lists {} known differences from AWS in {op}, such as: {}",
+            k.count, k.title
+        ),
+    };
+    let url = k.url.clone();
+    Some(
+        view()
+            .pt(px(8.0))
+            .gap(px(2.0))
+            .child(note(said).selectable(true))
+            .child(view().flex_row().child(link(
+                ts("Open the issue", "查看这个问题"),
+                move || drop(open_url(&url)),
+            )))
+            .into_element(),
     )
 }
 
-fn exchange(call: Held, request: bool) -> impl IntoElement {
-    let part = move |c: &Call| {
-        if request {
-            c.request.clone()
-        } else {
-            c.response.clone()
+/// What the function a call invoked printed in that run, read from its log
+/// group.
+fn printed(ui: Ui, call: &Arc<Call>) -> View {
+    // `None` while it is read; `Some(None)` when nothing of it is logged.
+    let output = signal(None::<Option<crate::functions::Run>>);
+    let fetch = engine().function_run(call);
+    ui.spawn(async move {
+        let run = fetch.await;
+        // Another call may be on show meanwhile, and this one's view gone.
+        if untracked(|| output.try_get()).is_some() {
+            output.set(Some(run));
         }
-    };
-    let headers = move || {
-        call.with(|c| {
-            c.as_ref()
-                .map(|c| {
-                    part(&c.0)
-                        .headers
-                        .iter()
-                        .map(|(n, v)| format!("{n}: {v}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default()
-        })
-    };
-    let body = move || {
-        call.with(|c| {
-            c.as_ref()
-                .map(|c| {
-                    let e = part(&c.0);
-                    if e.body.is_empty() {
-                        ts("(no body)", "（无正文）")
-                    } else {
-                        pretty(&e.body)
-                    }
-                })
-                .unwrap_or_default()
-        })
-    };
-    let code = |content: Box<dyn Fn() -> String>| {
-        text(content)
-            .font_family(MONO)
-            .text_size(px(11.5))
-            .selectable(true)
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .bg(fill_bg())
-    };
-    view()
-        .gap(px(6.0))
-        .pt(px(12.0))
-        .child(super::style::section(|| ts("Body", "正文")))
-        .child(code(Box::new(body)))
-        .child(view().h(px(8.0)))
-        .child(super::style::section(move || {
-            if request {
-                ts("Headers", "请求头")
-            } else {
-                ts("Headers", "响应头")
+    });
+    part(ts("What the function printed", "函数的输出")).child(dynamic(move || {
+        output.with(|o| match o {
+            Some(Some(run)) if !run.lines.is_empty() => {
+                code_block(run.lines.join("\n")).into_element()
             }
-        }))
-        .child(code(Box::new(headers)))
-}
-
-fn access(ui: Ui, call: Held) -> impl IntoElement {
-    let lines = move || {
-        call.with(|c| {
-            c.as_ref()
-                .map(|c| {
-                    c.0.access
-                        .iter()
-                        .map(|a| format!("{}\n  {}", a.action, a.resource))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+            Some(_) => note(ts(
+                "Nothing logged for this run. A function writes its log only when its role may (logs:CreateLogStream, logs:PutLogEvents).",
+                "这次运行没有日志。函数的角色有权限（logs:CreateLogStream、logs:PutLogEvents）时才会写日志。",
+            ))
+            .into_element(),
+            None => note(ts("Reading its log…", "正在读取日志…")).into_element(),
         })
-    };
-    view()
-        .gap(px(8.0))
-        .pt(px(12.0))
-        .child(super::style::section(|| {
-            ts("This call needed", "这次调用需要")
-        }))
-        .child(
-            text(move || {
-                let lines = lines();
-                if lines.is_empty() {
-                    ts("No IAM permission", "不需要 IAM 权限")
-                } else {
-                    lines.join("\n")
+    }))
+}
+
+// -- Where it came from ----------------------------------------------------------------------
+
+fn origin(ui: Ui, call: &Arc<Call>) -> View {
+    let c = call.as_ref();
+    let value = |v: String| mono(v).selectable(true).into_element();
+    let mut it = part(ts("Where it came from", "来源"));
+
+    // What caused it: the call it happened inside, or your code.
+    let parent = c.parent.and_then(|p| {
+        ui.snap
+            .with_untracked(|s| s.calls.iter().rev().find(|c| c.id == p).cloned())
+    });
+    let because = match parent {
+        Some(p) => {
+            let said = match crate::functions::invoked(&p) {
+                Some((function, _)) => match lang().get() {
+                    Lang::Zh => format!("{function} 的代码"),
+                    Lang::En => format!("the code of {function}"),
+                },
+                // How long AWS took to act on it.
+                None => {
+                    let what = format!("{} {}", service_title(&p.service), p.operation);
+                    let lag = took(c.at_ms.saturating_sub(p.at_ms));
+                    match lang().get() {
+                        Lang::Zh => format!("{what}，{lag}后"),
+                        Lang::En => format!("{what}, {lag} later"),
+                    }
                 }
+            };
+            let seq = p.seq;
+            view()
+                .flex_row()
+                .child(link(said, move || ui.show_call(seq)))
+                .into_element()
+        }
+        None if c.internal => note(ts("AWS itself", "AWS 自身"))
+            .text_color(ink())
+            .into_element(),
+        None => note(ts("Your code", "你的代码"))
+            .text_color(ink())
+            .into_element(),
+    };
+    it = it.child(field(ts("Because of", "起因"), because));
+    let target = calls::target(c);
+    if !target.is_empty() {
+        // A link once the resource is listed: it shows up a moment after
+        // the call that made it.
+        let held = call.clone();
+        let page = computed(move || ui.snap.with(|s| calls::resource_page(&held, &s.resources)));
+        it = it.child(field(
+            ts("Resource", "资源"),
+            dynamic(move || match page.get() {
+                Some(to) => view()
+                    .flex_row()
+                    .child(
+                        pressable(move || ui.open(to.clone()))
+                            .px(px(4.0))
+                            .mx(px(-4.0))
+                            .flex_shrink(1.0)
+                            .child(mono(target.clone()).text_color(accent()).flex_shrink(1.0)),
+                    )
+                    .into_element(),
+                None => mono(target.clone()).selectable(true).into_element(),
             })
-            .font_family(MONO)
-            .text_size(px(11.5))
-            .selectable(true),
-        )
-        .child(when(
-            move || !lines().is_empty(),
-            move || {
-                push_button(
-                    || ts("Copy as Policy", "复制为策略"),
-                    move || {
-                        let accesses = call.with_untracked(|c| {
-                            c.as_ref().map(|c| c.0.access.clone()).unwrap_or_default()
-                        });
-                        ui.copy(
-                            lenslet_core::policy::compile(&accesses),
-                            "Copied the policy",
-                            "已复制策略",
-                        );
-                    },
-                )
-            },
+            .into_element(),
+        ));
+    }
+    if let Some(r) = &c.function {
+        let mut line = r.line();
+        if r.near_timeout() {
+            line.push_str(t(" · near its timeout", " · 接近超时"));
+        }
+        if r.near_memory() {
+            line.push_str(t(" · near its memory size", " · 接近内存上限"));
+        }
+        it = it.child(field(
+            ts("Function", "函数"),
+            note(line).text_color(ink()).selectable(true).into_element(),
+        ));
+    }
+    let facts = [
+        (ts("At", "时间"), Some(super::exact_time(c.at_ms))),
+        (ts("Region", "区域"), c.region.clone()),
+        (ts("Sent by", "客户端"), c.client.clone()),
+        (
+            ts("Attempt", "尝试"),
+            c.attempt
+                .filter(|a| *a > 1 || c.failed())
+                .map(|a| match c.max_attempts {
+                    Some(most) => format!("{a} / {most}"),
+                    None => a.to_string(),
+                }),
+        ),
+    ];
+    for (label, v) in facts {
+        if let Some(v) = v {
+            it = it.child(field(label, value(v)));
+        }
+    }
+    it
+}
+
+fn access(ui: Ui, call: &Arc<Call>) -> View {
+    let accesses = call.access.clone();
+    let mut it = part(ts("Permissions it needed", "所需权限"));
+    for a in &accesses {
+        it = it.child(
+            view()
+                .py(px(2.0))
+                .child(mono(a.action.clone()).selectable(true))
+                .child(mono(a.resource.clone()).text_color(ink3()).selectable(true)),
+        );
+    }
+    it.child(view().flex_row().pt(px(8.0)).child(push_button(
+        ts("Copy Policy", "复制策略"),
+        move || {
+            ui.copy(
+                lenslet_core::policy::compile(&accesses),
+                "Copied the policy",
+                "已复制策略",
+            )
+        },
+    )))
+}
+
+/// The rest, for when it is needed: the request line, the ids, the headers,
+/// and the forms to send it again.
+fn more(ui: Ui, call: &Arc<Call>) -> View {
+    let c = call.as_ref();
+    let headers = |e: &Exchange| {
+        e.headers
+            .iter()
+            .map(|(n, v)| format!("{n}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut copies = view().flex_row().flex_wrap().gap(px(8.0));
+    if crate::copy_as::aws_cli(c).is_some() {
+        copies = copies.child(push_button("AWS CLI", move || ui.copy_call_as(CopyAs::Cli)));
+    }
+    copies = copies.child(push_button("curl", move || ui.copy_call_as(CopyAs::Curl)));
+    if crate::copy_as::boto3(c).is_some() {
+        copies = copies.child(push_button("boto3", move || ui.copy_call_as(CopyAs::Boto3)));
+    }
+    let mut http = part("HTTP".into())
+        .child(field(
+            ts("Request", "请求"),
+            mono(format!("{} {}", c.method, c.path))
+                .selectable(true)
+                .into_element(),
         ))
+        .child(field(
+            ts("Sizes", "大小"),
+            note(format!(
+                "{} → {}",
+                crate::resources::bytes_label(c.request.bytes as u64),
+                crate::resources::bytes_label(c.response.bytes as u64)
+            ))
+            .text_color(ink())
+            .into_element(),
+        ));
+    if let Some(id) = &c.request_id {
+        http = http.child(field(
+            ts("Request ID", "请求 ID"),
+            mono(id.clone()).selectable(true).into_element(),
+        ));
+    }
+    let (sent, got) = (headers(&c.request), headers(&c.response));
+    view()
+        .gap(px(18.0))
+        .child(part(ts("Copy it as", "复制为")).child(copies))
+        .child(http)
+        .child(part(ts("Request headers", "请求头")).child(code_block(sent)))
+        .child(part(ts("Response headers", "响应头")).child(code_block(got)))
 }
 
-/// JSON pretty-printed; anything else as it came.
-pub fn pretty(body: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| serde_json::to_string_pretty(&v).ok())
-        .unwrap_or_else(|| body.to_string())
-}
-
-#[allow(dead_code)]
-fn unused(_: &str) -> &'static str {
-    t("", "")
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bodies_are_laid_out_to_read() {
+        assert_eq!(
+            super::form_lines("Action=CreateRole&Doc=%7B%22a%22%3A+1%7D"),
+            "Action: CreateRole\nDoc: {\"a\": 1}"
+        );
+        assert_eq!(
+            super::xml_lines("<?xml version=\"1.0\"?><A><B>x</B><C/><D><E>y</E></D></A>"),
+            "<?xml version=\"1.0\"?>\n<A>\n  <B>x</B>\n  <C/>\n  <D>\n    <E>y</E>\n  </D>\n</A>"
+        );
+    }
 }

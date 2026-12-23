@@ -4,10 +4,10 @@
 
 use crate::{
     emulator::Emulator,
-    replay::{Replayed, rebuild},
+    replay::{Replay, Replayed},
     resources::{self, Contents, Refresher},
     server,
-    session::{Resource, Session, Snapshot},
+    session::{Basis, Resource, Session, Snapshot},
 };
 
 /// The port Lenslet listens on unless `LENSLET_PORT` says otherwise; when it
@@ -167,42 +167,105 @@ impl Engine {
     /// engine's threads; calls until it is ready go to the old account, and
     /// the session starts over once the new one serves. The future says when.
     pub fn fresh(&self) -> impl Future<Output = Result<(), String>> + use<> {
-        let (emulator, session, refresher, busy) = (
+        let (emulator, session, refresher) = (
             self.emulator.clone(),
             self.session.clone(),
             self.refresher.clone(),
-            self.rewinding.clone(),
         );
+        // A rewind or an opening account would go on filling the new one.
+        let busy = self.take_turn();
+        self.answer(async move {
+            let _busy = busy?;
+            let router = tokio::task::spawn_blocking(Emulator::build)
+                .await
+                .map_err(|_| "could not start a new engine".to_string())?;
+            // The engine and the session change over together.
+            let (old, new) = (emulator.identity(), router.identity());
+            emulator.swap_with(router, || {
+                session.fresh();
+                crate::observe::attach(new, session.clone(), refresher.clone());
+                Ok(())
+            })?;
+            crate::observe::detach(old);
+            refresher.poke();
+            Ok(())
+        })
+    }
+
+    /// Run `work` on the engine's threads; the future is its answer.
+    fn answer<T, F>(&self, work: F) -> impl Future<Output = Result<T, String>> + use<T, F>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, String>> + Send + 'static,
+    {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.runtime.spawn(async move {
-            use std::sync::atomic::Ordering;
-            // A rewind or an opening account would go on filling the new one.
-            if busy.swap(true, Ordering::SeqCst) {
-                let _ = tx.send(Err(BUSY.to_string()));
-                return;
-            }
-            let result = match tokio::task::spawn_blocking(Emulator::build).await {
-                // The engine and the session change over together.
-                Ok(router) => {
-                    let (old, new) = (emulator.identity(), router.identity());
-                    emulator
-                        .swap_with(router, || {
-                            session.fresh();
-                            crate::observe::attach(new, session.clone(), refresher.clone());
-                            Ok(())
-                        })
-                        .inspect(|()| crate::observe::detach(old))
-                }
-                Err(_) => Err("could not start a new engine".to_string()),
-            };
-            busy.store(false, Ordering::SeqCst);
-            refresher.poke();
-            let _ = tx.send(result);
+            let _ = tx.send(work.await);
         });
         async move {
             rx.await
                 .unwrap_or_else(|_| Err("the engine stopped".into()))
         }
+    }
+
+    /// Be the one replacing the account, until what this answers is dropped.
+    fn take_turn(&self) -> Result<Turn, String> {
+        if self
+            .rewinding
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BUSY.to_string());
+        }
+        Ok(Turn {
+            busy: self.rewinding.clone(),
+            progress: self.progress.clone(),
+            session: self.session.clone(),
+        })
+    }
+
+    /// Build the account again from `basis`, on an engine of its own, and
+    /// have it take over. Until it does, calls go to the account as it was,
+    /// and what they change is sent to the new one as well: nothing your code
+    /// writes after asking is lost, whichever way the account is replaced.
+    fn replace(
+        &self,
+        basis: Box<dyn FnOnce() -> Result<Basis, String> + Send>,
+    ) -> impl Future<Output = Result<Replayed, String>> + use<> {
+        let (emulator, session, refresher) = (
+            self.emulator.clone(),
+            self.session.clone(),
+            self.refresher.clone(),
+        );
+        // What your code does from here on is meant for the new account.
+        let turn = self
+            .take_turn()
+            .inspect(|turn| turn.session.begin_rebuild());
+        self.answer(async move {
+            let turn = turn?;
+            let (log, rebuilding) = session.rebuild(basis()?)?;
+            let mut replay = Replay::start(&emulator, &turn.progress).await?;
+            replay.history(&log).await;
+            let mut rounds = 0;
+            let replayed = loop {
+                // Your code keeps writing faster than it is caught up with:
+                // its next calls wait for the new account.
+                rounds += 1;
+                if rounds == CATCH_UP_ROUNDS {
+                    session.hold(true);
+                }
+                let meanwhile = session.meanwhile()?;
+                if !meanwhile.is_empty() {
+                    replay.meanwhile(&meanwhile).await;
+                }
+                match take_over(&emulator, &session, &refresher, replay, &rebuilding) {
+                    Ok(replayed) => break replayed,
+                    Err(behind) => replay = behind,
+                }
+            };
+            drop(turn);
+            refresher.poke();
+            Ok(replayed)
+        })
     }
 
     /// How far the account being rebuilt (a rewind, an opened account) is:
@@ -263,6 +326,9 @@ impl Engine {
     fn vars(&self, key: &str) -> Vec<(&'static str, String)> {
         vec![
             ("AWS_ENDPOINT_URL", self.endpoint()),
+            // `lenslet diagnosis` and the like read this window, whichever
+            // port it has.
+            ("LENSLET_ENDPOINT", self.endpoint()),
             ("AWS_REGION", REGION.into()),
             ("AWS_DEFAULT_REGION", REGION.into()),
             ("AWS_ACCESS_KEY_ID", key.into()),
@@ -302,42 +368,41 @@ impl Engine {
     /// happens again too, unrecorded. The engine is built on its own and
     /// serves once it is done: until then, calls go to the account as it was.
     /// Answers how many calls were sent again, and how many of them failed.
+    ///
+    /// What your code writes after asking, to the account as it was, is in
+    /// the one it gets too; the runs started since are not undone.
     pub fn rewind(&self, run: u64) -> impl Future<Output = Result<Replayed, String>> + use<> {
-        let progress = self.progress.clone();
-        let (emulator, session, refresher, busy) = (
-            self.emulator.clone(),
-            self.session.clone(),
-            self.refresher.clone(),
-            self.rewinding.clone(),
-        );
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.runtime.spawn(async move {
-            use std::sync::atomic::Ordering;
-            if busy.swap(true, Ordering::SeqCst) {
-                let _ = tx.send(Err(BUSY.to_string()));
-                return;
-            }
-            let result = async {
-                let log = session.rewind_log(run)?;
-                // The history as the rebuilt account has it: its own ids.
-                let (built, replayed, log) = rebuild(&emulator, &log, &progress).await?;
-                let (old, new) = (emulator.identity(), built.identity());
-                emulator.adopt(&built, || {
-                    session.rewind_to(run, log)?;
-                    crate::observe::attach(new, session.clone(), refresher.clone());
-                    Ok(())
-                })?;
-                crate::observe::detach(old);
-                Ok(replayed)
-            }
-            .await;
-            busy.store(false, Ordering::SeqCst);
-            refresher.poke();
-            let _ = tx.send(result);
-        });
+        self.replace(Box::new(move || Ok(Basis::BeforeRun(run))))
+    }
+
+    /// Allow `role` what `accesses` need, then put the account back as it
+    /// was before `run`, with that allowed: the command can be run again as
+    /// if it had been from the start.
+    pub fn grant_and_rewind(
+        &self,
+        role: String,
+        accesses: Vec<lenslet_core::access::Access>,
+        run: u64,
+    ) -> impl Future<Output = Result<Replayed, String>> + use<> {
+        let engine = self.clone();
         async move {
-            rx.await
-                .unwrap_or_else(|_| Err("the engine stopped".into()))
+            engine.grant(role, accesses).await?;
+            engine.rewind(run).await
+        }
+    }
+
+    /// Make `fix` in `region`, then put the account back as it was before
+    /// `run`, with the fix (see [`Self::grant_and_rewind`]).
+    pub fn fix_and_rewind(
+        &self,
+        fix: crate::fixes::Fix,
+        region: Option<String>,
+        run: u64,
+    ) -> impl Future<Output = Result<Replayed, String>> + use<> {
+        let engine = self.clone();
+        async move {
+            engine.fix_in(fix, region).await?;
+            engine.rewind(run).await
         }
     }
 
@@ -346,11 +411,16 @@ impl Engine {
     /// One window keeps it at a time: another one keeps nothing, and is told
     /// so. For the window: an engine in a test keeps nothing.
     pub fn keep_account(&self) -> Keeping {
-        let Some(dir) = crate::account::kept_dir()
-            .map(|base| crate::account::project_dir(&base, crate::account::project().as_deref()))
-        else {
+        let Some(base) = crate::account::kept_dir() else {
             return Keeping::Off;
         };
+        let project = crate::account::project();
+        let dir = crate::account::project_dir(&base, project.as_deref());
+        // For the command line, run from any shell.
+        let port = self.port;
+        self.runtime.spawn_blocking(move || {
+            let _ = crate::windows::announce(&base, &crate::windows::Window { port, project });
+        });
         self.keep_account_in(dir)
     }
 
@@ -429,50 +499,9 @@ impl Engine {
         &self,
         text: String,
     ) -> impl Future<Output = Result<Replayed, String>> + use<> {
-        let progress = self.progress.clone();
-        let (emulator, session, refresher, busy) = (
-            self.emulator.clone(),
-            self.session.clone(),
-            self.refresher.clone(),
-            self.rewinding.clone(),
-        );
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.runtime.spawn(async move {
-            use std::sync::atomic::Ordering;
-            let log = match crate::account::from_json(&text) {
-                Ok(log) => log,
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                    return;
-                }
-            };
-            if busy.swap(true, Ordering::SeqCst) {
-                let _ = tx.send(Err(BUSY.to_string()));
-                return;
-            }
-            let result = async {
-                let (built, replayed, log) = rebuild(&emulator, &log, &progress).await?;
-                // The engine, the session and its history change over
-                // together: what arrives after belongs to the opened one.
-                let (old, new) = (emulator.identity(), built.identity());
-                emulator.adopt(&built, || {
-                    session.fresh();
-                    session.adopt(log);
-                    crate::observe::attach(new, session.clone(), refresher.clone());
-                    Ok(())
-                })?;
-                crate::observe::detach(old);
-                Ok(replayed)
-            }
-            .await;
-            busy.store(false, Ordering::SeqCst);
-            refresher.poke();
-            let _ = tx.send(result);
-        });
-        async move {
-            rx.await
-                .unwrap_or_else(|_| Err("the engine stopped".into()))
-        }
+        self.replace(Box::new(move || {
+            crate::account::from_json(&text).map(Basis::Saved)
+        }))
     }
 
     /// Allow the role `role` what `accesses` need, as an inline policy (one
@@ -499,7 +528,13 @@ impl Engine {
             }
             let generation = session.generation();
             let result = resources::grant(&emulator, &role, &accesses).await;
-            let result = result.map(|sent| session.keep(sent, generation));
+            // An account built meanwhile took over without it.
+            let result = result.and_then(|sent| {
+                session
+                    .keep(sent, generation)
+                    .then_some(())
+                    .ok_or_else(|| BUSY.to_string())
+            });
             refresher.poke();
             let _ = tx.send(result);
         });
@@ -513,41 +548,7 @@ impl Engine {
     /// built again from its history without it, so what stands is what
     /// your code made, and the rest of Lenslet's changes.
     pub fn revert(&self, key: String) -> impl Future<Output = Result<Replayed, String>> + use<> {
-        let progress = self.progress.clone();
-        let (emulator, session, refresher, busy) = (
-            self.emulator.clone(),
-            self.session.clone(),
-            self.refresher.clone(),
-            self.rewinding.clone(),
-        );
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.runtime.spawn(async move {
-            use std::sync::atomic::Ordering;
-            if busy.swap(true, Ordering::SeqCst) {
-                let _ = tx.send(Err(BUSY.to_string()));
-                return;
-            }
-            let result = async {
-                let log = session.log_without(&key)?;
-                let (built, replayed, log) = rebuild(&emulator, &log, &progress).await?;
-                let (old, new) = (emulator.identity(), built.identity());
-                emulator.adopt(&built, || {
-                    session.revised(log);
-                    crate::observe::attach(new, session.clone(), refresher.clone());
-                    Ok(())
-                })?;
-                crate::observe::detach(old);
-                Ok(replayed)
-            }
-            .await;
-            busy.store(false, Ordering::SeqCst);
-            refresher.poke();
-            let _ = tx.send(result);
-        });
-        async move {
-            rx.await
-                .unwrap_or_else(|_| Err("the engine stopped".into()))
-        }
+        self.replace(Box::new(move || Ok(Basis::Without(key))))
     }
 
     /// Make `fix` to the account. Like a grant it is part of the account:
@@ -578,7 +579,13 @@ impl Engine {
             }
             let generation = session.generation();
             let result = crate::fixes::make_in(&emulator, &fix, &region).await;
-            let result = result.map(|sent| session.keep(sent, generation));
+            // An account built meanwhile took over without it.
+            let result = result.and_then(|sent| {
+                session
+                    .keep(sent, generation)
+                    .then_some(())
+                    .ok_or_else(|| BUSY.to_string())
+            });
             refresher.poke();
             let _ = tx.send(result);
         });
@@ -625,6 +632,64 @@ impl Engine {
             let _ = tx.send(resources::object_text(&emulator, &bucket, &key).await);
         });
         async move { rx.await.ok().flatten() }
+    }
+}
+
+/// The one replacing the account. Dropped however that ends (done, refused,
+/// a panic), the next may.
+struct Turn {
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: crate::replay::Progress,
+    session: Session,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.session.give_up_rebuild();
+        self.session.hold(false);
+        crate::replay::set(&self.progress, None);
+        self.busy.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// How many times what your code did meanwhile is caught up with before its
+/// next calls are held back.
+const CATCH_UP_ROUNDS: usize = 4;
+
+/// The account `replay` built takes over, unless it is behind (your code
+/// changed the one in use since): then it is given back.
+fn take_over(
+    emulator: &Emulator,
+    session: &Session,
+    refresher: &Refresher,
+    replay: Replay,
+    rebuilding: &crate::session::Rebuilding,
+) -> Result<Replayed, Replay> {
+    let (built, replayed) = (replay.built.clone(), replay.replayed);
+    let (old, new) = (emulator.identity(), built.identity());
+    let mut replay = Some(replay);
+    // The engine, the session and its history change over together: what
+    // arrives after belongs to the new one.
+    let took = emulator.adopt(&built, || {
+        let Some(mut done) = replay.take() else {
+            return Err(String::new());
+        };
+        if !session.rebuilt(rebuilding, &mut done.history) {
+            replay = Some(done);
+            return Err(String::new());
+        }
+        // Its calls are news from here on: no longer the one being built,
+        // then recorded.
+        drop(done);
+        crate::observe::attach(new, session.clone(), refresher.clone());
+        Ok(())
+    });
+    match (took, replay) {
+        (Err(_), Some(behind)) => Err(behind),
+        _ => {
+            crate::observe::detach(old);
+            Ok(replayed)
+        }
     }
 }
 

@@ -1,16 +1,18 @@
-//! The window. One structure on every platform, drawn the platform's way:
-//! a full-height sidebar (the session's views and every resource), a toolbar
-//! over the content, the content (overview, calls, permissions, or one
-//! resource), an inspector for the selected call, and a terminal at the
-//! bottom that is already pointed at Lenslet. Every action is in the menu
-//! bar (macOS) or the main menu (☰ elsewhere), with its shortcut, and on the
-//! context menu of what it acts on.
+//! The window. One structure on every platform: a rail on the window's own
+//! ground (the runs and every resource), and on it two panes, the work (a
+//! run, everything, or one resource, with what is selected beside it) and a
+//! terminal already pointed at Lenslet. Every action is in the menu bar
+//! (macOS) or the main menu elsewhere, with its shortcut; in the palette,
+//! which also finds any run and resource; and on the context menu of what it
+//! acts on.
 
 mod calls;
 mod charts;
 mod health;
 mod inspector;
 mod pages;
+mod palette;
+mod run;
 mod sidebar;
 pub mod style;
 mod summary;
@@ -18,12 +20,12 @@ mod terminal;
 mod timeline;
 
 use std::{
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
-use nsh_base::DataTableSort;
 use nsh_core::{
     desktop::{Backdrop, MenuRole, QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::desktop::{
@@ -36,7 +38,7 @@ use nsh_core::{
 use crate::{
     copy_as,
     engine::Engine,
-    session::{Call, Snapshot},
+    session::{Call, ResourceId, Snapshot},
 };
 use style::*;
 
@@ -66,6 +68,9 @@ pub fn ts(en: &'static str, zh: &'static str) -> String {
 /// A resource page's label (a field's, a column's) in the window's
 /// language. The names AWS gives its own fields stay as AWS spells them.
 pub fn label(en: &str) -> String {
+    if let Some((_, en, zh)) = QUEUE.iter().find(|q| q.0 == en) {
+        return t(en, zh).to_string();
+    }
     if lang().get() != Lang::Zh {
         return en.to_string();
     }
@@ -206,7 +211,7 @@ pub enum Page {
     /// One command run in the terminal, by its id.
     Run(u64),
     /// One resource: its service and name.
-    Resource(&'static str, String),
+    Resource(ResourceId),
 }
 
 /// Which calls the list shows.
@@ -220,14 +225,31 @@ pub enum Filter {
     Retried,
 }
 
-/// The inspector's tabs.
+/// The order of the list of calls.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub enum Tab {
+pub enum Order {
+    /// What caused what, as it happened.
     #[default]
-    Summary,
-    Request,
-    Response,
-    Access,
+    AsItWent,
+    Slowest,
+    Service,
+}
+
+/// What a run's page shows under its head.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum View {
+    #[default]
+    Calls,
+    Time,
+    Changes,
+    Permissions,
+}
+
+/// Something of a resource shown beside it: an object, a message, an item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview {
+    pub title: String,
+    pub body: String,
 }
 
 /// The window's state: signals, so every part reads what it shows.
@@ -235,25 +257,35 @@ pub enum Tab {
 pub struct Ui {
     pub snap: Signal<Rc<Snapshot>>,
     pub page: Signal<Page>,
-    /// The selected call, by sequence number.
+    /// The call picked, by sequence number.
     pub selected: Signal<Option<usize>>,
+    /// The call on show beside the list: the one picked, else the one a
+    /// failed run is about, else the first.
+    pub shown: Memo<Option<usize>>,
     pub query: Signal<String>,
     pub filter: Signal<Filter>,
-    /// The calls as a timeline rather than a list.
-    pub timeline: Signal<bool>,
     pub service: Signal<Option<String>>,
-    pub sort: Signal<Option<DataTableSort>>,
-    /// The calls the list shows, filtered and sorted.
+    pub order: Signal<Order>,
+    /// The calls of the page, every one; and those the list shows, filtered
+    /// and sorted.
+    pub scope: Signal<Rc<Vec<calls::Row>>>,
     pub visible: Signal<Rc<Vec<calls::Row>>>,
+    /// What the page's calls come to.
+    pub summary: Memo<summary::Summary>,
+    pub view: Signal<View>,
+    pub preview: Signal<Option<Preview>>,
+    /// Whether the work has little room beside the details: its list then
+    /// leaves out what the strip above says too.
+    pub narrow: Signal<bool>,
+    pub palette: Signal<bool>,
     pub sidebar: Signal<bool>,
     pub inspector: Signal<bool>,
     pub terminal: Signal<bool>,
-    pub tab: Signal<Tab>,
     pub toast: Signal<Option<String>>,
     /// A call found failed after its run ended, and what to say of it.
     pub late: Signal<Option<(usize, String)>>,
     lates: Signal<u64>,
-    /// Bumped to ask the search field for the focus.
+    /// Bumped to ask the filter field for the focus.
     pub focus_search: Signal<u64>,
     /// A command for the terminal to run.
     pub run: Signal<Option<String>>,
@@ -271,7 +303,7 @@ static ENGINE: OnceLock<Engine> = OnceLock::new();
 static KEEPING: OnceLock<crate::engine::Keeping> = OnceLock::new();
 
 /// The account kept as Lenslet last ran, to offer back.
-pub fn last_account() -> Option<&'static (std::path::PathBuf, std::time::SystemTime)> {
+pub fn last_account() -> Option<&'static (PathBuf, std::time::SystemTime)> {
     match KEEPING.get()? {
         crate::engine::Keeping::Here(last) => last.as_ref(),
         _ => None,
@@ -305,20 +337,51 @@ pub fn engine() -> &'static Engine {
 
 impl Ui {
     fn new() -> Ui {
+        let snap = signal_with(Rc::new(Snapshot::default()), SignalEquals::Never);
+        let page = signal(Page::Activity);
+        let selected = signal(None);
+        let scope = signal_with(Rc::new(Vec::<calls::Row>::new()), SignalEquals::Never);
+        let visible = signal_with(Rc::new(Vec::<calls::Row>::new()), SignalEquals::Never);
+        let summary = computed(move || {
+            let id = match page.get() {
+                Page::Run(id) => Some(id),
+                Page::Activity => None,
+                Page::Resource(..) => return summary::Summary::default(),
+            };
+            snap.with(|s| {
+                let run = s.runs.iter().find(|r| Some(r.id) == id).cloned();
+                summary::Summary::of(&s.calls, run, &s.runs, &s.resources)
+            })
+        });
+        let shown = computed(move || {
+            let first = || visible.with(|v| v.first().map(|r| r.call.seq));
+            selected.get().or_else(|| match page.get() {
+                Page::Resource(..) => None,
+                Page::Activity => first(),
+                Page::Run(_) => summary
+                    .with(|s| s.diagnosis.as_ref().map(|d| d.root))
+                    .or_else(first),
+            })
+        });
         Ui {
-            snap: signal_with(Rc::new(Snapshot::default()), SignalEquals::Never),
-            page: signal(Page::Activity),
-            selected: signal(None),
+            snap,
+            page,
+            selected,
+            shown,
             query: signal(String::new()),
             filter: signal(Filter::All),
-            timeline: signal(false),
             service: signal(None),
-            sort: signal(None),
-            visible: signal_with(Rc::new(Vec::new()), SignalEquals::Never),
+            order: signal(Order::AsItWent),
+            scope,
+            visible,
+            summary,
+            view: signal(View::Calls),
+            preview: signal(None),
+            narrow: signal(false),
+            palette: signal(false),
             sidebar: signal(true),
             inspector: signal(true),
             terminal: signal(true),
-            tab: signal(Tab::Summary),
             toast: signal(None),
             late: signal(None),
             lates: signal(0),
@@ -384,11 +447,50 @@ impl Ui {
         });
     }
 
-    /// The selected call.
+    /// The call on show.
     pub fn call(&self) -> Option<Arc<Call>> {
-        let seq = self.selected.get()?;
+        let seq = self.shown.get()?;
         self.snap
             .with(|s| s.calls.iter().rev().find(|c| c.seq == seq).cloned())
+    }
+
+    /// Open a page, with nothing picked on it.
+    pub fn open(&self, page: Page) {
+        if self.page.get_untracked() != page {
+            self.view.set(View::Calls);
+            self.query.set(String::new());
+            self.filter.set(Filter::All);
+            self.service.set(None);
+            self.order.set(Order::AsItWent);
+        }
+        self.selected.set(None);
+        self.preview.set(None);
+        self.page.set(page);
+    }
+
+    /// Pick a call of the page on show.
+    pub fn pick(&self, seq: usize) {
+        self.preview.set(None);
+        self.selected.set(Some(seq));
+    }
+
+    /// Pick the call after the one on show (`by` 1), or before it.
+    pub fn step(&self, by: isize) {
+        let shown = self.shown.get_untracked();
+        let next = self.visible.with_untracked(|rows| {
+            let at = rows.iter().position(|r| Some(r.call.seq) == shown);
+            let to = at.map_or(0, |at| at.saturating_add_signed(by));
+            rows.get(to).map(|r| r.call.seq)
+        });
+        if let Some(seq) = next {
+            self.pick(seq);
+        }
+    }
+
+    /// Have the terminal run `command`.
+    pub fn type_command(&self, command: &str) {
+        self.terminal.set(true);
+        self.run.set(Some(command.to_string()));
     }
 
     pub fn say(&self, message: impl Into<String>) {
@@ -405,7 +507,7 @@ impl Ui {
 
     pub fn copy(&self, what: String, said: &'static str, said_zh: &'static str) {
         // The system says whether the copy reached it.
-        let copied = set_clipboard(what);
+        let copied = set_clipboard_text(what);
         let ui = *self;
         self.spawn(async move {
             match copied.await {
@@ -424,8 +526,9 @@ impl Ui {
             .with_untracked(|s| s.calls.iter().find(|c| c.seq == seq).and_then(|c| c.run));
         let page = run.map(Page::Run).unwrap_or(Page::Activity);
         if self.page.get_untracked() != page {
-            self.page.set(page);
+            self.open(page);
         }
+        self.view.set(View::Calls);
         // A call the filters hide is shown with them off.
         let hidden = !self
             .visible
@@ -439,7 +542,7 @@ impl Ui {
             self.query.set(String::new());
             self.service.set(None);
         }
-        self.selected.set(Some(seq));
+        self.pick(seq);
         self.inspector.set(true);
     }
 
@@ -449,11 +552,11 @@ impl Ui {
         // On a resource's page, the failed calls that touched it; else the
         // failed calls the list shows.
         let failed: Vec<usize> = match self.page.get_untracked() {
-            Page::Resource(service, name) => self.snap.with_untracked(|s| {
+            Page::Resource(id) => self.snap.with_untracked(|s| {
                 s.calls
                     .iter()
                     .rev()
-                    .filter(|c| c.failed() && !c.unsupported && c.touches(service, &name))
+                    .filter(|c| c.failed() && !c.unsupported && c.touches(&id))
                     .map(|c| c.seq)
                     .collect()
             }),
@@ -469,7 +572,7 @@ impl Ui {
             return;
         }
         let at = self
-            .selected
+            .shown
             .get_untracked()
             .and_then(|seq| failed.iter().position(|&s| s == seq));
         let next = match (at, back) {
@@ -481,11 +584,14 @@ impl Ui {
         self.show_call(failed[next]);
     }
 
-    /// Show the calls (of the run on show, else of everything).
+    /// Show the calls (of the run on show, else of everything). From a
+    /// resource's page this opens all activity, which starts unfiltered: set
+    /// a filter after it, not before.
     pub fn show_calls(&self) {
         if let Page::Resource(..) = self.page.get_untracked() {
-            self.page.set(Page::Activity);
+            self.open(Page::Activity);
         }
+        self.view.set(View::Calls);
     }
 
     /// The run on show, if any.
@@ -509,7 +615,7 @@ impl Ui {
         if let Page::Run(id) = self.page.get_untracked()
             && !engine().snapshot().runs.iter().any(|r| r.id == id)
         {
-            self.page.set(Page::Activity);
+            self.open(Page::Activity);
         }
         self.say(t("Cleared the calls", "已清空调用"));
     }
@@ -530,7 +636,7 @@ impl Ui {
         ui.spawn(async move {
             if answer.await.ok().and_then(|r| r.action).as_deref() == Some("new") {
                 if let Page::Resource(..) = ui.page.get_untracked() {
-                    ui.page.set(Page::Activity);
+                    ui.open(Page::Activity);
                 }
                 ui.hold(ts("Starting a new account…", "正在新建账户…"));
                 match engine().fresh().await {
@@ -541,65 +647,82 @@ impl Ui {
         });
     }
 
-    /// Put the account back as it was before the run `id`, once the user
-    /// confirms; `again`, then run its command again: the loop after a fix.
+    /// Put the account back as it was before the run `id`; `again`, then run
+    /// its command again: the loop after a fix. What later commands did goes
+    /// too, and only then is it asked about.
     pub fn rewind(&self, id: u64, again: bool) {
         let ui = *self;
-        let command = self.snap.with_untracked(|s| {
-            s.runs
+        let (command, later) = self.snap.with_untracked(|s| {
+            let command = s
+                .runs
                 .iter()
                 .find(|r| r.id == id)
-                .map(|r| r.command.clone())
+                .map(|r| r.command.trim().to_string());
+            let later = s.runs.iter().filter(|r| r.id > id && !r.undone).count();
+            (command, later)
         });
         let Some(command) = command else { return };
-        let answer = nsh_base::alert_dialog()
-            .title(match (lang().get_untracked(), again) {
-                (Lang::Zh, false) => format!("回到“{command}”运行之前？"),
-                (Lang::En, false) => format!("Rewind to before “{command}”?"),
-                (Lang::Zh, true) => format!("回到“{command}”运行之前，再运行一次？"),
-                (Lang::En, true) => format!("Rewind to before “{command}” and run it again?"),
-            })
-            .description(t(
-                "The account goes back to how it was when this command started: what it and later commands created, changed or deleted is undone. The calls stay in the list.",
-                "账户会回到这条命令开始时的样子：它和之后的命令所做的创建、修改、删除都会撤销。调用记录保留。",
-            ))
-            .cancel("cancel", t("Cancel", "取消"))
-            .destructive(
-                "rewind",
-                if again {
-                    t("Rewind and Run", "回到之前并运行")
-                } else {
-                    t("Rewind", "回到之前")
-                },
-            )
-            .close_on_escape(true)
-            .show();
+        let ask = (later > 0).then(|| {
+            nsh_base::alert_dialog()
+                .title(match lang().get_untracked() {
+                    Lang::Zh => format!("回到“{command}”运行之前？"),
+                    Lang::En => format!("Rewind to before “{command}”?"),
+                })
+                .description(match (lang().get_untracked(), later) {
+                    (Lang::Zh, n) => format!(
+                        "之后运行的 {n} 条命令对账户的改动也会撤销。调用记录保留。"
+                    ),
+                    (Lang::En, 1) => "What the command run after it changed in the account is undone too. The calls stay in the list.".to_string(),
+                    (Lang::En, n) => format!(
+                        "What the {n} commands run after it changed in the account is undone too. The calls stay in the list."
+                    ),
+                })
+                .cancel("cancel", t("Cancel", "取消"))
+                .destructive(
+                    "rewind",
+                    if again {
+                        t("Rewind and Run", "回到之前并运行")
+                    } else {
+                        t("Rewind", "回到之前")
+                    },
+                )
+                .close_on_escape(true)
+                .show()
+        });
         ui.spawn(async move {
-            if answer.await.ok().and_then(|r| r.action).as_deref() != Some("rewind") {
+            if let Some(ask) = ask
+                && ask.await.ok().and_then(|r| r.action).as_deref() != Some("rewind")
+            {
                 return;
             }
             ui.hold(ts("Rewinding…", "正在回到之前…"));
             let rewound = engine().rewind(id).await;
             if again && rewound.is_ok() {
-                ui.terminal.set(true);
-                ui.run.set(Some(command));
+                ui.type_command(&command);
             }
             match rewound {
-                Ok(r) if r.failed == 0 => ui.say(format!(
-                    "{} {} {}",
-                    t("Rewound: replayed", "已回到之前：重放了"),
-                    r.sent,
-                    t("calls", "次调用")
-                )),
-                Ok(r) => ui.say(format!(
-                    "{} {} {}, {} {}",
-                    t("Rewound: replayed", "已回到之前：重放了"),
-                    r.sent,
-                    t("calls", "次调用"),
-                    r.failed,
-                    t("failed", "次失败")
-                )),
+                Ok(r) => ui.say(replayed(t("Rewound", "已回到之前"), &r)),
                 Err(e) => ui.say(engine_error(e)),
+            }
+        });
+    }
+
+    /// Once `fixed` is done, go back to before the run `again` and run its
+    /// command: the fix stands through the rewind, so this tries it.
+    pub fn then_rerun(
+        &self,
+        fixed: impl Future<Output = Result<(), String>> + 'static,
+        again: Option<u64>,
+    ) {
+        let ui = *self;
+        ui.spawn(async move {
+            match (fixed.await, again) {
+                (Ok(()), Some(id)) => ui.rewind(id, true),
+                (Ok(()), None) => ui.say(t(
+                    "Done: it stays through a rewind",
+                    "已完成：回到之前后依然保留",
+                )),
+                (Err(e), _) => ui.say(engine_error(e)),
             }
         });
     }
@@ -708,7 +831,7 @@ impl Ui {
         ui.spawn(async move { ui.open_account_file(path.clone()).await });
     }
 
-    async fn open_account_file(&self, path: std::path::PathBuf) {
+    async fn open_account_file(&self, path: PathBuf) {
         let ui = *self;
         ui.hold(ts("Opening the account…", "正在打开账户…"));
         let read = offload(move || std::fs::read_to_string(&path)).await;
@@ -718,23 +841,10 @@ impl Ui {
             None => return ui.say(t("Could not read the file", "无法读取文件")),
         };
         if let Page::Resource(..) = ui.page.get_untracked() {
-            ui.page.set(Page::Activity);
+            ui.open(Page::Activity);
         }
         match engine().open_account(text).await {
-            Ok(r) if r.failed == 0 => ui.say(format!(
-                "{} {} {}",
-                t("Opened the account: replayed", "已打开账户：重放了"),
-                r.sent,
-                t("calls", "次调用")
-            )),
-            Ok(r) => ui.say(format!(
-                "{} {} {}, {} {}",
-                t("Opened the account: replayed", "已打开账户：重放了"),
-                r.sent,
-                t("calls", "次调用"),
-                r.failed,
-                t("failed", "次失败")
-            )),
+            Ok(r) => ui.say(replayed(t("Opened the account", "已打开账户"), &r)),
             Err(e) => ui.say(engine_error(e)),
         }
     }
@@ -781,6 +891,147 @@ impl Ui {
             )),
         }
     }
+}
+
+/// What a rebuild did: how many calls it sent again, and how many failed.
+fn replayed(what: &str, r: &crate::replay::Replayed) -> String {
+    match (lang().get_untracked(), r.failed) {
+        (Lang::Zh, 0) => format!("{what}，重放了 {} 次调用", r.sent),
+        (Lang::Zh, bad) => format!("{what}，重放了 {} 次调用，{bad} 次失败", r.sent),
+        (Lang::En, 0) => format!("{what}: {} calls replayed", r.sent),
+        (Lang::En, bad) => format!("{what}: {} calls replayed, {bad} failed", r.sent),
+    }
+}
+
+/// A queue's attributes as SQS names them, in the order they are asked about,
+/// and what each is called here.
+pub const QUEUE: [(&str, &str, &str); 17] = [
+    ("ApproximateNumberOfMessages", "Visible", "可见"),
+    (
+        "ApproximateNumberOfMessagesNotVisible",
+        "In flight",
+        "处理中",
+    ),
+    ("ApproximateNumberOfMessagesDelayed", "Delayed", "延迟"),
+    (
+        "VisibilityTimeout",
+        "Visibility timeout (s)",
+        "可见性超时（秒）",
+    ),
+    ("RedrivePolicy", "Redrive policy", "死信策略"),
+    (
+        "RedriveAllowPolicy",
+        "Redrive allowed from",
+        "允许的死信来源",
+    ),
+    (
+        "ReceiveMessageWaitTimeSeconds",
+        "Receive wait (s)",
+        "接收等待（秒）",
+    ),
+    ("DelaySeconds", "Delay (s)", "投递延迟（秒）"),
+    ("MessageRetentionPeriod", "Retention (s)", "保留（秒）"),
+    (
+        "MaximumMessageSize",
+        "Largest message (bytes)",
+        "消息上限（字节）",
+    ),
+    ("FifoQueue", "FIFO", "FIFO"),
+    (
+        "ContentBasedDeduplication",
+        "Deduplicated by content",
+        "按内容去重",
+    ),
+    ("SqsManagedSseEnabled", "Encrypted by SQS", "SQS 加密"),
+    ("Policy", "Policy", "策略"),
+    ("CreatedTimestamp", "Created", "创建时间"),
+    ("LastModifiedTimestamp", "Last modified", "修改时间"),
+    ("QueueArn", "ARN", "ARN"),
+];
+
+/// A value as it reads: a time AWS writes out (`2026-12-23T06:26:46.353+0000`)
+/// to the second, where the window is; anything else as it came.
+pub fn legible(value: &str) -> String {
+    use chrono::{DateTime, Local};
+    let bytes = value.as_bytes();
+    if !(20..=35).contains(&bytes.len()) || bytes[4] != b'-' || bytes[10] != b'T' {
+        return value.to_string();
+    }
+    DateTime::parse_from_rfc3339(value)
+        .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .map_or_else(|_| value.to_string(), |at| stamp(at.with_timezone(&Local)))
+}
+
+/// The value of the field `name`: [`legible`], and a time in seconds as one.
+pub fn field_value(name: &str, value: &str) -> String {
+    use chrono::{Local, TimeZone};
+    name.ends_with("Timestamp")
+        .then(|| value.parse().ok())
+        .flatten()
+        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
+        .map_or_else(|| legible(value), stamp)
+}
+
+fn stamp(at: chrono::DateTime<chrono::Local>) -> String {
+    at.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// `14:03`, where the window is; of another day, with the day.
+pub fn time_label(ms: u64) -> String {
+    use chrono::{Local, TimeZone};
+    let Some(at) = Local.timestamp_millis_opt(ms as i64).single() else {
+        return String::new();
+    };
+    if at.date_naive() == Local::now().date_naive() {
+        at.format("%H:%M").to_string()
+    } else {
+        at.format("%m-%d %H:%M").to_string()
+    }
+}
+
+/// `14:03:07.123`, where the window is.
+pub fn exact_time(ms: u64) -> String {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(ms as i64)
+        .single()
+        .map(|at| at.format("%H:%M:%S%.3f").to_string())
+        .unwrap_or_default()
+}
+
+/// What puts `lenslet` on PATH, inside the macOS app; none in a build run by
+/// hand.
+fn install_script() -> Option<PathBuf> {
+    let script = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .parent()?
+        .join("Resources/install-cli.sh");
+    script.is_file().then_some(script)
+}
+
+fn install_command(ui: Ui) {
+    let Some(script) = install_script() else {
+        return;
+    };
+    ui.spawn(async move {
+        let done = offload(move || {
+            std::process::Command::new("/bin/sh")
+                .arg(script)
+                .stdin(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .await;
+        ui.say(if done == Some(true) {
+            t(
+                "Installed: run lenslet in any shell",
+                "已安装：在任何终端里都能运行 lenslet",
+            )
+        } else {
+            t("Not installed", "没有安装")
+        });
+    });
 }
 
 /// Run blocking file or JSON work off the UI thread.
@@ -856,18 +1107,18 @@ fn session_json(calls: &[Arc<Call>]) -> String {
 
 // -- The window ---------------------------------------------------------------------
 
-/// The height of the window's top bar, where the system's controls sit.
-pub fn bar_height() -> Points {
-    match os() {
-        Os::MacOs => px(52.0),
-        Os::Windows => px(40.0),
-        _ => px(46.0),
-    }
-}
+/// The height of the bar at the top of the work, where the system's window
+/// controls sit.
+pub const BAR: f32 = 48.0;
+/// What shows of the window's ground around the panes.
+pub const GAP: f32 = 8.0;
 
 #[component]
 pub fn App() -> impl IntoElement {
     set_lang(system_lang());
+    if let Some(colors) = part_colors() {
+        nsh_core::element::set_tokens(colors);
+    }
     let started = Engine::start(Engine::port_from_env());
     if let Ok(engine) = &started {
         let _ = ENGINE.set(engine.clone());
@@ -882,7 +1133,7 @@ pub fn App() -> impl IntoElement {
     }
     let mut bar = TitleBarOptions::default();
     bar.style = TitleBarStyle::Hidden;
-    bar.height = Some(bar_height());
+    bar.height = Some(px(BAR + 2.0 * GAP));
     let mut attributes = WindowAttributes::default();
     attributes.title_bar = Some(bar);
     // Room for the sidebar, the calls with their filters, the inspector and
@@ -918,39 +1169,33 @@ pub fn App() -> impl IntoElement {
 fn cannot_start(error: String) -> AnyElement {
     view()
         .flex_1()
-        .text_color(label_text())
         .items_center()
         .justify_center()
-        .gap(px(10.0))
-        .bg(content_bg())
+        .gap(px(8.0))
+        .bg(pane())
+        .text_color(ink())
+        .font_family(UI)
         .window_drag(true)
-        .child(icon_colored(Icon::Warning, 40.0, orange()))
+        .child(mark(56.0))
         .child(
-            text(move || {
+            heading(move || {
                 ts(
                     "Lenslet could not start its endpoint",
                     "Lenslet 无法启动本地端点",
                 )
             })
-            .text_size(px(17.0))
-            .font_weight(FontWeight::SEMIBOLD),
+            .pt(px(10.0)),
         )
         .child(
-            text(error.clone())
-                .font_family(MONO)
-                .text_size(small())
-                .text_color(secondary_text()),
-        )
-        .child(
-            text(move || {
+            words(move || {
                 ts(
                     "Set LENSLET_PORT to a free port, or quit what uses this one.",
                     "把 LENSLET_PORT 设为一个空闲端口，或退出占用它的程序。",
                 )
             })
-            .text_size(body())
-            .text_color(secondary_text()),
+            .text_color(ink2()),
         )
+        .child(mono(error).text_color(ink3()).pt(px(6.0)).selectable(true))
         .into_element()
 }
 
@@ -987,57 +1232,46 @@ fn workbench() -> AnyElement {
             }
         });
     }
-    // The list: the calls of the run on show that pass the filters, as a
-    // tree of what caused what, or flat in the chosen order.
-    // Only while the calls are on show, and only when they or the filters
-    // changed (a resource count changing is a new snapshot too).
-    let listed = std::rc::Rc::new(std::cell::RefCell::new(None));
+    // The calls of the page, as a tree of what caused what: only while they
+    // are on show, and only when they changed (a resource count changing is
+    // a new snapshot too).
+    let listed = std::cell::Cell::new(None);
     effect(move || {
         if matches!(ui.page.get(), Page::Resource(..)) {
             return;
         }
-        let query = ui.query.get().to_lowercase();
-        let filter = ui.filter.get();
-        let service = ui.service.get();
-        let sort = ui.sort.get();
         let run = ui.run();
-        // The session's version too: a call found failed later (a function
-        // a notification invoked) changes in place, and the list shows it.
         let key = ui.snap.with(|s| {
-            (
-                s.version,
-                s.calls.len(),
-                s.calls.first().map(|c| c.seq),
-                s.calls.last().map(|c| c.seq),
-                query.clone(),
-                filter,
-                service.clone(),
-                sort.clone(),
-                run,
-            )
+            // The session's version: a call found failed later (a function a
+            // notification invoked) changes in place, and the list shows it.
+            (s.version, s.calls.len(), s.calls.last().map(|c| c.seq), run)
         });
-        if listed.borrow().as_ref() == Some(&key) {
+        if listed.replace(Some(key)) == Some(key) {
             return;
         }
-        *listed.borrow_mut() = Some(key);
-        let rows = ui.snap.with(|s| {
-            calls::rows(
-                &s.calls,
-                run,
-                &query,
-                filter,
-                service.as_deref(),
-                sort.as_ref(),
-            )
-        });
+        ui.scope
+            .set(Rc::new(ui.snap.with(|s| calls::tree(&s.calls, run))));
+    });
+    effect(move || {
+        let query = ui.query.get().to_lowercase();
+        let (filter, service, order) = (ui.filter.get(), ui.service.get(), ui.order.get());
+        let rows = ui
+            .scope
+            .with(|all| calls::sifted(all, &query, filter, service.as_deref(), order));
         ui.visible.set(Rc::new(rows));
     });
     // A call selected on another run's page is not this page's.
     effect(move || {
         let Page::Run(id) = ui.page.get() else { return };
-        if let Some(call) = untracked(|| ui.call())
-            && call.run != Some(id)
-        {
+        let picked = ui.selected.get_untracked();
+        let elsewhere = ui.snap.with_untracked(|s| {
+            s.calls
+                .iter()
+                .rev()
+                .find(|c| Some(c.seq) == picked)
+                .is_some_and(|c| c.run != Some(id))
+        });
+        if elsewhere {
             ui.selected.set(None);
         }
     });
@@ -1053,8 +1287,7 @@ fn workbench() -> AnyElement {
                     Page::Resource(..) => false,
                 };
                 if following && let Some(id) = newest {
-                    ui.page.set(Page::Run(id));
-                    ui.selected.set(None);
+                    ui.open(Page::Run(id));
                 }
                 latest.set(newest);
             }
@@ -1083,290 +1316,202 @@ fn workbench() -> AnyElement {
         set_application_menu(menu(ui));
     });
 
-    let sidebar_column = sidebar::sidebar(ui);
-    let content_column = view()
+    // What is beside the work: the call on show, or of a resource, what was
+    // opened in it.
+    let beside = move || {
+        ui.inspector.get()
+            && match ui.page.get() {
+                Page::Resource(..) => {
+                    ui.preview.with(|p| p.is_some()) || ui.selected.get().is_some()
+                }
+                _ => ui.shown.get().is_some(),
+            }
+    };
+    let work = card().flex_1().child(toolbar(ui)).child(
+        nsh_base::h_resizable()
+            .flex_1()
+            .handle_class("w-px bg-border")
+            .child(nsh_base::resizable_panel().child(page(ui)))
+            .child(
+                nsh_base::resizable_panel()
+                    .size(px(336.0))
+                    .size_range(px(260.0)..px(720.0))
+                    .visible(beside)
+                    .child(inspector::inspector(ui)),
+            ),
+    );
+    let panes = view()
         .flex_1()
-        .bg(content_bg())
-        .child(toolbar(ui))
-        .child(hairline())
+        .py(px(GAP))
+        .pr(px(GAP))
+        .pl(move || px(if ui.sidebar.get() { 0.0 } else { GAP }))
         .child(
             nsh_base::v_resizable()
                 .flex_1()
-                .handle_class("h-px bg-border")
-                .child(
-                    nsh_base::resizable_panel().child(
-                        nsh_base::h_resizable()
-                            .handle_class("w-px bg-border")
-                            .child(nsh_base::resizable_panel().child(page(ui)))
-                            .child(
-                                nsh_base::resizable_panel()
-                                    .size(px(360.0))
-                                    .size_range(px(280.0)..px(720.0))
-                                    .visible(move || {
-                                        ui.inspector.get()
-                                            && !matches!(ui.page.get(), Page::Resource(..))
-                                    })
-                                    .child(inspector::inspector(ui)),
-                            ),
-                    ),
-                )
+                .gap(px(GAP))
+                .handle_class("h-px bg-transparent")
+                .child(nsh_base::resizable_panel().child(work))
                 .child(
                     nsh_base::resizable_panel()
-                        .size(px(250.0))
-                        .size_range(px(120.0)..px(700.0))
+                        .size(px(212.0))
+                        .size_range(px(110.0)..px(700.0))
                         .visible(move || ui.terminal.get())
                         .child(terminal::panel(ui)),
                 ),
         );
-
     view()
         .flex_1()
+        .bg(ground())
         .font_family(UI)
-        .text_size(body())
-        .text_color(label_text())
+        .text_size(px(13.0))
+        .text_color(ink())
         .child(
             nsh_base::h_resizable()
                 .flex_1()
-                .handle_class("w-px bg-border")
+                .handle_class("w-px bg-transparent")
                 .child(
                     nsh_base::resizable_panel()
-                        .size(px(230.0))
-                        .size_range(px(180.0)..px(360.0))
+                        .size(px(244.0))
+                        .size_range(px(190.0)..px(380.0))
                         .visible(move || ui.sidebar.get())
-                        .child(sidebar_column),
+                        .child(sidebar::sidebar(ui)),
                 )
-                .child(nsh_base::resizable_panel().child(content_column)),
+                .child(nsh_base::resizable_panel().child(panes)),
         )
         .child(toast(ui))
         .child(late(ui))
+        .child(palette::palette(ui))
         .into_element()
 }
 
-/// The content area for the page.
+/// The content area for the page: made anew for each run and resource, so
+/// it opens at its top.
 fn page(ui: Ui) -> AnyElement {
-    let kind = computed(move || match ui.page.get() {
-        Page::Activity if ui.snap.with(|s| s.calls.is_empty() && s.runs.is_empty()) => 0,
-        Page::Activity | Page::Run(_) => 1,
-        Page::Resource(..) => 2,
+    #[derive(Clone, PartialEq)]
+    enum Shows {
+        Welcome,
+        Calls(Option<u64>),
+        Resource(ResourceId),
+    }
+    let shows = computed(move || match ui.page.get() {
+        Page::Activity if ui.snap.with(|s| s.calls.is_empty() && s.runs.is_empty()) => {
+            Shows::Welcome
+        }
+        Page::Activity => Shows::Calls(None),
+        Page::Run(id) => Shows::Calls(Some(id)),
+        Page::Resource(id) => Shows::Resource(id),
     });
-    dynamic(move || match kind.get() {
-        0 => pages::welcome(ui),
-        1 => calls::calls(ui),
-        _ => pages::resource(ui),
+    dynamic(move || match shows.get() {
+        Shows::Welcome => pages::welcome(ui),
+        Shows::Calls(_) => run::work(ui),
+        Shows::Resource(..) => pages::resource(ui),
     })
+    .into_element()
 }
 
-/// The bar over the content: what it shows, and the actions on it.
+/// The bar at the top of the work: finding anything, and what shows.
 fn toolbar(ui: Ui) -> impl IntoElement {
-    let title = move || match ui.page.get() {
-        Page::Activity => ts("All Activity", "全部活动"),
-        Page::Run(id) => ui.snap.with(|s| {
-            s.runs
-                .iter()
-                .find(|r| r.id == id)
-                .map(|r| r.command.clone())
-                .unwrap_or_default()
-        }),
-        Page::Resource(_, name) => name,
-    };
-    let subtitle = move || match ui.page.get() {
-        Page::Activity | Page::Run(_) => {
-            let shown = ui.visible.with(|v| v.len());
-            format!("{shown} {}", t("calls", "次调用"))
-        }
-        Page::Resource(service, _) => sidebar::service_title(service),
-    };
+    let find = pressable(move || ui.palette.set(true))
+        .gap(px(8.0))
+        .h(px(30.0))
+        .w(px(208.0))
+        .px(px(9.0))
+        .bg(sink())
+        .child(icon_in(Icon::Search, 15.0, ink3))
+        .child(
+            words(|| ts("Search or do", "搜索或执行"))
+                .flex_1()
+                .text_color(ink3()),
+        )
+        .child(
+            note(move || key_label(palette_key()))
+                .text_size(px(11.0))
+                .text_color(ink3()),
+        );
     // nsh's TitleBar keeps the bar clear of the window's controls where it
-    // meets them: past the sidebar it needs no room for them, alone at the
+    // meets them: past the rail it needs no room for them, alone at the
     // window's edge it steps aside.
     let bar = view()
         .flex_1()
         .flex_row()
         .items_center()
-        .h(bar_height())
-        .px(px(10.0))
-        .gap(px(6.0))
-        .child(when(
-            move || !ui.sidebar.get(),
-            move || {
-                tool_button(
-                    Icon::Sidebar,
-                    move || {
-                        format!(
-                            "{} ({})",
-                            t("Show Sidebar", "显示侧栏"),
-                            key_label(&sidebar_key())
-                        )
-                    },
-                    || false,
-                    move || ui.sidebar.set(true),
-                )
-            },
-        ))
-        // A long command line is cut short, never the buttons.
-        .child(
-            view()
-                .flex_1()
-                .px(px(4.0))
-                .child(
-                    text(title)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(body())
-                        .truncate(),
-                )
-                .child(
-                    text(subtitle)
-                        .text_size(small())
-                        .text_color(secondary_text())
-                        .truncate(),
-                ),
-        )
-        .child(view().flex_shrink_0().child(search_field(ui)))
+        .h(px(BAR))
+        .pl(px(12.0))
+        .pr(px(10.0))
+        .gap(px(4.0))
         .child(tool_button(
-            Icon::Clear,
-            move || {
-                format!(
-                    "{} ({})",
-                    t("Clear Calls", "清空调用"),
-                    key_label(if os() == Os::MacOs {
-                        "cmd+k"
-                    } else {
-                        "ctrl+shift+k"
-                    })
-                )
-            },
-            || false,
-            move || ui.clear(),
+            Icon::Sidebar,
+            move || format!("{} ({})", t("Sidebar", "侧栏"), key_label(&sidebar_key())),
+            move || ui.sidebar.get(),
+            move || ui.sidebar.update(|v| *v = !*v),
         ))
-        .child(tool_button(
-            Icon::NewAccount,
-            move || {
-                format!(
-                    "{} ({})",
-                    t("New Empty Account…", "新建空账户…"),
-                    key_label("mod+shift+n")
-                )
-            },
-            || false,
-            move || ui.new_account(),
-        ))
+        .child(view().flex_1())
+        .child(view().window_drag(false).mr(px(4.0)).child(find))
         .child(tool_button(
             Icon::Terminal,
             move || format!("{} ({})", t("Terminal", "终端"), key_label("ctrl+`")),
             move || ui.terminal.get(),
             move || ui.terminal.update(|v| *v = !*v),
         ))
-        .child(when(
-            move || !matches!(ui.page.get(), Page::Resource(..)),
-            move || {
-                tool_button(
-                    Icon::Inspector,
-                    move || {
-                        format!(
-                            "{} ({})",
-                            t("Inspector", "检查器"),
-                            key_label(inspector_key())
-                        )
-                    },
-                    move || ui.inspector.get(),
-                    move || ui.inspector.update(|v| *v = !*v),
-                )
-            },
+        .child(tool_button(
+            Icon::Inspector,
+            move || format!("{} ({})", t("Details", "详情"), key_label(inspector_key())),
+            move || ui.inspector.get(),
+            move || ui.inspector.update(|v| *v = !*v),
         ))
         .child(when(
             move || os() != Os::MacOs,
             move || {
-                nsh_base::button()
-                    .on_press(move || drop(popup_menu(menu(ui))))
-                    .w(px(30.0))
-                    .h(px(26.0))
-                    .items_center()
-                    .justify_center()
-                    .rounded(radius())
-                    .hover(|s| s.bg(hover_bg()))
-                    .child(icon(Icon::Menu, 17.0))
+                tool_button(
+                    Icon::More,
+                    || ts("Menu", "菜单"),
+                    || false,
+                    move || drop(popup_menu(menu(ui))),
+                )
             },
         ));
-    view()
-        .bg(chrome_bg())
-        .child(nsh_base::title_bar().child(bar))
-}
-
-fn search_field(ui: Ui) -> impl IntoElement {
-    let field = element_ref();
-    effect(move || {
-        if ui.focus_search.get() > 0 {
-            field.focus();
-        }
-    });
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .w(px(240.0))
-        .h(px(26.0))
-        .px(px(8.0))
-        .rounded(radius())
-        .bg(fill_bg())
-        .window_drag(false)
-        .child(icon(Icon::Search, 14.0))
-        .child(
-            nsh_base::input()
-                .element_ref(&field)
-                .flex_1()
-                .text_size(body())
-                .value(move || ui.query.get())
-                .on_change(move |v: &str| {
-                    ui.query.set(v.to_owned());
-                    if !v.is_empty() {
-                        ui.show_calls();
-                    }
-                })
-                .on_key_press(move |k: &str| {
-                    if k == "Escape" {
-                        ui.query.set(String::new());
-                    }
-                })
-                .placeholder(move || ts("Search calls", "搜索调用"))
-                .return_key_type(ReturnKeyType::Search),
-        )
+    // The controls are centered in the window's bar, which this one, within
+    // the pane, is the middle of.
+    nsh_base::title_bar().min_h(px(BAR)).child(bar)
 }
 
 /// A failure that came after its run ended, with a way to it.
 fn late(ui: Ui) -> impl IntoElement {
     view()
         .absolute()
-        .bottom(px(28.0))
-        .right(px(20.0))
+        .bottom(px(24.0))
+        .right(px(24.0))
         .child(when(
             move || ui.late.with(|l| l.is_some()),
             move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(9.0))
-                    .bg(red().opacity(0.12))
-                    .child(icon_colored(Icon::Warning, 14.0, red()))
-                    .child(
-                        text(move || {
+                appear(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .pl(px(14.0))
+                        .pr(px(9.0))
+                        .py(px(8.0))
+                        .rounded(card_radius())
+                        .bg(lift())
+                        .border_1()
+                        .border_color(line2())
+                        .shadow_lg()
+                        .child(view().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(red()))
+                        .child(words(move || {
                             ui.late
                                 .with(|l| l.as_ref().map(|l| l.1.clone()).unwrap_or_default())
-                        })
-                        .text_size(body())
-                        .text_color(red()),
-                    )
-                    .child(push_button(
-                        || ts("Show", "查看"),
-                        move || {
-                            if let Some((seq, _)) = ui.late.get_untracked() {
-                                ui.late.set(None);
-                                ui.show_call(seq);
-                            }
-                        },
-                    ))
+                        }))
+                        .child(push_button(
+                            || ts("Show", "查看"),
+                            move || {
+                                if let Some((seq, _)) = ui.late.get_untracked() {
+                                    ui.late.set(None);
+                                    ui.show_call(seq);
+                                }
+                            },
+                        )),
+                )
             },
         ))
 }
@@ -1374,21 +1519,26 @@ fn late(ui: Ui) -> impl IntoElement {
 fn toast(ui: Ui) -> impl IntoElement {
     view()
         .absolute()
-        .bottom(px(28.0))
+        .bottom(px(24.0))
         .left(px(0.0))
         .right(px(0.0))
         .items_center()
         .pointer_events(PointerEvents::None)
         .child(when(
-            move || ui.toast.get().is_some(),
+            move || ui.toast.with(|t| t.is_some()),
             move || {
-                text(move || ui.toast.get().unwrap_or_default())
-                    .px(px(14.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
-                    .bg(AdaptiveColor::rgb(0x1c1c1e, 0xf2f2f7).opacity(0.92))
-                    .text_color(AdaptiveColor::rgb(0xffffff, 0x1c1c1e))
-                    .text_size(body())
+                appear(
+                    view()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(card_radius())
+                        .bg(AdaptiveColor::rgb(0x23232a, 0xf1f1f4))
+                        .shadow_lg()
+                        .child(
+                            words(move || ui.toast.get().unwrap_or_default())
+                                .text_color(AdaptiveColor::rgb(0xffffff, 0x17171c)),
+                        ),
+                )
             },
         ))
 }
@@ -1401,6 +1551,15 @@ fn sidebar_key() -> String {
     } else {
         // Not Ctrl+Alt: on Windows it is AltGr, which types letters.
         "ctrl+shift+b".into()
+    }
+}
+
+/// Finding anything. Off macOS Ctrl+K is the shell's.
+fn palette_key() -> &'static str {
+    if os() == Os::MacOs {
+        "cmd+k"
+    } else {
+        "ctrl+shift+p"
     }
 }
 
@@ -1433,6 +1592,10 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
             "Lenslet",
             [
                 MenuItem::role(MenuRole::About),
+                MenuItem::separator(),
+                MenuItem::new(t("Install the “lenslet” Command…", "安装 lenslet 命令…"))
+                    .disabled(install_script().is_none())
+                    .on_select(move || install_command(ui)),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Hide),
                 MenuItem::role(MenuRole::HideOthers),
@@ -1497,11 +1660,18 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
             MenuItem::role(MenuRole::SelectAll),
             MenuItem::separator(),
             key(
-                MenuItem::new(t("Find", "查找")),
+                MenuItem::new(t("Search or Do…", "搜索或执行…")),
+                "cmd+k",
+                Some("ctrl+shift+p"),
+            )
+            .on_select(move || ui.palette.update(|v| *v = !*v)),
+            key(
+                MenuItem::new(t("Filter Calls", "筛选调用")),
                 "cmd+f",
                 Some("ctrl+shift+f"),
             )
             .on_select(move || {
+                ui.show_calls();
                 ui.focus_search.update(|n| *n += 1);
             }),
             MenuItem::separator(),
@@ -1527,18 +1697,18 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
         [
             MenuItem::new(t("All Activity", "全部活动"))
                 .shortcut("mod+1")
-                .on_select(move || ui.page.set(Page::Activity)),
+                .on_select(move || ui.open(Page::Activity)),
             MenuItem::new(t("Latest Run", "最近一次运行"))
                 .shortcut("mod+2")
                 .on_select(move || {
                     if let Some(id) = ui.snap.with_untracked(|s| s.runs.last().map(|r| r.id)) {
-                        ui.page.set(Page::Run(id));
+                        ui.open(Page::Run(id));
                     }
                 }),
             MenuItem::separator(),
             check("All Calls", "全部调用", filter == Filter::All).on_select(move || {
-                ui.filter.set(Filter::All);
                 ui.show_calls();
+                ui.filter.set(Filter::All);
             }),
             key(
                 check("Failed Calls", "失败的调用", filter == Filter::Failed),
@@ -1546,8 +1716,8 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                 None,
             )
             .on_select(move || {
-                ui.filter.set(Filter::Failed);
                 ui.show_calls();
+                ui.filter.set(Filter::Failed);
             }),
             check(
                 "Not Emulated",
@@ -1555,13 +1725,13 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                 filter == Filter::NotEmulated,
             )
             .on_select(move || {
-                ui.filter.set(Filter::NotEmulated);
                 ui.show_calls();
+                ui.filter.set(Filter::NotEmulated);
             }),
             check("Retried Calls", "重试过的调用", filter == Filter::Retried).on_select(
                 move || {
-                    ui.filter.set(Filter::Retried);
                     ui.show_calls();
+                    ui.filter.set(Filter::Retried);
                 },
             ),
             MenuItem::separator(),
@@ -1575,7 +1745,7 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
             check("Sidebar", "侧栏", ui.sidebar.get_untracked())
                 .shortcut(&sidebar_key())
                 .on_select(move || ui.sidebar.update(|v| *v = !*v)),
-            check("Inspector", "检查器", ui.inspector.get_untracked())
+            check("Details", "详情", ui.inspector.get_untracked())
                 .shortcut(inspector_key())
                 .on_select(move || ui.inspector.update(|v| *v = !*v)),
             check("Terminal", "终端", ui.terminal.get_untracked())
@@ -1600,7 +1770,7 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
         [
             key(
                 MenuItem::new(t("Clear Calls", "清空调用")),
-                "cmd+k",
+                "cmd+shift+k",
                 Some("ctrl+shift+k"),
             )
             .on_select(move || ui.clear()),
@@ -1610,7 +1780,7 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                 Some("ctrl+shift+r"),
             )
             .on_select(|| engine().refresh()),
-            MenuItem::new(t("Rewind to Before This Run…", "回到这次运行之前…"))
+            MenuItem::new(t("Rewind to Before This Run", "回到这次运行之前"))
                 .disabled(!match ui.page.get_untracked() {
                     Page::Run(id) => ui.snap.with_untracked(|s| s.can_rewind(id)),
                     _ => false,
@@ -1620,7 +1790,7 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                         ui.rewind(id, false);
                     }
                 }),
-            MenuItem::new(t("Rewind and Run Again…", "回到之前并再运行一次…"))
+            MenuItem::new(t("Rewind and Run Again", "回到运行之前并再运行"))
                 .disabled(!match ui.page.get_untracked() {
                     Page::Run(id) => ui.snap.with_untracked(|s| s.can_rewind(id)),
                     _ => false,
@@ -1656,4 +1826,27 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
         ],
     ));
     menus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_read_as_times_and_the_rest_as_it_came() {
+        // Whichever zone this runs in, the same instant reads the same.
+        let at = legible("2026-12-23T06:26:46.353+0000");
+        assert_eq!(at.len(), "2026-12-23 06:26:46".len(), "{at}");
+        assert_eq!(at, legible("2026-12-23T06:26:46Z"));
+        assert_eq!(at, field_value("CreatedTimestamp", "1798007206"));
+        for plain in [
+            "",
+            "345600",
+            "2026-12-23Tnot a time at all",
+            "日期日期日期日期日期",
+        ] {
+            assert_eq!(legible(plain), plain);
+            assert_eq!(field_value("MessageRetentionPeriod", plain), plain);
+        }
+    }
 }

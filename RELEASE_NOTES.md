@@ -1,3 +1,67 @@
+# Lenslet 22.0.0
+
+A new window, and conclusions you can lean on. The whole interface is
+redrawn around one question, what happened when I ran this, and the engine
+under it no longer loses, mixes up or misreads what it is asked to explain.
+
+## A new window
+- **A run is one page.** Its command, how it went in one sentence, its calls
+  on a strip of time, why it failed, then the calls themselves. The summary,
+  the list and the timeline used to be three views to go between; now each
+  call carries its place in time on its own row.
+- **One button for the fix.** *Allow and Run Again* allows the role (or
+  makes the fix), puts the account back as it was before the run and runs
+  the command again. It asks first only when later commands would be undone
+  too.
+- **Anything, in a few letters.** ⌘K (Ctrl+Shift+P on Linux and Windows)
+  finds any run, resource or action, and looks for the rest in the calls.
+  Clear Calls moved to ⇧⌘K.
+- **The details beside it, in one column:** what came back, what the
+  function printed, where the call came from, what it sent and got. No tabs.
+- **Color that means something.** What went well has none. Red is a failure,
+  indigo is something to press, teal is what AWS did by itself. Text keeps a
+  contrast of 4.5:1 or more in light and dark.
+- **Resources without their services in the way.** Services head the list
+  only once it is long; a table, a queue or a bucket opens to what it holds
+  and to every call that touched it.
+- **Times where you are,** not in UTC.
+- **A new icon.**
+
+## Conclusions that were wrong
+- **Resources of the same name in two Regions are two.** A table's page, its
+  failures, its fixes and its dead-letter queue are of its own Region; a fix
+  is made in the Region it was offered for.
+- **Your own API's errors are yours.** A 404 from a deployed API is no longer
+  a missing AWS resource, and API Gateway refusing a request is told apart
+  from your integration answering with an error.
+- **A missing object is not a missing bucket,** and a function's own error is
+  neither its timeout nor its memory.
+- SES v2 calls, DynamoDB batches and transactions, and senders with a display
+  name are read for what they are, in the policy too.
+- A command whose code sets its own AWS keys no longer reads as having made
+  no calls: the run says how many came with other keys.
+
+## An account that is not lost
+- **What is written while the account is rebuilt is kept.** Rewind, Open
+  Account and Take Back share one switch: calls made meanwhile are in the
+  account it ends with.
+- **A call its client gave up on is recorded.** A timeout or Ctrl-C drops the
+  answer, not what AWS did.
+- **REST APIs survive any number of rewinds,** and so do two fixes to one
+  function: a longer timeout is no longer lost when its memory is raised.
+- Rebuilding follows many ids in one pass, and what the session keeps is
+  bounded by bytes as well as by count.
+
+## The command line
+- `lenslet` asks the window of the project it is run in, also when that
+  window took another port. An unknown `--run` is an error, not every call.
+- On macOS, **Install the `lenslet` Command** in the menu puts it on PATH.
+- Copy as AWS CLI and boto3 name the Region when it is not the default, and
+  write bytes as bytes.
+
+## Under the hood
+- Native Shell 0.10.1.
+
 # Lenslet 21.0.0
 
 The same window, now ready for real-world backends end to end: HTTP APIs

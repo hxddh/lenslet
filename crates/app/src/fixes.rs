@@ -8,7 +8,11 @@
 use bytes::Bytes;
 use serde_json::json;
 
-use crate::{emulator::Emulator, resources::Ask, session::Sent};
+use crate::{
+    emulator::Emulator,
+    resources::Ask,
+    session::{ResourceId, Sent},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fix {
@@ -27,15 +31,26 @@ pub enum Fix {
 }
 
 impl Fix {
-    /// The resource it is made to, as `service:name`.
-    pub fn target(&self) -> String {
+    /// The service and the name of the resource it is made to.
+    fn named(&self) -> (&'static str, &str) {
         match self {
-            Fix::Timeout { function, .. } | Fix::Memory { function, .. } => {
-                format!("lambda:{function}")
-            }
-            Fix::OnDemand { table } => format!("dynamodb:{table}"),
-            Fix::Visibility { queue, .. } => format!("sqs:{queue}"),
+            Fix::Timeout { function, .. } | Fix::Memory { function, .. } => ("lambda", function),
+            Fix::OnDemand { table } => ("dynamodb", table),
+            Fix::Visibility { queue, .. } => ("sqs", queue),
         }
+    }
+
+    /// The resource it is made to, as `service:name`: for people and scripts
+    /// to read.
+    pub fn target(&self) -> String {
+        let (service, name) = self.named();
+        format!("{service}:{name}")
+    }
+
+    /// The resource it is made to in `region` (the default one, if not said).
+    pub fn resource(&self, region: Option<&str>) -> ResourceId {
+        let (service, name) = self.named();
+        ResourceId::new(service, region, name)
     }
 
     /// What the window offers: `Set the timeout to 6 s`.
@@ -58,7 +73,12 @@ impl Fix {
 
     #[cfg(test)]
     pub fn request_for_test(&self) -> http::Request<Bytes> {
-        self.request(crate::engine::REGION).unwrap()
+        self.request_in_for_test(crate::engine::REGION)
+    }
+
+    #[cfg(test)]
+    pub fn request_in_for_test(&self, region: &str) -> http::Request<Bytes> {
+        self.request(region).unwrap()
     }
 
     /// The call that makes it, signed for `region`.
@@ -123,8 +143,19 @@ pub async fn make_in(emulator: &Emulator, fix: &Fix, region: &str) -> Result<Sen
     let failed = || format!("could not change {}", fix.target());
     let request = fix.request(region).ok_or_else(failed)?;
     let mut sent = Sent::of(&request, crate::session::now_ms());
-    sent.fix = Some(fix.target());
-    let response = emulator.handle(request).await;
+    sent.fix = Some(fix.resource(Some(region)));
+    // A function or table still taking its last change (another fix, a
+    // moment ago) refuses the next one until it is done.
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let response = loop {
+        let response = emulator.handle(sent.request()).await;
+        let busy = String::from_utf8_lossy(response.body());
+        let busy = busy.contains("ResourceConflictException") || busy.contains("ResourceInUse");
+        if response.status().is_success() || !busy || tokio::time::Instant::now() > until {
+            break response;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     if response.status().is_success() {
         Ok(sent)
     } else {

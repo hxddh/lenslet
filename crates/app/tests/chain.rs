@@ -22,6 +22,15 @@ fn records_what_aws_does_inside_under_what_caused_it() {
     );
     assert!(out.status.success());
 
+    // The function starts cold and loads boto3: on a busy machine its write
+    // comes well after the script is done.
+    let wrote = |c: &lenslet::session::Call| {
+        c.internal && c.service == "dynamodb" && c.operation == "PutItem"
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !engine.snapshot().calls.iter().any(|c| wrote(c)) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let calls = engine.snapshot().calls;
     let parent_of: std::collections::HashMap<u64, Option<u64>> =
         calls.iter().map(|c| (c.id, c.parent)).collect();
@@ -57,7 +66,7 @@ fn records_what_aws_does_inside_under_what_caused_it() {
         .expect("the function's invocation");
     let write = calls
         .iter()
-        .find(|c| c.internal && c.service == "dynamodb" && c.operation == "PutItem")
+        .find(|c| wrote(c))
         .expect("the function's write");
     // Up the chain from the invocation, the upload.
     let mut at = invoke.parent;

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::session::{Call, Group};
+use crate::session::{Call, Group, ResourceId};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Health {
@@ -42,8 +42,9 @@ pub struct Queue {
     pub consumers: Vec<String>,
 }
 
-/// How the resource `name` of `service` is doing.
-pub fn of(calls: &[Arc<Call>], resources: &[Group], service: &str, name: &str) -> Health {
+/// How the resource `id` is doing.
+pub fn of(calls: &[Arc<Call>], resources: &[Group], id: &ResourceId) -> Health {
+    let (service, name) = (id.service.as_str(), id.name.as_str());
     let mut health = Health::default();
     let mut runs = Runs::default();
     let mut durations = Vec::new();
@@ -51,7 +52,7 @@ pub fn of(calls: &[Arc<Call>], resources: &[Group], service: &str, name: &str) -
     // that names it.
     let invokes =
         |c: &Call| crate::functions::invoked(c).is_some_and(|(function, _)| function == name);
-    for c in calls.iter().filter(|c| c.touches(service, name)) {
+    for c in calls.iter().filter(|c| c.touches(id)) {
         health.calls += 1;
         let failed = c.failed() && !c.unsupported;
         if failed {
@@ -92,12 +93,12 @@ pub fn of(calls: &[Arc<Call>], resources: &[Group], service: &str, name: &str) -
             .filter(|g| g.service == "sqs")
             .flat_map(|g| g.items.iter())
             .collect();
-        if let Some(me) = queues.iter().find(|q| q.name == name) {
+        if let Some(me) = queues.iter().find(|q| q.key("sqs") == *id) {
             let queue = Queue {
                 redrive: me.redrive.clone(),
                 dead_letter_of: queues
                     .iter()
-                    .filter(|q| q.redrive.as_deref() == Some(name))
+                    .filter(|q| q.redrive.as_deref() == Some(name) && q.region == me.region)
                     .map(|q| q.name.clone())
                     .collect(),
                 consumers: me.consumers.clone(),
@@ -147,7 +148,7 @@ mod tests {
             invoke(1, 300.0, false, Some("ValueError")),
             invoke(2, 200.0, false, None),
         ];
-        let h = of(&calls, &[], "lambda", "resize");
+        let h = of(&calls, &[], &ResourceId::new("lambda", None, "resize"));
         assert_eq!((h.calls, h.failed), (3, 1));
         assert_eq!(h.last_failure, Some((1, "Invoke · ValueError".into())));
         let runs = h.runs.unwrap();
@@ -155,7 +156,10 @@ mod tests {
         assert_eq!(runs.p95_ms, 300.0);
         assert_eq!(runs.memory, Some((42, 128)));
         // Another function's page knows none of it.
-        assert_eq!(of(&calls, &[], "lambda", "other").calls, 0);
+        assert_eq!(
+            of(&calls, &[], &ResourceId::new("lambda", None, "other")).calls,
+            0
+        );
     }
 
     #[test]
@@ -175,12 +179,20 @@ mod tests {
                 queue("jobs", None, &[]),
             ],
         }];
-        let orders = of(&[], &resources, "sqs", "orders").queue.unwrap();
+        let orders = of(&[], &resources, &ResourceId::new("sqs", None, "orders"))
+            .queue
+            .unwrap();
         assert_eq!(orders.redrive.as_deref(), Some("orders-dlq"));
         assert_eq!(orders.consumers, vec!["worker".to_string()]);
-        let dlq = of(&[], &resources, "sqs", "orders-dlq").queue.unwrap();
+        let dlq = of(&[], &resources, &ResourceId::new("sqs", None, "orders-dlq"))
+            .queue
+            .unwrap();
         assert_eq!(dlq.dead_letter_of, vec!["orders".to_string()]);
         // Wired to nothing: nothing to say.
-        assert!(of(&[], &resources, "sqs", "jobs").queue.is_none());
+        assert!(
+            of(&[], &resources, &ResourceId::new("sqs", None, "jobs"))
+                .queue
+                .is_none()
+        );
     }
 }

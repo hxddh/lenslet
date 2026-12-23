@@ -86,6 +86,31 @@ pub fn function_error(headers: &[HeaderTrace], body: &str) -> Option<Problem> {
     })
 }
 
+/// The problem of a call to your own deployed API (`execute-api`): the
+/// status is the API's answer, so no hint may read it as AWS's. API Gateway
+/// names its own refusals in `x-amzn-ErrorType`; what the integration
+/// answered carries none.
+pub fn api_response(status: u16, headers: &[HeaderTrace], body: Option<&str>) -> Option<Problem> {
+    let mut problem = from_response(status, headers, body)?;
+    problem.hint = Some(
+        if gateway_answered(headers) {
+            "API Gateway refused this itself, before your integration: the route, its method or its authorizer."
+        } else {
+            "Your own API answered this: the function or integration behind the route chose the status."
+        }
+        .to_string(),
+    );
+    Some(problem)
+}
+
+/// Whether API Gateway itself made an API's error answer, by its
+/// `x-amzn-ErrorType`.
+pub fn gateway_answered(headers: &[HeaderTrace]) -> bool {
+    headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("x-amzn-errortype"))
+}
+
 /// Why IAM refused a call, from the message AWS (and the emulator) words it
 /// with: which policy is in the way, and so whether allowing the caller's
 /// role more would help.
@@ -514,6 +539,26 @@ mod tests {
         assert_eq!(problem.code, "NotFound");
         assert!(problem.hint.is_some());
         assert_eq!(from_response(418, &[], None).unwrap().hint, None);
+    }
+
+    #[test]
+    fn an_apis_own_404_is_not_a_missing_resource() {
+        let own = api_response(404, &[], Some(r#"{"message":"no such order"}"#)).unwrap();
+        assert_eq!(own.message.as_deref(), Some("no such order"));
+        assert!(own.hint.unwrap().contains("Your own API"));
+        let failed = api_response(500, &[], None).unwrap().hint.unwrap();
+        assert!(!failed.contains("emulator"), "{failed}");
+        let refused = api_response(
+            403,
+            &[header(
+                "x-amzn-ErrorType",
+                "MissingAuthenticationTokenException",
+            )],
+            Some(r#"{"message":"Missing Authentication Token"}"#),
+        )
+        .unwrap();
+        assert!(refused.hint.unwrap().contains("API Gateway refused"));
+        assert!(api_response(200, &[], None).is_none());
     }
 
     #[test]

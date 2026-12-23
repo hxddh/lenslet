@@ -33,6 +33,74 @@ fn cli_service_of(call: &Call) -> &str {
     cli_service(&call.service)
 }
 
+/// `boto3.client("lambda")`, naming its Region when that is not the default.
+pub fn boto3_client(service: &str, region: Option<&str>) -> String {
+    match other_region(region) {
+        Some(region) => format!("boto3.client({service:?}, region_name={region:?})"),
+        None => format!("boto3.client({service:?})"),
+    }
+}
+
+/// The Region, unless it is the one the terminal's variables say already.
+fn other_region(region: Option<&str>) -> Option<&str> {
+    region.filter(|r| *r != crate::engine::REGION)
+}
+
+/// Whether the field `name` of an input to `service` is bytes, which JSON
+/// writes in base64 (as boto3 does by itself, given bytes).
+fn is_blob(service: &str, parent: &str, name: &str) -> bool {
+    match service {
+        // An attribute's value (`{"B": "aGk="}`), not a name mapped to one.
+        "dynamodb" => name == "B" && parent != "ExpressionAttributeNames",
+        "kinesis" | "firehose" => name == "Data",
+        "kms" => matches!(
+            name,
+            "Plaintext"
+                | "CiphertextBlob"
+                | "Message"
+                | "Signature"
+                | "Mac"
+                | "EncryptedKeyMaterial"
+                | "ImportToken"
+                | "PublicKey"
+        ),
+        "secretsmanager" => name == "SecretBinary",
+        "lambda" => name == "ZipFile",
+        "sqs" | "sns" => name == "BinaryValue",
+        "ses" | "sesv2" => name == "Data" && matches!(parent, "Raw" | "RawMessage"),
+        _ => false,
+    }
+}
+
+/// Marks a string that is bytes in base64, on its way to Python.
+const BLOB: &str = "\u{1}base64:";
+
+/// Mark the bytes in `value`, the input `name` of `service` under `parent`.
+fn mark_blobs(service: &str, parent: &str, name: &str, value: &mut Value) {
+    match value {
+        Value::String(text) if is_blob(service, parent, name) => {
+            *text = format!("{BLOB}{text}");
+        }
+        // DynamoDB's set of them.
+        Value::Array(items) if service == "dynamodb" && name == "BS" => {
+            for item in items {
+                mark_blobs(service, parent, "B", item);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                mark_blobs(service, parent, name, item);
+            }
+        }
+        Value::Object(fields) => {
+            for (field, value) in fields {
+                mark_blobs(service, name, field, value);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The request's header `name`.
 fn header<'a>(call: &'a Call, name: &str) -> Option<&'a str> {
     call.request
@@ -443,6 +511,9 @@ fn quote(s: &str) -> String {
 /// The call as an AWS CLI command.
 pub fn aws_cli(call: &Call) -> Option<String> {
     let mut command = format!("aws {} {}", cli_service_of(call), kebab(&call.operation));
+    if let Some(region) = other_region(call.region.as_deref()) {
+        command.push_str(&format!(" --region {}", quote(region)));
+    }
     if json_protocol(call) {
         if !call.request.complete {
             return None;
@@ -488,6 +559,7 @@ pub fn aws_cli(call: &Call) -> Option<String> {
 
 /// The call as boto3.
 pub fn boto3(call: &Call) -> Option<String> {
+    let mut blob = None;
     let mut params = if json_protocol(call) {
         if !call.request.complete {
             return None;
@@ -498,32 +570,51 @@ pub fn boto3(call: &Call) -> Option<String> {
         }
     } else {
         let input = input(call)?;
-        let mut params = input.params;
-        if let Some((name, text)) = input.blob {
-            params.insert(name.into(), text.into());
-        }
-        params
+        blob = input.blob;
+        input.params
     };
     params.retain(|_, v| !v.is_null() || json_protocol(call));
     let method = snake(&call.operation);
-    let client = format!(
-        "boto3.client({:?})",
-        cli_service_of(call).replace("s3api", "s3")
+    for (name, value) in &mut params {
+        mark_blobs(&call.service, "", name, value);
+    }
+    // An object's or a payload's text, which is what it says.
+    if let Some((name, text)) = blob {
+        params.insert(name.into(), text.into());
+    }
+    let client = boto3_client(
+        &cli_service_of(call).replace("s3api", "s3"),
+        call.region.as_deref(),
     );
     if params.is_empty() {
         return Some(format!("{client}.{method}()"));
     }
     let args = serde_json::to_string_pretty(&Value::Object(params)).ok()?;
-    Some(format!("{client}.{method}(**{})", python_literals(&args)))
+    let args = python_literals(&args);
+    // `"\u0001base64:aGk="` is `base64.b64decode("aGk=")`.
+    let mut parts = args.split("\"\\u0001base64:");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    let mut bytes = false;
+    for part in parts {
+        let (encoded, rest) = part.split_once('"')?;
+        out.push_str(&format!("base64.b64decode(\"{encoded}\"){rest}"));
+        bytes = true;
+    }
+    let import = if bytes { "import base64\n\n" } else { "" };
+    Some(format!("{import}{client}.{method}(**{out})"))
 }
 
 /// The exact request, replayable with curl: a body that is not text (binary,
 /// CBOR, framed or compressed) goes as its bytes, never as what the window
 /// shows for it.
 pub fn curl(call: &Call, endpoint: &str) -> String {
+    // `-X HEAD` waits for the body its answer never has.
+    let method = match call.method.as_str() {
+        "HEAD" => "--head".to_string(),
+        method => format!("-X {method}"),
+    };
     let mut command = format!(
-        "curl -sS -X {} {}",
-        call.method,
+        "curl -sS {method} {}",
         quote(&format!("{endpoint}{}", call.path))
     );
     const SKIP: &[&str] = &[
@@ -669,6 +760,46 @@ mod tests {
             "{curl}"
         );
         assert!(curl.contains("--data-binary '{\"TableName\""), "{curl}");
+    }
+
+    #[test]
+    fn a_call_is_copied_with_its_region_and_its_bytes() {
+        let mut put = json_call(
+            r#"{"StreamName":"clicks","Records":[{"Data":"aGVsbG8=","PartitionKey":"Data"}]}"#,
+        );
+        put.service = "kinesis".into();
+        put.operation = "PutRecords".into();
+        put.region = Some("eu-west-1".into());
+        assert!(
+            aws_cli(&put)
+                .unwrap()
+                .starts_with("aws kinesis put-records --region 'eu-west-1' --cli-input-json"),
+        );
+        let py = boto3(&put).unwrap();
+        assert!(
+            py.starts_with(
+                "import base64\n\nboto3.client(\"kinesis\", region_name=\"eu-west-1\").put_records("
+            ),
+            "{py}"
+        );
+        assert!(
+            py.contains(r#""Data": base64.b64decode("aGVsbG8="),"#),
+            "{py}"
+        );
+        assert!(py.contains(r#""PartitionKey": "Data""#), "{py}");
+        // DynamoDB's binary attributes, and nothing named like one.
+        let item = json_call(
+            r#"{"Item":{"B":{"S":"x"},"raw":{"B":"aGk="},"set":{"BS":["aGk="]}},"TableName":"B"}"#,
+        );
+        let py = boto3(&item).unwrap();
+        assert_eq!(py.matches("base64.b64decode(\"aGk=\")").count(), 2, "{py}");
+        // The default Region is said by the terminal's variables already.
+        let mut here = json_call("{}");
+        here.region = Some("us-east-1".into());
+        assert_eq!(aws_cli(&here).unwrap(), "aws dynamodb put-item");
+        // curl waits for a body when told `-X HEAD`.
+        let head = rest_call("s3", "HeadObject", "HEAD", "/shop/a.txt", "");
+        assert!(curl(&head, "http://127.0.0.1:4510").starts_with("curl -sS --head 'http://"),);
     }
 
     fn rest_call(service: &str, operation: &str, method: &str, path: &str, body: &str) -> Call {

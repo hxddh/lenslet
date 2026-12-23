@@ -139,8 +139,8 @@ fn management_operation(service: &str, method: &str, segs: &[&str]) -> Option<&'
             ("GET", ["v20180820", "jobs"]) => "ListJobs",
             _ => return None,
         },
-        // SES v2 (`sesv2` / `email` REST v2 paths)
-        "sesv2" | "email" if segs.first() == Some(&"v2") => match (method, segs) {
+        // SES v2: its REST paths, however the SDK signs it (boto3 as `ses`)
+        "ses" | "sesv2" | "email" if segs.first() == Some(&"v2") => match (method, segs) {
             ("POST", ["v2", "email", "outbound-emails"]) => "SendEmail",
             ("POST", ["v2", "email", "outbound-bulk-emails"]) => "SendBulkEmail",
             ("POST", ["v2", "email", "identities"]) => "CreateEmailIdentity",
@@ -424,8 +424,12 @@ fn rest_path_resource(
             None
         }
         "ses" => {
+            // The sender may carry a name (`Shop <a@b.c>`): the identity is
+            // the address.
+            let address = |from: String| wire::email_address(&from).to_string();
             if let Some(id) = field("FromEmailAddress")
                 .or_else(|| field("Source"))
+                .map(address)
                 .or_else(|| field("EmailIdentity"))
                 .or_else(|| {
                     segs.get(3)

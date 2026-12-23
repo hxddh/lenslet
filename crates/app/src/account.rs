@@ -6,7 +6,7 @@
 //! seconds after each change, and offers it back the next time Lenslet
 //! starts: never opened unasked.
 
-use crate::session::Sent;
+use crate::session::{ResourceId, Sent};
 
 /// What a saved account says it is.
 const KIND: &str = "lenslet-account";
@@ -42,8 +42,9 @@ pub fn to_json(log: &[Sent]) -> String {
             if let Some(role) = &s.grant {
                 call["grant"] = role.as_str().into();
             }
+            // Its Region is the one the call is signed for.
             if let Some(target) = &s.fix {
-                call["fix"] = target.as_str().into();
+                call["fix"] = format!("{}:{}", target.service, target.name).into();
             }
             call
         })
@@ -102,7 +103,7 @@ pub fn from_json(text: &str) -> Result<Vec<Sent>, String> {
                 (None, None) => bytes::Bytes::new(),
             };
             let text = |name: &str| c[name].as_str().map(str::to_string);
-            Ok(Sent {
+            let mut sent = Sent {
                 at_ms: c["at"].as_u64().unwrap_or_default(),
                 method,
                 uri,
@@ -115,8 +116,13 @@ pub fn from_json(text: &str) -> Result<Vec<Sent>, String> {
                     .filter_map(|id| id.as_str().map(str::to_string))
                     .collect(),
                 grant: text("grant"),
-                fix: text("fix"),
-            })
+                fix: None,
+            };
+            sent.fix = text("fix").and_then(|fix| {
+                let (service, name) = fix.split_once(':')?;
+                Some(ResourceId::of_sent(&sent, service, name))
+            });
+            Ok(sent)
         })
         .collect()
 }
@@ -268,7 +274,7 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     written
 }
 
-fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {

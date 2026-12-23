@@ -18,12 +18,12 @@ const WIDE: f32 = 260.0;
 pub fn charts(charts: impl Fn() -> Vec<Chart> + Copy + 'static) -> impl IntoElement {
     view().gap(px(10.0)).child(each(
         move || charts(),
-        |c: &Chart| title(c).to_string(),
+        |c: &Chart| name(c).to_string(),
         move |chart, _| dynamic(move || chart_view(chart.get())),
     ))
 }
 
-fn title(chart: &Chart) -> &str {
+fn name(chart: &Chart) -> &str {
     match chart {
         Chart::Spark { label, .. }
         | Chart::Columns { label, .. }
@@ -46,17 +46,9 @@ fn number(n: f64) -> String {
     }
 }
 
-/// A line of muted words beside a picture.
-fn note(words: String) -> impl IntoElement {
-    text(words).text_size(small()).text_color(secondary_text())
-}
-
 fn chart_view(chart: Chart) -> AnyElement {
-    let heading = text(label(title(&chart)))
-        .w(px(130.0))
-        .text_size(small())
-        .text_color(secondary_text());
-    let line = view()
+    let heading = note(label(name(&chart))).w(px(130.0)).text_color(ink3());
+    let beside = view()
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -67,7 +59,7 @@ fn chart_view(chart: Chart) -> AnyElement {
         } => {
             let points: Vec<f64> = points.into_iter().filter(|v| v.is_finite()).collect();
             if points.is_empty() {
-                return line.into_element();
+                return beside.into_element();
             }
             let threshold = threshold.filter(|v| v.is_finite());
             let (low, high) = points
@@ -102,14 +94,14 @@ fn chart_view(chart: Chart) -> AnyElement {
                 .h(px(HIGH))
                 .overflow_hidden()
                 .border_b_1()
-                .border_color(separator());
+                .border_color(line());
             for v in &drawn {
                 picture = picture.child(
                     view()
                         .flex_1()
                         .h(px(height(*v).max(1.0)))
                         .rounded(px(1.0))
-                        .bg(accent()),
+                        .bg(bar()),
                 );
             }
             if let Some(t) = threshold {
@@ -141,7 +133,7 @@ fn chart_view(chart: Chart) -> AnyElement {
             if let Some(t) = threshold {
                 words.push_str(&format!(" · {} {}", ts("alarm at", "告警阈值"), number(t)));
             }
-            line.child(picture).child(note(words)).into_element()
+            beside.child(picture).child(note(words)).into_element()
         }
         Chart::Columns { columns, limit, .. } => {
             let limit = limit.filter(|l| l.is_finite() && *l > 0.0);
@@ -160,12 +152,12 @@ fn chart_view(chart: Chart) -> AnyElement {
                 .h(px(HIGH))
                 .overflow_hidden()
                 .border_b_1()
-                .border_color(separator());
+                .border_color(line());
             for (lead, rest) in &columns {
                 let lead = if lead.is_finite() { lead.max(0.0) } else { 0.0 };
                 let rest = if rest.is_finite() { rest.max(0.0) } else { 0.0 };
                 let near = limit.is_some_and(|l| rest >= l * 0.8);
-                let tint = if near { orange() } else { green() };
+                let tint = if near { orange() } else { bar() };
                 picture = picture.child(
                     view()
                         .w(px(6.0))
@@ -213,7 +205,7 @@ fn chart_view(chart: Chart) -> AnyElement {
             if let Some(l) = limit {
                 words.push_str(&format!(" · {} {}", ts("timeout", "超时"), ms_label(l)));
             }
-            line.child(picture).child(note(words)).into_element()
+            beside.child(picture).child(note(words)).into_element()
         }
         Chart::Rows { rows, .. } => {
             let most = rows
@@ -233,25 +225,19 @@ fn chart_view(chart: Chart) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            text(label(&name))
-                                .w(px(150.0))
-                                .text_size(small())
-                                .text_color(label_text())
-                                .truncate(),
-                        )
+                        .child(note(label(&name)).w(px(150.0)).text_color(ink()).truncate())
                         .child(
                             view()
                                 .flex_row()
                                 .w(px(WIDE - 150.0))
                                 .h(px(6.0))
-                                .child(view().flex_grow(share).rounded(px(2.0)).bg(accent()))
+                                .child(view().flex_grow(share).rounded(px(2.0)).bg(bar()))
                                 .child(view().flex_grow(1.0 - share)),
                         )
                         .child(note(number(value))),
                 );
             }
-            line.items_start().child(list).into_element()
+            beside.items_start().child(list).into_element()
         }
         Chart::Meter {
             used,
@@ -260,47 +246,48 @@ fn chart_view(chart: Chart) -> AnyElement {
             ..
         } => {
             if let Some(muted) = muted {
-                return line.child(note(label(&muted))).into_element();
+                return beside.child(note(label(&muted))).into_element();
             }
             let share = if used.is_finite() && total.is_finite() {
                 (used / total.max(1.0)).clamp(0.0, 1.0) as f32
             } else {
                 0.0
             };
-            let tint = if share >= 0.9 { orange() } else { green() };
-            line.child(
-                view()
-                    .flex_row()
-                    .w(px(WIDE))
-                    .h(px(8.0))
-                    .rounded(px(3.0))
-                    .overflow_hidden()
-                    .bg(fill_bg())
-                    .child(view().flex_grow(share).bg(tint))
-                    .child(view().flex_grow(1.0 - share)),
-            )
-            .child(note(format!(
-                "{} / {} MB · {} {} MB",
-                number(used),
-                number(total),
-                ts("headroom", "余量"),
-                number((total - used).max(0.0))
-            )))
-            .into_element()
+            let tint = if share >= 0.9 { orange() } else { bar() };
+            beside
+                .child(
+                    view()
+                        .flex_row()
+                        .w(px(WIDE))
+                        .h(px(8.0))
+                        .rounded(px(3.0))
+                        .overflow_hidden()
+                        .bg(sink())
+                        .child(view().flex_grow(share).bg(tint))
+                        .child(view().flex_grow(1.0 - share)),
+                )
+                .child(note(format!(
+                    "{} / {} MB · {} {} MB",
+                    number(used),
+                    number(total),
+                    ts("headroom", "余量"),
+                    number((total - used).max(0.0))
+                )))
+                .into_element()
         }
         Chart::Flow { parts, .. } => {
             let all: u64 = parts
                 .iter()
                 .fold(0u64, |acc, p| acc.saturating_add(p.1))
                 .max(1);
-            let tints = [green(), accent(), orange(), red()];
+            let tints = [bar(), aws(), orange(), red()];
             let mut strip = view()
                 .flex_row()
                 .w(px(WIDE))
                 .h(px(8.0))
                 .rounded(px(3.0))
                 .overflow_hidden()
-                .bg(fill_bg());
+                .bg(sink());
             let mut words = Vec::new();
             for (i, (name, n)) in parts.iter().enumerate() {
                 if *n > 0 {
@@ -312,7 +299,8 @@ fn chart_view(chart: Chart) -> AnyElement {
                 }
                 words.push(format!("{} {n}", label(name)));
             }
-            line.child(strip)
+            beside
+                .child(strip)
                 .child(note(words.join(" · ")))
                 .into_element()
         }
@@ -333,9 +321,7 @@ pub fn more(
                 let mut list = view().gap(px(1.0));
                 let mut head = view().flex_row().gap(px(8.0));
                 for (i, c) in columns.iter().enumerate() {
-                    let cell = text(label(c))
-                        .text_size(small())
-                        .text_color(tertiary_text());
+                    let cell = note(label(c)).text_color(ink3());
                     head = head.child(match widths.get(i) {
                         Some(w) => cell.w(px(*w)),
                         None => cell.flex_1(),
@@ -343,19 +329,15 @@ pub fn more(
                 }
                 list = list.child(head);
                 for row in rows {
-                    let mut line = view().flex_row().gap(px(8.0));
+                    let mut cells = view().flex_row().gap(px(8.0));
                     for (i, value) in row.into_iter().enumerate() {
-                        let cell = text(value)
-                            .text_size(small())
-                            .font_family(MONO)
-                            .selectable(true)
-                            .truncate();
-                        line = line.child(match widths.get(i) {
+                        let cell = mono(value).selectable(true).truncate();
+                        cells = cells.child(match widths.get(i) {
                             Some(w) => cell.w(px(*w)),
                             None => cell.flex_1(),
                         });
                     }
-                    list = list.child(line);
+                    list = list.child(cells);
                 }
                 view()
                     .gap(px(6.0))
