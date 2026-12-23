@@ -405,7 +405,7 @@ impl Ui {
 
     pub fn copy(&self, what: String, said: &'static str, said_zh: &'static str) {
         // The system says whether the copy reached it.
-        let copied = set_clipboard(what);
+        let copied = set_clipboard_text(what);
         let ui = *self;
         self.spawn(async move {
             match copied.await {
