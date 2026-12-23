@@ -20,6 +20,7 @@ mod terminal;
 mod timeline;
 
 use std::{
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -296,7 +297,7 @@ static ENGINE: OnceLock<Engine> = OnceLock::new();
 static KEEPING: OnceLock<crate::engine::Keeping> = OnceLock::new();
 
 /// The account kept as Lenslet last ran, to offer back.
-pub fn last_account() -> Option<&'static (std::path::PathBuf, std::time::SystemTime)> {
+pub fn last_account() -> Option<&'static (PathBuf, std::time::SystemTime)> {
     match KEEPING.get()? {
         crate::engine::Keeping::Here(last) => last.as_ref(),
         _ => None,
@@ -808,7 +809,7 @@ impl Ui {
         ui.spawn(async move { ui.open_account_file(path.clone()).await });
     }
 
-    async fn open_account_file(&self, path: std::path::PathBuf) {
+    async fn open_account_file(&self, path: PathBuf) {
         let ui = *self;
         ui.hold(ts("Opening the account…", "正在打开账户…"));
         let read = offload(move || std::fs::read_to_string(&path)).await;
@@ -901,6 +902,41 @@ pub fn exact_time(ms: u64) -> String {
         .single()
         .map(|at| at.format("%H:%M:%S%.3f").to_string())
         .unwrap_or_default()
+}
+
+/// What puts `lenslet` on PATH, inside the macOS app; none in a build run by
+/// hand.
+fn install_script() -> Option<PathBuf> {
+    let script = std::env::current_exe()
+        .ok()?
+        .parent()?
+        .parent()?
+        .join("Resources/install-cli.sh");
+    script.is_file().then_some(script)
+}
+
+fn install_command(ui: Ui) {
+    let Some(script) = install_script() else {
+        return;
+    };
+    ui.spawn(async move {
+        let done = offload(move || {
+            std::process::Command::new("/bin/sh")
+                .arg(script)
+                .stdin(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .await;
+        ui.say(if done == Some(true) {
+            t(
+                "Installed: run lenslet in any shell",
+                "已安装：在任何终端里都能运行 lenslet",
+            )
+        } else {
+            t("Not installed", "没有安装")
+        });
+    });
 }
 
 /// Run blocking file or JSON work off the UI thread.
@@ -1472,6 +1508,10 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
             "Lenslet",
             [
                 MenuItem::role(MenuRole::About),
+                MenuItem::separator(),
+                MenuItem::new(t("Install the “lenslet” Command…", "安装 lenslet 命令…"))
+                    .disabled(install_script().is_none())
+                    .on_select(move || install_command(ui)),
                 MenuItem::separator(),
                 MenuItem::role(MenuRole::Hide),
                 MenuItem::role(MenuRole::HideOthers),
