@@ -1,8 +1,87 @@
+diff --git a/services/service-com-amazonaws-apigateway-backplanecontrolservice/src/service/invoke/lambda_proxy.rs b/services/service-com-amazonaws-apigateway-backplanecontrolservice/src/service/invoke/lambda_proxy.rs
+index 4c200e848..dcfafbd1e 100644
+--- a/services/service-com-amazonaws-apigateway-backplanecontrolservice/src/service/invoke/lambda_proxy.rs
++++ b/services/service-com-amazonaws-apigateway-backplanecontrolservice/src/service/invoke/lambda_proxy.rs
+@@ -857,6 +857,19 @@ async fn unpermitted(
+     if invocation_admitted(client, function, source_arn).await {
+         return None;
+     }
++    if smithy_server_runtime::observer::listening() {
++        ctx.callback().undelivered(
++            None,
++            smithy_server_runtime::observer::Undelivered {
++                from: source_arn.to_string(),
++                to: resolved_function_arn(client, function).await,
++                why: smithy_server_runtime::observer::Withheld::Refused {
++                    code: "AccessDeniedException".to_string(),
++                    message: INVALID_PERMISSIONS_REASON.to_string(),
++                },
++            },
++        );
++    }
+     Some(INVALID_PERMISSIONS_REASON.to_string())
+ }
+ 
+diff --git a/services/service-com-amazonaws-apigatewayv2-apigatewayv2/src/service/invoke/lambda.rs b/services/service-com-amazonaws-apigatewayv2-apigatewayv2/src/service/invoke/lambda.rs
+index 6cb25e103..b64144a35 100644
+--- a/services/service-com-amazonaws-apigatewayv2-apigatewayv2/src/service/invoke/lambda.rs
++++ b/services/service-com-amazonaws-apigatewayv2-apigatewayv2/src/service/invoke/lambda.rs
+@@ -310,8 +310,22 @@ pub async fn invocation_admitted(
+         )
+         .with_context(&context)
+         .with_published_keys(&[SOURCE_ARN_KEY, SOURCE_ACCOUNT_KEY]);
+-    ::service_common::iam_authorization::resource_decision(&document, &request)
+-        == ::service_common::iam_authorization::Decision::Allowed
++    let admitted = ::service_common::iam_authorization::resource_decision(&document, &request)
++        == ::service_common::iam_authorization::Decision::Allowed;
++    if !admitted {
++        callback.undelivered(
++            None,
++            smithy_server_runtime::observer::Undelivered {
++                from: source_arn.to_string(),
++                to: resolved.clone(),
++                why: smithy_server_runtime::observer::Withheld::Refused {
++                    code: "AccessDeniedException".to_string(),
++                    message: "The function's policy does not admit API Gateway".to_string(),
++                },
++            },
++        );
++    }
++    admitted
+ }
+ 
+ /// Whether `error` is LAMBDA REPORTING THAT THE FUNCTION HAS NO RESOURCE POLICY, which is an
 diff --git a/services/service-com-amazonaws-eventbridge-awsevents/src/ops/put_events.rs b/services/service-com-amazonaws-eventbridge-awsevents/src/ops/put_events.rs
-index 7bb2407c6..21c55d880 100644
+index 7bb2407c6..cbb09e7b9 100644
 --- a/services/service-com-amazonaws-eventbridge-awsevents/src/ops/put_events.rs
 +++ b/services/service-com-amazonaws-eventbridge-awsevents/src/ops/put_events.rs
-@@ -574,7 +574,11 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
+@@ -433,6 +433,8 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
+         // Region is a different bus, with a configuration of its own.
+         let mut bus_log_configs: ::std::collections::BTreeMap<BusLogKey, Option<LogConfig>> =
+             ::std::collections::BTreeMap::new();
++        let mut asides: ::std::collections::BTreeMap<String, Vec<Aside>> =
++            ::std::collections::BTreeMap::new();
+         {
+             let mut store = state.lock();
+             // What the clock already owed every archive is settled first, so an
+@@ -457,6 +459,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
+                     let bus_key = bus.and_then(|bus| bus.kms_key_identifier.clone());
+                     let log_config = bus.and_then(|bus| bus.log_config.clone());
+                     routing.insert(accepted.bus.clone(), compiled);
++                    if smithy_server_runtime::observer::listening() {
++                        asides.insert(accepted.bus.clone(), asides_of(&store, &region, &accepted.bus));
++                    }
+                     bus_keys.insert(accepted.bus.clone(), bus_key);
+                     bus_log_configs.insert(bus_log_key(&region, &accepted.bus), log_config);
+                     archiving.insert(
+@@ -569,12 +574,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
+             // event that matched no rule is archived all the same.
+             let archives: &[CompiledArchive] =
+                 archiving.get(&accepted.bus).map_or(&[], Vec::as_slice);
+-            match evaluate(&accepted, &region, rules, archives) {
++            let aside = asides.get(&accepted.bus).map_or(&[][..], Vec::as_slice);
++            match evaluate(&accepted, &region, rules, aside, archives) {
+                 Routed::Matched {
                      matched,
                      rendered,
                      captured,
@@ -14,7 +93,7 @@ index 7bb2407c6..21c55d880 100644
                      captures.extend(captured);
                      deliveries.push(crate::state::DeliveredEvent {
                          event_id: accepted.event_id.clone(),
-@@ -871,6 +875,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
+@@ -871,6 +881,29 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
          // decided its handovers — the ones a queue's batched send decided included
          // ([`queue_sends::flush`] above) — and written with the ingest records in
          // the pass below.
@@ -44,7 +123,7 @@ index 7bb2407c6..21c55d880 100644
          append_invocation_failures(
              &state,
              &mut bus_log_configs,
-@@ -1443,12 +1470,60 @@ enum Routed {
+@@ -1443,12 +1476,129 @@ enum Routed {
          matched: Vec<MatchedRule>,
          rendered: Option<String>,
          captured: Vec<Capture>,
@@ -56,6 +135,75 @@ index 7bb2407c6..21c55d880 100644
      BudgetSpent,
  }
  
++/// A rule no event put on a bus can match, however it is shaped, for the observer: one that is
++/// disabled, or one of another bus.
++struct Aside {
++    rule_arn: String,
++    pattern: ::serde_json::Map<String, ::serde_json::Value>,
++    targets: Vec<String>,
++    why: smithy_server_runtime::observer::Mismatch,
++}
++
++impl Aside {
++    /// What the rule would have passed on, had `envelope` come its way.
++    fn missed(
++        &self,
++        envelope: &::serde_json::Value,
++    ) -> Vec<smithy_server_runtime::observer::Undelivered> {
++        use smithy_server_runtime::observer::{Undelivered, Withheld};
++        let mut budget =
++            crate::state::event_pattern::Budget::new(crate::state::MAX_MATCH_BYTES_PER_ENTRY);
++        if envelope["source"].as_str().is_some_and(|s| s.starts_with("aws."))
++            || !crate::state::event_pattern::matches_parsed(&self.pattern, envelope, &mut budget)
++        {
++            return Vec::new();
++        }
++        self.targets
++            .iter()
++            .map(|to| Undelivered {
++                from: self.rule_arn.clone(),
++                to: to.clone(),
++                why: Withheld::Filtered(vec![self.why.clone()]),
++            })
++            .collect()
++    }
++}
++
++/// The rules an event put on `bus` passes by.
++fn asides_of(
++    store: &crate::state::ComAmazonawsEventbridgeAwseventsState,
++    region: &str,
++    bus: &str,
++) -> Vec<Aside> {
++    let mismatch = |path: &str, wanted: &str, got: &str| smithy_server_runtime::observer::Mismatch {
++        path: path.to_string(),
++        wanted: ::serde_json::Value::from(wanted).to_string(),
++        got: Some(::serde_json::Value::from(got).to_string()),
++    };
++    store
++        .buses
++        .iter()
++        .filter(|(key, _)| key.region == region)
++        .flat_map(|(key, held)| held.rules.values().map(move |rule| (key, rule)))
++        .filter(|(_, rule)| !rule.targets.is_empty())
++        .filter_map(|(key, rule)| {
++            let why = match (rule.matches_published_events(), key.name == bus) {
++                (true, true) => return None,
++                (true, false) => mismatch("EventBusName", &key.name, bus),
++                (false, true) => mismatch("State", "ENABLED", "DISABLED"),
++                (false, false) => return None,
++            };
++            Some(Aside {
++                rule_arn: rule.arn.clone(),
++                pattern: crate::state::event_pattern::parse(rule.event_pattern.as_deref()?).ok()?,
++                targets: rule.targets.iter().map(|t| t.arn.clone()).collect(),
++                why,
++            })
++        })
++        .take(50)
++        .collect()
++}
++
 +/// The targets of the rules of `rules` that `envelope` came near and did not match, for the
 +/// observer. A bus carries every kind of event, and a rule is there to take one kind of them:
 +/// a rule for another source or another type of event is not news, unless no rule took the
@@ -105,12 +253,24 @@ index 7bb2407c6..21c55d880 100644
  /// Evaluate one accepted entry: build its event envelope, match it against the
  /// rules and the archives of its bus, and render what a target receives.
  ///
-@@ -1497,10 +1572,16 @@ fn evaluate(
+@@ -1462,6 +1612,7 @@ fn evaluate(
+     accepted: &Accepted,
+     region: &str,
+     rules: &[CompiledRule],
++    asides: &[Aside],
+     archives: &[CompiledArchive],
+ ) -> Routed {
+     let envelope = crate::state::event_envelope(
+@@ -1497,10 +1648,20 @@ fn evaluate(
              },
          })
          .collect();
 +    let missed = if smithy_server_runtime::observer::listening() {
-+        missed(&envelope, region, &accepted.bus, rules, &matched)
++        let mut out = missed(&envelope, region, &accepted.bus, rules, &matched);
++        if matched.is_empty() {
++            out.extend(asides.iter().flat_map(|aside| aside.missed(&envelope)));
++        }
++        out
 +    } else {
 +        Vec::new()
 +    };
@@ -122,6 +282,127 @@ index 7bb2407c6..21c55d880 100644
      }
  }
  
+diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_filter.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_filter.rs
+index 244ee34bb..3e73749d9 100644
+--- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_filter.rs
++++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_filter.rs
+@@ -71,6 +71,30 @@ impl Filters {
+         matches!(self, Self::AdmitEverything)
+     }
+ 
++    /// What `event` does not have that these criteria ask for, for the observer: of the
++    /// pattern it comes nearest to.
++    pub fn mismatches(&self, event: &Value) -> Vec<smithy_server_runtime::observer::Mismatch> {
++        let Self::Patterns(patterns) = self else { return Vec::new() };
++        patterns
++            .iter()
++            .filter_map(Value::as_object)
++            .map(|pattern| {
++                smithy_server_runtime::observer::mismatches(
++                    pattern,
++                    |path| path.iter().try_fold(event, |at, name| at.get(name)).cloned(),
++                    |alone| {
++                        ::service_common::event_pattern::matches_within(
++                            &Value::Object(alone.clone()),
++                            event,
++                            &mut budget(),
++                        )
++                    },
++                )
++            })
++            .min_by_key(Vec::len)
++            .unwrap_or_default()
++    }
++
+     /// Whether these criteria admit `event`, charging the matching to `budget`.
+     ///
+     /// "The collection of event patterns used to filter events"
+diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller.rs
+index f804205ce..b09697c80 100644
+--- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller.rs
++++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller.rs
+@@ -1149,7 +1149,7 @@ async fn move_batches(
+         // What the mapping's criteria admit of the records it did not discard, decided
+         // before anything is handed over: a record no pattern matches is not handed to the
+         // function at all, and the shard still reads on past it ([`admitted_of`]).
+-        let admitted = admitted_of(&criteria, run, &records, &aged_out);
++        let admitted = admitted_of(callback, &criteria, run, &records, &aged_out);
+         // The records this pass is to hand over, which for a mapping that aggregates over a
+         // TUMBLING WINDOW are the records of ONE window: the window a record belongs to is
+         // the window containing the instant its source stamped it as created at, so the
+diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller/record_filter.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller/record_filter.rs
+index 78abdca5b..0c910d837 100644
+--- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller/record_filter.rs
++++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller/record_filter.rs
+@@ -90,6 +90,7 @@ impl Admitted<'_> {
+ /// matched at all — it is handed over in no case, so no pattern of the criteria is spent on
+ /// it — and is accounted for exactly as a rejected one is.
+ pub(super) fn admitted_of<'batch>(
++    callback: &smithy_server_runtime::EmbeddedEmulator,
+     criteria: &event_source_filter::Filters,
+     run: &ShardSourcedMapping,
+     records: &'batch [ShardRecord],
+@@ -110,6 +111,20 @@ pub(super) fn admitted_of<'batch>(
+             invoking.push(record.clone());
+         } else {
+             rejected.push(record.sequence_number.clone());
++            if smithy_server_runtime::observer::listening()
++                && !discarded.contains(record.sequence_number.as_str())
++            {
++                callback.unhanded(
++                    &record.envelope,
++                    smithy_server_runtime::observer::Undelivered {
++                        from: run.stream_arn.clone(),
++                        to: run.function_arn.clone(),
++                        why: smithy_server_runtime::observer::Withheld::Filtered(
++                            criteria.mismatches(&filter_event(run.source, &record.envelope)),
++                        ),
++                    },
++                );
++            }
+         }
+     }
+     if rejected.is_empty() {
+diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/sqs_poller.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/sqs_poller.rs
+index 46825da25..fcb6b63c8 100644
+--- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/sqs_poller.rs
++++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/sqs_poller.rs
+@@ -711,7 +711,7 @@ async fn poll_mapping_due<Eng: Send + Sync + 'static>(
+         let admitted: Vec<AdmittedBatch> = batches
+             .into_iter()
+             .map(|polled| {
+-                let (invoking, filtered_out) = partition_by_filters(&target, &polled);
++                let (invoking, filtered_out) = partition_by_filters(callback, &target, &polled);
+                 delete_messages(&queues, &target, &filtered_out);
+                 counts.polled = counts.polled.saturating_add(count_of(polled.len()));
+                 counts.filtered_out = counts
+@@ -1501,6 +1501,7 @@ fn renew_gathering_hold(
+ /// what is this source's own is the record each message is matched AS
+ /// ([`filter_event`]).
+ fn partition_by_filters(
++    callback: &smithy_server_runtime::EmbeddedEmulator,
+     target: &PollTarget,
+     polled: &[PolledMessage],
+ ) -> (Vec<String>, Vec<String>) {
+@@ -1514,6 +1515,18 @@ fn partition_by_filters(
+             admitted.push(message.message_id.clone());
+         } else {
+             rejected.push(message.message_id.clone());
++            if smithy_server_runtime::observer::listening() {
++                callback.unhanded(
++                    &message.record,
++                    smithy_server_runtime::observer::Undelivered {
++                        from: target.queue_arn.clone(),
++                        to: target.function_arn.clone(),
++                        why: smithy_server_runtime::observer::Withheld::Filtered(
++                            criteria.mismatches(&event),
++                        ),
++                    },
++                );
++            }
+         }
+     }
+     (admitted, rejected)
 diff --git a/services/service-com-amazonaws-s3-amazons3/src/state/notifications.rs b/services/service-com-amazonaws-s3-amazons3/src/state/notifications.rs
 index 49c27c83b..f300f44d6 100644
 --- a/services/service-com-amazonaws-s3-amazons3/src/state/notifications.rs
@@ -475,6 +756,50 @@ index 1f6d9a604..461b66159 100644
  /// Which filtered-out sub-metric a notification a policy applied under `scope` withheld from
  /// a subscription is reported under.
  ///
+diff --git a/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message.rs b/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message.rs
+index 9d05cba42..23559b19d 100644
+--- a/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message.rs
++++ b/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message.rs
+@@ -530,6 +530,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
+             .as_ref()
+             .and_then(|key| queue.deduplication.get(key))
+         {
++            ctx.callback().undelivered(
++                None,
++                smithy_server_runtime::observer::Undelivered {
++                    from: queue.arn.clone(),
++                    to: queue.arn.clone(),
++                    why: smithy_server_runtime::observer::Withheld::Refused {
++                        code: "Duplicate".to_string(),
++                        message: deduplication_id.clone().unwrap_or_default(),
++                    },
++                },
++            );
+             return Ok(SendMessageOutput {
+                 md5_of_message_body: Some(md5_of_body),
+                 md5_of_message_attributes,
+diff --git a/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message_batch.rs b/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message_batch.rs
+index 954664924..a4b46e22f 100644
+--- a/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message_batch.rs
++++ b/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message_batch.rs
+@@ -524,6 +524,17 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
+                 .as_ref()
+                 .and_then(|key| queue.deduplication.get(key))
+             {
++                ctx.callback().undelivered(
++                    None,
++                    smithy_server_runtime::observer::Undelivered {
++                        from: queue.arn.clone(),
++                        to: queue.arn.clone(),
++                        why: smithy_server_runtime::observer::Withheld::Refused {
++                            code: "Duplicate".to_string(),
++                            message: prepared.deduplication_id.clone().unwrap_or_default(),
++                        },
++                    },
++                );
+                 successful.push(SendMessageBatchResultEntry {
+                     id: prepared.id,
+                     message_id: admitted.message_id.clone(),
 diff --git a/vendor/build-support/src/lib.rs b/vendor/build-support/src/lib.rs
 index 1af90c202..37a736a58 100644
 --- a/vendor/build-support/src/lib.rs
@@ -595,10 +920,10 @@ index 32f266d97..2c648bf88 100644
      ) -> http::Response<bytes::Bytes> {
 diff --git a/vendor/smithy-server-runtime/src/observer.rs b/vendor/smithy-server-runtime/src/observer.rs
 new file mode 100644
-index 000000000..d2e6fd7d6
+index 000000000..c98f8c16e
 --- /dev/null
 +++ b/vendor/smithy-server-runtime/src/observer.rs
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,169 @@
 +//! A host's view of every call the router serves, including the calls one
 +//! service makes to another in-process (an S3 notification invoking a
 +//! function, a function's own SDK calls, a topic delivering to a queue).
@@ -636,6 +961,9 @@ index 000000000..d2e6fd7d6
 +    /// emulator `router` names, on the tracing chain `trace` names (else inside the call its
 +    /// task is serving).
 +    fn undelivered(&self, _router: u64, _trace: Option<&str>, _what: Undelivered) {}
++    /// The same of `record`, which a poller took from a queue or a stream and handed to no
++    /// function: what the function would have been given says which call sent it.
++    fn unhanded(&self, _router: u64, _record: &serde_json::Value, _what: Undelivered) {}
 +    /// `work`, about to go to a task of its own, as part of the call this task is serving.
 +    fn carry(&self, work: Work) -> Work {
 +        work
@@ -766,10 +1094,10 @@ index 000000000..d2e6fd7d6
 +    OBSERVER.read().unwrap_or_else(|e| e.into_inner()).clone()
 +}
 diff --git a/vendor/smithy-server-runtime/src/operation.rs b/vendor/smithy-server-runtime/src/operation.rs
-index 931b05de5..8e0db496b 100644
+index 931b05de5..e8fa6e28e 100644
 --- a/vendor/smithy-server-runtime/src/operation.rs
 +++ b/vendor/smithy-server-runtime/src/operation.rs
-@@ -85,6 +85,13 @@ pub struct EmbeddedEmulator {
+@@ -85,6 +85,20 @@ pub struct EmbeddedEmulator {
  }
  
  impl EmbeddedEmulator {
@@ -777,6 +1105,13 @@ index 931b05de5..8e0db496b 100644
 +    pub fn undelivered(&self, trace: Option<&str>, what: crate::observer::Undelivered) {
 +        if let Some(observer) = crate::observer::current() {
 +            observer.undelivered(self.router.identity(), trace, what);
++        }
++    }
++
++    /// Tell the observer, if there is one, of a record a poller handed to no function.
++    pub fn unhanded(&self, record: &serde_json::Value, what: crate::observer::Undelivered) {
++        if let Some(observer) = crate::observer::current() {
++            observer.unhanded(self.router.identity(), record, what);
 +        }
 +    }
 +

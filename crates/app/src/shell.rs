@@ -26,11 +26,13 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 pub enum Mark {
     /// A command line starts.
     Start(String),
+    /// It printed this.
+    Printed(Vec<u8>),
     /// The command ended with this status.
     End(i32),
 }
 
-/// Hears the marks, on the shell's reading thread.
+/// Hears the marks, and what is printed between them, on the shell's reading thread.
 pub type OnMark = Arc<dyn Fn(Mark) + Send + Sync>;
 
 /// The variables a shell must not keep: the user's own credentials and
@@ -203,7 +205,7 @@ impl Shell {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 let (text, found) = match marks.as_mut() {
-                                    Some(marks) => marks.split(&buf[..n]),
+                                    Some(marks) => marks.split_at(&buf[..n]),
                                     None => (buf[..n].to_vec(), Vec::new()),
                                 };
                                 paste_tail.extend_from_slice(&text);
@@ -219,9 +221,19 @@ impl Shell {
                                     ready.store(true, Ordering::SeqCst);
                                 }
                                 if !gone.load(Ordering::SeqCst) {
-                                    for mark in found {
+                                    let mut said = 0;
+                                    let whole = marks.is_some().then_some(text.len());
+                                    let print = |from: usize, to: usize| {
+                                        if to > from {
+                                            on_mark(Mark::Printed(text[from..to].to_vec()));
+                                        }
+                                    };
+                                    for (at, mark) in found {
+                                        print(said, at);
+                                        said = at;
                                         on_mark(mark);
                                     }
+                                    print(said, whole.unwrap_or(said));
                                 }
                                 let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
                                 out.extend_from_slice(&text);
@@ -721,7 +733,15 @@ impl Marks {
     }
 
     /// The output without its marks, and the marks found in it.
+    #[cfg(test)]
     pub fn split(&mut self, chunk: &[u8]) -> (Vec<u8>, Vec<Mark>) {
+        let (text, marks) = self.split_at(chunk);
+        (text, marks.into_iter().map(|(_, mark)| mark).collect())
+    }
+
+    /// The output without its marks, and the marks found in it, each with
+    /// how much of the output came before it.
+    fn split_at(&mut self, chunk: &[u8]) -> (Vec<u8>, Vec<(usize, Mark)>) {
         self.pending.extend_from_slice(chunk);
         let pending = std::mem::take(&mut self.pending);
         let prefix = &self.prefix;
@@ -736,7 +756,7 @@ impl Marks {
                     match after.iter().position(|&b| b == 0x07 || b == 0x1b) {
                         Some(end) if after[end] == 0x07 => {
                             if let Some(mark) = parse(&after[..end]) {
-                                marks.push(mark);
+                                marks.push((text.len(), mark));
                             }
                             rest = &after[end + 1..];
                         }
@@ -857,6 +877,17 @@ mod tests {
         let (c, m) = marks.split(b"plain \x1b[0m text");
         assert_eq!(c, b"plain \x1b[0m text");
         assert!(m.is_empty());
+    }
+
+    #[test]
+    fn knows_what_was_printed_before_each_mark() {
+        let (text, found) =
+            Marks::default().split_at(b"$ \x1b]6973;L;S;6c73\x07file\n\x1b]6973;L;E;0\x07$ ");
+        assert_eq!(text, b"$ file\n$ ");
+        assert_eq!(
+            found,
+            vec![(2, Mark::Start("ls".into())), (7, Mark::End(0))]
+        );
     }
 
     #[test]

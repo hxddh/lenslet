@@ -27,6 +27,9 @@ pub struct Diagnosis {
     /// The region of the root call, if signed for one.
     pub region: Option<String>,
     pub cause: Cause,
+    /// Nothing says this failure is why: it is only the last call that
+    /// failed.
+    pub unsure: bool,
 }
 
 /// What the failure at the bottom of a chain says.
@@ -103,10 +106,14 @@ pub struct Missing {
     pub like: Vec<ResourceId>,
 }
 
-/// Why the calls of `run` (or every call) failed: the first failure the run
-/// made, followed down what it caused. A command that failed with no call
-/// failing: what AWS kept from arriving, else what its functions printed of
-/// an error. `None` when there is nothing to say.
+/// Why `run` failed. A call that failed is not yet a reason: code handles
+/// failures all the time. The error the command ended with is in what it
+/// printed, and names its call; so that call it is, followed down what it
+/// caused. Else what failed inside AWS, where no code of the command's could
+/// see it, then what AWS kept from arriving. Else the last call the command
+/// made, if that failed, and only as that; else what its functions printed
+/// of an error. `None` when there is nothing to say: always so of a command
+/// that succeeded. Of every call (no `run`), the first failure.
 pub fn diagnose(
     calls: &[Arc<Call>],
     run: Option<&Run>,
@@ -118,26 +125,41 @@ pub fn diagnose(
         .iter()
         .filter(|c| id.is_none() || c.run == id)
         .collect();
-    // (Interrupted, or never said to have ended: not a failure to explain.)
-    let failed = run.is_some_and(|r| r.exit.is_some_and(|e| !matches!(e, 0 | -1 | 130)));
-    let chain = match chain(&scope) {
-        Some(mut chain) => {
-            // A call refused for what its own check found: that is why.
-            let root = scope.iter().find(|c| Some(&c.seq) == chain.last())?;
-            if let Some(refused) = scope
-                .iter()
-                .find(|c| root.id != 0 && c.parent == Some(root.id) && refused(c))
-            {
-                chain.push(refused.seq);
+    let mut unsure = false;
+    let tree = Tree::of(&scope, run.is_some());
+    let mut chain = match run {
+        None => tree.down(tree.tops().find(|c| tree.fails(c, 0))?),
+        Some(run) if run.exit == Some(0) => return None,
+        Some(run) => {
+            // (Interrupted, or not said to have ended: not a failure yet.)
+            let failed = run.exit.is_some_and(|e| !matches!(e, -1 | 130));
+            let last = || {
+                let last = tree.tops().filter(|c| !c.internal).last()?;
+                let handled = crate::printed::own_error(&run.printed, 0);
+                (tree.fails(last, 0) && !handled).then_some(last)
+            };
+            if let Some(top) = tree.named(&run.printed).or_else(|| tree.inside()) {
+                tree.down(top)
+            } else if !failed {
+                return None;
+            } else if let Some(call) = withheld(&scope) {
+                above(call, &scope)
+            } else if let Some(top) = last() {
+                unsure = true;
+                tree.down(top)
+            } else {
+                above(grumbling(&scope)?, &scope)
             }
-            chain
         }
-        None if failed => {
-            let call = withheld(&scope).or_else(|| grumbling(&scope))?;
-            above(call, &scope)
-        }
-        None => return None,
     };
+    // A call refused for what its own check found: that is why.
+    let bottom = scope.iter().find(|c| Some(&c.seq) == chain.last())?;
+    if let Some(refused) = scope
+        .iter()
+        .find(|c| bottom.id != 0 && bottom.failed() && c.parent == Some(bottom.id) && refused(c))
+    {
+        chain.push(refused.seq);
+    }
     let root = *chain.last()?;
     let call = scope.iter().find(|c| c.seq == root)?;
     Some(Diagnosis {
@@ -145,68 +167,182 @@ pub fn diagnose(
         region: call.region.clone(),
         chain,
         root,
+        unsure,
     })
 }
 
-/// The first failure among `scope`, followed down: the call your code made,
-/// then each call it caused on the way to the deepest failure.
-fn chain(scope: &[&Arc<Call>]) -> Option<Vec<usize>> {
-    let failing = |c: &Call| c.failed() || c.unsupported;
-    let mut children: HashMap<u64, Vec<&Arc<Call>>> = HashMap::new();
-    let ids: std::collections::HashSet<u64> =
-        scope.iter().filter(|c| c.id != 0).map(|c| c.id).collect();
-    for c in scope {
-        if let Some(parent) = c.parent.filter(|p| ids.contains(p)) {
-            children.entry(parent).or_default().push(c);
-        }
-    }
-    // Whether a call, or anything it caused, failed.
-    fn fails(
-        c: &Call,
-        children: &HashMap<u64, Vec<&Arc<Call>>>,
-        failing: &dyn Fn(&Call) -> bool,
-        depth: usize,
-    ) -> bool {
-        failing(c)
-            || (depth < 32
-                && children.get(&c.id).is_some_and(|kids| {
-                    kids.iter().any(|k| fails(k, children, failing, depth + 1))
-                }))
-    }
-    let top = scope
-        .iter()
-        .filter(|c| c.parent.is_none_or(|p| !ids.contains(&p)))
-        .find(|c| fails(c, &children, &failing, 0))?;
-    let mut chain = vec![top.seq];
-    let mut at: &Call = top;
-    for _ in 0..32 {
-        let next = children.get(&at.id).and_then(|kids| {
-            kids.iter()
-                .find(|k| fails(k, &children, &failing, 0))
-                .copied()
-        });
-        match next {
-            Some(next) => {
-                chain.push(next.seq);
-                at = next;
+/// The calls of a run, each under the one that caused it.
+struct Tree<'a> {
+    scope: &'a [&'a Arc<Call>],
+    children: HashMap<u64, Vec<&'a Arc<Call>>>,
+    ids: std::collections::HashSet<u64>,
+    /// The last success of each kind of call, by who made it and to what.
+    fine: HashMap<Kind<'a>, usize>,
+    /// Leave out the failures that were handled.
+    strict: bool,
+}
+
+/// Who made a call, and what it is: a retry is another of the same kind.
+type Kind<'a> = (Option<u64>, &'a str, &'a str, Option<&'a str>);
+
+fn kind(c: &Call) -> Kind<'_> {
+    (c.parent, &c.service, &c.operation, c.target.as_deref())
+}
+
+impl<'a> Tree<'a> {
+    fn of(scope: &'a [&'a Arc<Call>], strict: bool) -> Self {
+        let ids: std::collections::HashSet<u64> =
+            scope.iter().filter(|c| c.id != 0).map(|c| c.id).collect();
+        let mut children: HashMap<u64, Vec<&Arc<Call>>> = HashMap::new();
+        let mut fine = HashMap::new();
+        for c in scope.iter().copied() {
+            if let Some(parent) = c.parent.filter(|p| ids.contains(p)) {
+                children.entry(parent).or_default().push(c);
             }
-            None => break,
+            if !c.failed() && !c.unsupported && c.undelivered.is_none() {
+                fine.insert(kind(c), c.seq);
+            }
+        }
+        Tree {
+            scope,
+            children,
+            ids,
+            fine,
+            strict,
         }
     }
-    Some(chain)
+
+    /// The calls the command itself made, and those of no known cause.
+    fn tops(&self) -> impl Iterator<Item = &'a Arc<Call>> + '_ {
+        self.scope
+            .iter()
+            .copied()
+            .filter(|c| c.parent.is_none_or(|p| !self.ids.contains(&p)))
+    }
+
+    /// Whether the same call went through afterwards.
+    fn recovered(&self, c: &Call) -> bool {
+        self.fine.get(&kind(c)).is_some_and(|&seq| seq > c.seq)
+    }
+
+    /// Whether a call, or anything it caused, failed.
+    fn fails(&self, c: &Call, depth: usize) -> bool {
+        if c.failed() || c.unsupported {
+            return !(self.strict && self.recovered(c));
+        }
+        depth < 32 && self.next(c, depth + 1).is_some()
+    }
+
+    /// The call under `c` to blame for its failure.
+    fn next(&self, c: &Call, depth: usize) -> Option<&'a Arc<Call>> {
+        let kids = self.children.get(&c.id)?;
+        let failing = || kids.iter().copied().filter(|k| self.fails(k, depth));
+        let run = crate::functions::invoked(c).is_some() && (c.function.is_some() || c.failed());
+        if !self.strict {
+            return failing().next();
+        }
+        // The last thing a workflow did is what it failed of: it catches.
+        if c.service == "states" {
+            return failing().last();
+        }
+        if !run {
+            return failing().next();
+        }
+        // A function is code of yours: it handles failures too. The one it
+        // died of is in its error; one it went on from, in what it printed.
+        let mut said = c
+            .function
+            .as_ref()
+            .map(|f| f.grumbles.join("\n"))
+            .unwrap_or_default();
+        let mut own = false;
+        if let Some(f) = c.failure.as_ref().filter(|_| c.failed()) {
+            let message = f.message.as_deref().unwrap_or_default();
+            said.push_str(&format!("\n{}: {message}", f.code));
+            own = crate::printed::own_type(&f.code)
+                || f.code.starts_with("Runtime.")
+                || message.contains("timed out");
+        }
+        if let Some(named) = failing()
+            .filter(|k| crate::printed::named(&said, k).is_some())
+            .last()
+        {
+            return Some(named);
+        }
+        let denied = |k: &&Arc<Call>| {
+            k.failure.as_ref().is_some_and(|f| {
+                let message = f.message.as_deref().unwrap_or_default();
+                lenslet_core::problem::denial(&f.code, message).is_some()
+            })
+        };
+        // Else the last call it made, when it gave up right after with an
+        // error of its own making (or an answer that says so).
+        let gave_up = (c.failed() && !own)
+            || self
+                .scope
+                .iter()
+                .any(|p| Some(p.id) == c.parent && p.service == "execute-api" && p.failed());
+        failing().find(denied).or_else(|| {
+            kids.iter()
+                .copied()
+                // (The runtime keeps its log after it.)
+                .rfind(|k| k.undelivered.is_none() && k.service != "logs")
+                .filter(|k| gave_up && self.fails(k, depth))
+        })
+    }
+
+    /// `top` followed down to the failure that started it.
+    fn down(&self, top: &Call) -> Vec<usize> {
+        let mut chain = vec![top.seq];
+        let mut at = self.next(top, 0);
+        while let Some(call) = at.filter(|_| chain.len() < 32) {
+            chain.push(call.seq);
+            at = self.next(call, 0);
+        }
+        chain
+    }
+
+    /// The call whose error the command ended with: the last one `printed`
+    /// names, unless an error of the code's own came after.
+    fn named(&self, printed: &str) -> Option<&'a Arc<Call>> {
+        if printed.is_empty() {
+            return None;
+        }
+        let refused = |c: &&Arc<Call>| !c.internal && (c.unsupported || c.failed());
+        // The last ones: what a command ended with, it did at its end.
+        let mut last: Vec<_> = self.tops().filter(refused).collect();
+        last.drain(..last.len().saturating_sub(300));
+        let (at, call) = last
+            .into_iter()
+            .filter_map(|c| Some((crate::printed::named(printed, c)?, c)))
+            .max_by_key(|(at, c)| (*at, c.seq))?;
+        (!crate::printed::own_error(printed, at)).then_some(call)
+    }
+
+    /// The first of the command's calls that was answered as well, and yet
+    /// something failed: a function, what a delivery set off, some entries of
+    /// a batch, the integration of an API.
+    fn inside(&self) -> Option<&'a Arc<Call>> {
+        self.tops().find(|c| {
+            let answered = c.status < 400 || c.service == "execute-api" || c.internal;
+            // (What a call that was refused shows it had failed inside, too.)
+            (answered || self.next(c, 0).is_some()) && !c.unsupported && self.fails(c, 0)
+        })
+    }
 }
 
 /// A delivery the destination refused.
 fn refused(c: &Call) -> bool {
     c.undelivered
         .as_ref()
-        .is_some_and(|u| matches!(u.why, Withheld::Refused { .. }))
+        .is_some_and(|u| matches!(u.why, Withheld::Refused { .. }) && !delivery::duplicate(u))
 }
 
 /// The delivery that did not arrive which best accounts for a command that
 /// found something missing: one refused, else one filtered out. Filters are
 /// there to keep things out, so one counts only where nothing at all came of
-/// what was sent; and neither counts where another like it did arrive.
+/// what was sent; and neither counts where another like it did arrive. Last,
+/// a message its queue took for one it already had.
 fn withheld<'a>(scope: &[&'a Arc<Call>]) -> Option<&'a Arc<Call>> {
     let by_id: HashMap<u64, &Arc<Call>> = scope.iter().map(|c| (c.id, *c)).collect();
     // What was sent, and to what: `Publish` to the topic `orders`.
@@ -235,9 +371,11 @@ fn withheld<'a>(scope: &[&'a Arc<Call>]) -> Option<&'a Arc<Call>> {
                 && !arrived.contains(&(source(c), c.operation.as_str(), name_of(c)))
         })
     };
+    let duplicate = |c: &Call| c.undelivered.as_ref().is_some_and(delivery::duplicate);
     candidates()
         .find(|c| refused(c))
-        .or_else(|| candidates().find(|c| !fruitful.contains(&c.parent)))
+        .or_else(|| candidates().find(|c| !duplicate(c) && !fruitful.contains(&c.parent)))
+        .or_else(|| candidates().find(|c| duplicate(c)))
 }
 
 /// The last run of a function that printed something of an error and went on.
@@ -378,12 +516,20 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
     if call.service == "execute-api" {
         // The statuses are the API's, not AWS's: a 404 is a route's answer.
         let status = call.status;
-        return if call
+        let named = call
             .response
             .headers
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("x-amzn-errortype"))
-        {
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-amzn-errortype"));
+        // An HTTP API names nothing: it has two answers of its own, given
+        // without calling anything.
+        let own = matches!(
+            (status, message),
+            (404, "Not Found") | (500, "Internal Server Error")
+        ) && !calls
+            .iter()
+            .any(|c| call.id != 0 && c.parent == Some(call.id));
+        return if named || own {
             Cause::ApiGateway { status }
         } else {
             Cause::YourApi { status }

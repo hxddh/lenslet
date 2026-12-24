@@ -29,6 +29,7 @@ fn run(engine: &Engine, case: &str) -> (bool, u64) {
         .env("AWS_DEFAULT_REGION", "us-east-1")
         .output()
         .expect("run python");
+    mark(Mark::Printed(out.stderr.clone()));
     mark(Mark::End(out.status.code().unwrap_or(1)));
     let error = String::from_utf8_lossy(&out.stderr);
     println!(

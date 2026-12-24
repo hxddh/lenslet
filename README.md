@@ -26,20 +26,22 @@ inside AWS:
   dead-letter queue. On AWS this takes CloudTrail, X-Ray and CloudWatch
   together.
 - **What did not arrive, too.** A topic's message its subscription filtered
-  out, an event that matched no rule, an upload whose notification did not
+  out, a queue's its trigger did, an event that matched no rule or went to
+  another bus, an upload whose notification did not
   apply, a queue or a function whose policy keeps the service out: AWS says
   nothing of these. Lenslet puts each under the call that sent it, with the
   condition that was not met and what was there instead.
 - **Anything, in a few letters.** ⌘K (Ctrl+Shift+P on Linux and Windows)
   finds any run, resource or action, and looks for the rest in the calls.
-- **Why it failed, and the fix.** A failed run opens on the chain from what
-  your code did to the failure at the bottom of it (an upload, the function
-  it set off, the table write that function was denied) and what that
-  failure says: the role is missing a permission, the table was deleted by
-  an earlier command, the function ran out of time. When no call failed and
-  the command did, it says what was kept from arriving and why, or shows the
-  error a function printed and went on from. Where Lenslet can make the fix
-  (allow the role, let a topic into a queue or a bucket into a function,
+- **Why it failed, and the fix.** Code handles failures all the time, so
+  Lenslet reads which call the command's own error names. A failed run opens
+  on the chain from that call to the failure at the bottom of it (an upload,
+  the function it set off, the table write that function was denied) and what
+  that failure says: the role is missing a permission, the table was deleted
+  by an earlier command, the function ran out of time. When no call failed
+  and the command did, it says what was kept from arriving and why, or shows
+  the error a function printed and went on from. Where Lenslet can make the
+  fix (allow the role, let a topic into a queue or a bucket into a function,
   raise the timeout, bill the table per request, lengthen a queue's
   visibility timeout), it is one click, and it stays through Rewind and Run
   Again.
@@ -103,7 +105,10 @@ account. If port 4510 is taken, Lenslet takes a free port and shows it; set
 Runs come from the terminal's shell integration (bash, zsh and fish): Lenslet adds
 marks around each command, after your own startup files. A run holds only
 the terminal's calls, told by the access key they are signed with (and the
-keys AWS hands the terminal's programs, as an assumed role's). Calls from
+keys AWS hands the terminal's programs, as an assumed role's, and those the
+command's code sets itself, unless another program was just using them). What
+a command prints is read for the error it ended with; its end is kept in
+memory only. Calls from
 other shells and programs appear under All activity.
 
 Lenslet keeps the account on disk as it changes, and as the window closes,
@@ -213,27 +218,27 @@ build compiles the emulator and takes a while.
 
 ## How it works
 
-`crates/app` embeds AWS Emulator's services behind a small HTTP server.
-Each request goes to the emulator unchanged and comes back unchanged; on the
-way, `crates/core` reads it: which service and operation it is, which IAM
+`crates/app` embeds AWS Emulator's services behind a small HTTP server. Each
+request goes to the emulator unchanged and comes back unchanged; on the way,
+`crates/core` reads it: which service and operation it is, which IAM
 permissions it needs on which resources, and why it failed. The observer
 patch reports the calls AWS makes inside the emulator too; Lenslet hangs each
 under its cause, on the same task, or through the X-Ray tracing header AWS
-carries onto everything a call causes; a function a queue set off hangs under
-the call that sent the message it was given. Where SNS, EventBridge or S3
-passes nothing on, the patch reports that and the reason from the code that
-decides it. A function's run is read from its
-log group by the invocation's request id. Rewind sends the calls that
-changed the account again, in order, to a new engine of its own, each once
-what the one before set off is over, with the ids the emulator made up the
-first time swapped for the new ones; a saved account is those calls in a
-file, and opening it sends them the same way. The build indexes
-AWS Emulator's `issues/things-that-do-not-work/` by service and operation
-for the known differences a failed call shows. After a call
-that changes something, Lenslet asks the emulator for its resources with the
-services' own List operations, and opens a resource with their Describe and Get
-operations. A new empty account swaps in a new, empty engine. The terminal
-is a pseudo-terminal running your shell with the variables above.
+carries onto everything a call causes; a function a queue or a stream set off
+hangs under the call that sent what it was given. Where SNS, EventBridge, S3,
+API Gateway or a trigger passes nothing on, the patch reports that and the
+reason from the code that decides it. A function's run is read from its log
+group by the invocation's request id. Rewind sends the calls that changed the
+account again, in order, to a new engine of its own, each once what the one
+before set off is over, with the ids the emulator made up the first time
+swapped for the new ones; a saved account is those calls in a file, and
+opening it sends them the same way. The build indexes AWS Emulator's
+`issues/things-that-do-not-work/` by service and operation for the known
+differences a failed call shows. After a call that changes something, Lenslet
+asks the emulator for its resources with the services' own List operations,
+and opens a resource with their Describe and Get operations. A new empty
+account swaps in a new, empty engine. The terminal is a pseudo-terminal
+running your shell with the variables above.
 
 ## License
 

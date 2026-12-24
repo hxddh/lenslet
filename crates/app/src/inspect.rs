@@ -148,6 +148,7 @@ pub async fn handle(
                     "region": diag.region,
                     "chain": chain,
                     "cause": cause_json(&diag),
+                    "certain": !diag.unsure,
                     "functionLogs": function_logs,
                 }),
             )
@@ -949,16 +950,29 @@ fn print_diagnosis(v: &Value) {
         let own = run.get("ownKeyCalls").and_then(Value::as_u64).unwrap_or(0);
         if own > 0 {
             println!(
-                "Note: {own} calls came in while it ran with access keys of their own, and are not counted as its (see --run all)."
+                "Note: {own} calls came in while it ran that may be another program's, and are not counted as its (see --run all)."
             );
         }
     }
     if v["failed"].as_bool() != Some(true) {
-        println!("No failures.");
+        let exit = v["run"]["exit"].as_i64().unwrap_or(0);
+        println!(
+            "{}",
+            if exit == 0 {
+                "No failures."
+            } else {
+                "No AWS call explains it: see what the command printed."
+            }
+        );
         return;
     }
     println!(
-        "Cause: {}",
+        "{}: {}",
+        if v["certain"].as_bool() == Some(false) {
+            "Last call that failed (nothing says it is the cause)"
+        } else {
+            "Cause"
+        },
         v["cause"]["summary"].as_str().unwrap_or("Call failed")
     );
     if let Some(reason) = v["cause"]["reason"].as_str() {

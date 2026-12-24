@@ -207,17 +207,26 @@ impl CallObserver for Observer {
             })
             .ok()
             .flatten();
-        // A poller's invocation is on no task of yours and no chain: the
-        // messages it hands on say who sent them, and it starts a chain for
-        // what the function does.
-        let sender = if on_task.is_none() && trace_root(headers).is_none() {
+        let engine = self
+            .engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&router)
+            .cloned();
+        // On no chain, it starts one: what a function does hangs under its
+        // invocation by it. A poller's invocation is on no task of yours
+        // either: what it hands on says which call sent it.
+        let sender = if trace_root(headers).is_none() {
             // (Whether to trace it stays the function's to say.)
             let chain = trace_header(id);
             let chain = chain.trim_end_matches(";Sampled=0");
             if let Ok(value) = http::HeaderValue::from_str(chain) {
                 headers.insert("x-amzn-trace-id", value);
             }
-            self.sender_of(body)
+            on_task
+                .is_none()
+                .then(|| self.sender_of(engine.as_ref(), body))
+                .flatten()
         } else {
             None
         };
@@ -241,12 +250,6 @@ impl CallObserver for Observer {
             }
             inside
         };
-        let engine = self
-            .engines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&router)
-            .cloned();
         if let (Some(engine), Some(parent)) = (&engine, parent) {
             engine.session.link(id, parent);
         }
@@ -292,7 +295,7 @@ impl CallObserver for Observer {
         };
         // The poller took the message before its send had been answered.
         if open.parent.is_none() {
-            open.parent = self.sender_of(call.body);
+            open.parent = self.sender_of(Some(&engine), call.body);
         }
         let body = Bytes::copy_from_slice(call.body);
         let mut recorded = record(
@@ -350,14 +353,47 @@ impl CallObserver for Observer {
             chains.innermost(&root)
         });
         let Some(parent) = parent else { return };
+        engine.kept_back(parent, what);
+    }
+
+    fn unhanded(&self, router: u64, record: &serde_json::Value, what: Undelivered) {
+        let engine = self
+            .engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&router)
+            .cloned();
+        let Some(engine) = engine else { return };
+        if let Some(parent) = self.sender(Some(&engine), record) {
+            engine.kept_back(parent, what);
+            return;
+        }
+        // Taken before the call that sent it was answered: a moment later it
+        // is known.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let record = record.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if let Some(parent) = observer().sender(Some(&engine), &record) {
+                engine.kept_back(parent, what);
+            }
+        });
+    }
+}
+
+impl Recorder {
+    /// Record what was not passed on, under the call `parent` that sent it.
+    fn kept_back(&self, parent: u64, what: Undelivered) {
         let id = next_id();
         let call = crate::delivery::call(id, Some(parent), what);
         // Refused by the destination's own answer: that call says so.
-        if engine.session.failed_inside(parent, &call) {
+        if self.session.failed_inside(parent, &call) {
             return;
         }
-        engine.session.link(id, parent);
-        engine.session.record(call);
+        self.session.link(id, parent);
+        self.session.record(call);
     }
 }
 
@@ -402,17 +438,38 @@ impl Observer {
         }
     }
 
-    /// The call that sent the first message of the batch an SQS poller hands
-    /// a function.
-    fn sender_of(&self, event: &[u8]) -> Option<u64> {
+    /// The call that sent the first record of the batch a poller hands a
+    /// function.
+    fn sender_of(&self, engine: Option<&Recorder>, event: &[u8]) -> Option<u64> {
         let event = std::str::from_utf8(event).ok()?;
-        if !event.contains("\"aws:sqs\"") {
+        if !["\"aws:sqs\"", "\"aws:dynamodb\"", "\"aws:kinesis\""]
+            .iter()
+            .any(|source| event.contains(source))
+        {
             return None;
         }
         let event: serde_json::Value = serde_json::from_str(event).ok()?;
-        let id = event["Records"][0]["messageId"].as_str()?;
-        let chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
-        chains.messages.get(id).copied()
+        self.sender(engine, &event["Records"][0])
+    }
+
+    /// The call that sent `record`: a queue's message, a table's change, a
+    /// stream's record.
+    fn sender(&self, engine: Option<&Recorder>, record: &serde_json::Value) -> Option<u64> {
+        match record["eventSource"].as_str()? {
+            "aws:sqs" => {
+                let id = record["messageId"].as_str()?;
+                let chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+                chains.messages.get(id).copied()
+            }
+            "aws:dynamodb" => engine?.session.wrote(
+                crate::delivery::name(record["eventSourceARN"].as_str()?),
+                &record["dynamodb"]["Keys"],
+            ),
+            "aws:kinesis" => engine?
+                .session
+                .put_record(record["kinesis"]["sequenceNumber"].as_str()?),
+            _ => None,
+        }
     }
 
     /// The call `token` ended: the one still to record, if it is.

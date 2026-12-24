@@ -1,0 +1,195 @@
+//! What a command printed, read for the AWS call whose error it ended with.
+//! Every SDK words its errors with the operation's name, the error's code or
+//! the request's id: nothing here guesses at anything else.
+
+use crate::session::Call;
+
+/// Errors a language raises for the code's own mistakes: no call's.
+const OWN: &[&str] = &[
+    "AssertionError",
+    "AttributeError",
+    "ImportError",
+    "IndexError",
+    "KeyError",
+    "ModuleNotFoundError",
+    "NameError",
+    "RangeError",
+    "RecursionError",
+    "ReferenceError",
+    "SyntaxError",
+    "TypeError",
+    "UnboundLocalError",
+    "ZeroDivisionError",
+];
+
+/// Whether `code` is an error of the code's own making.
+pub fn own_type(code: &str) -> bool {
+    OWN.contains(&code)
+}
+
+/// `text` with each run of blanks one space, as the output is kept.
+fn squeezed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Where `text` last names the failed call `c`, if it does.
+pub fn named(text: &str, c: &Call) -> Option<usize> {
+    let by_id = c
+        .request_id
+        .as_deref()
+        .filter(|id| id.len() >= 8 && id.chars().any(|c| c.is_ascii_alphanumeric() && c != '0'))
+        .and_then(|id| text.rfind(id));
+    let (code, message) = match &c.failure {
+        Some(f) => (f.code.as_str(), f.message.as_deref().unwrap_or_default()),
+        None => ("", ""),
+    };
+    let code = code.rsplit('#').next().unwrap_or(code);
+    let message = squeezed(message.lines().next().unwrap_or_default());
+    let start: String = message.chars().take(60).collect();
+    // Python's: `(Code) when calling the PutItem operation (reached max
+    // retries: 4): message`. A HEAD's answer has no code but its status.
+    let mut by_name = None;
+    let status = c.status.to_string();
+    let phrase = format!(" when calling the {} operation", c.operation);
+    for (at, _) in text.match_indices(&phrase) {
+        let before = text[..at]
+            .strip_suffix(')')
+            .and_then(|t| t.rsplit('(').next());
+        let after = &text[at + phrase.len()..];
+        let after = after
+            .strip_prefix(" (reached max retries: ")
+            .and_then(|t| t.split_once(')'))
+            .map_or(after, |(_, rest)| rest);
+        // (A service may have an older name for the code: the message is the
+        // surer of the two.)
+        let same = if start.len() < 8 {
+            before.is_some_and(|said| said == code || said == status)
+        } else {
+            after
+                .strip_prefix(": ")
+                .is_some_and(|m| m.starts_with(&start))
+        };
+        if same {
+            by_name = Some(at);
+        }
+    }
+    // JavaScript's, Go's, Java's: `Code: message`.
+    let by_code = (!code.is_empty() && start.len() >= 8)
+        .then(|| text.rfind(&format!("{code}: {start}")))
+        .flatten();
+    by_id.max(by_name).max(by_code)
+}
+
+/// Whether an error no call accounts for was printed after `from`: a
+/// traceback that does not come of the one before it, or a mistake the
+/// runtime names at the start of a line.
+pub fn own_error(text: &str, from: usize) -> bool {
+    const TRACEBACK: &str = "Traceback (most recent call last)";
+    let after = &text[from..];
+    let traceback = after.match_indices(TRACEBACK).any(|(at, _)| {
+        let before = text[..from + at].trim_end();
+        let chained = before.ends_with("another exception occurred:")
+            || before.ends_with("direct cause of the following exception:");
+        // The next test's: `ERROR: test_b` over a rule, not a later error.
+        let another = from > 0 && before.ends_with("-----");
+        // A waiter gives up in its own name: its last call is what failed.
+        let waiter = after[at..].contains(".WaiterError: ");
+        !chained && !another && !waiter
+    });
+    traceback
+        || after.lines().skip(usize::from(from > 0)).any(|line| {
+            let line = line.strip_prefix("Uncaught ").unwrap_or(line);
+            line.starts_with("panic: ")
+                || line
+                    .split_once(':')
+                    .is_some_and(|(name, _)| own_type(name.split(' ').next().unwrap_or(name)))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Failure;
+
+    fn call(operation: &str, code: &str, message: &str) -> Call {
+        Call {
+            operation: operation.into(),
+            status: 400,
+            request_id: Some("8f1c2d3e-aaaa".into()),
+            failure: Some(Failure {
+                code: code.into(),
+                message: Some(message.into()),
+                hint: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn finds_the_call_an_error_names() {
+        let put = call(
+            "PutItem",
+            "ResourceNotFoundException",
+            "Requested resource not found",
+        );
+        for text in [
+            "botocore.errorfactory.ResourceNotFoundException: An error occurred (ResourceNotFoundException) when calling the PutItem operation: Requested resource not found",
+            "An error occurred (ResourceNotFoundException) when calling the PutItem operation (reached max retries: 2): Requested resource not found",
+            "ResourceNotFoundException: Requested resource not found\n at de_Error",
+            "operation error DynamoDB: PutItem, StatusCode: 400, RequestID: 8f1c2d3e-aaaa, api error",
+        ] {
+            assert!(named(text, &put).is_some(), "{text}");
+        }
+        for text in [
+            "",
+            "could not save",
+            "An error occurred (ResourceNotFoundException) when calling the GetItem operation: Requested resource not found",
+            "An error occurred (ResourceNotFoundException) when calling the PutItem operation: Another message altogether",
+        ] {
+            assert!(named(text, &put).is_none(), "{text}");
+        }
+        let mut head = call("HeadObject", "NotFound", "");
+        head.status = 404;
+        assert!(
+            named(
+                "(404) when calling the HeadObject operation: Not Found",
+                &head
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn tells_an_error_of_the_codes_own_from_one_that_follows_a_calls() {
+        const T: &str = "Traceback (most recent call last):\n";
+        assert!(own_error(&format!("x\n{T} File\nKeyError: 'id'"), 0));
+        assert!(own_error("ok\nTypeError: x is not a function", 0));
+        assert!(!own_error("saved 3 orders\ncould not save", 0));
+        assert!(!own_error(
+            &format!("x\n{T}botocore.exceptions.WaiterError: Waiter TableExists failed"),
+            0
+        ));
+        let named = "ClientError: denied\n";
+        for (then, own) in [
+            (format!("\n{T}KeyError: 'id'"), true),
+            (
+                format!(
+                    "\nThe above exception was the direct cause of the following exception:\n\n{T}SaveFailed: x"
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "\nDuring handling of the above exception, another exception occurred:\n\n{T}SaveFailed: x"
+                ),
+                false,
+            ),
+            (
+                format!("\nERROR: test_b\n----------\n{T}AssertionError"),
+                false,
+            ),
+        ] {
+            assert_eq!(own_error(&format!("{named}{then}"), 5), own, "{then}");
+        }
+    }
+}

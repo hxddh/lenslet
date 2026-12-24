@@ -326,8 +326,8 @@ fn verdict(s: &Summary) -> (String, String) {
         );
     };
     let lead = match exit {
-        0 if s.failed == 0 => ts("Passed", "通过"),
-        0 => ts("Finished", "已结束"),
+        0 => ts("Passed", "通过"),
+        130 => ts("Interrupted", "已中断"),
         // The shell ended (exit, restart) before it said.
         -1 => ts("Ended with the shell", "随终端结束"),
         n if zh => format!("退出码 {n}"),
@@ -435,10 +435,10 @@ fn asides(ui: Ui) -> impl IntoElement {
                 if own > 0 {
                     said.push((
                         if zh {
-                            format!("另有 {own} 次调用用了自己的密钥，记在全部活动里")
+                            format!("另有 {own} 次调用可能来自别的程序，记在全部活动里")
                         } else {
                             format!(
-                                "{} signed with other keys, under All activity",
+                                "{} maybe from another program, under All activity",
                                 count(own, "more call", "more calls", "")
                             )
                         },
@@ -736,8 +736,24 @@ fn why(ui: Ui) -> impl IntoElement {
                     }),
             );
         }
-        let title = said(&diagnosis.cause, chain.last());
-        let told = told(&diagnosis.cause, &message);
+        let mut title = said(&diagnosis.cause, chain.last());
+        let mut told = told(&diagnosis.cause, &message);
+        // Only the last call that failed: what is said of it is no verdict.
+        if diagnosis.unsure {
+            let known = !matches!(diagnosis.cause, Cause::Other);
+            let what = chain.last().map(|s| s.what.clone()).unwrap_or_default();
+            let of_it = std::mem::replace(
+                &mut title,
+                if zh() {
+                    format!("最后失败的调用是 {what}")
+                } else {
+                    format!("The last call that failed is {what}")
+                },
+            );
+            if known {
+                told = format!("{of_it}{}{told}", t(". ", "。")).trim().to_string();
+            }
+        }
         let mut card = view()
             .mx(px(EDGE))
             .mt(px(16.0))

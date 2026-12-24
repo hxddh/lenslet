@@ -286,6 +286,7 @@ impl Engine {
             crate::shell::Mark::Start(command) => {
                 session.start_run(command);
             }
+            crate::shell::Mark::Printed(text) => session.printed(&text),
             crate::shell::Mark::End(exit) => session.end_run(exit),
         })
     }

@@ -29,6 +29,10 @@ pub fn name(arn: &str) -> &str {
             .and_then(|r| r.split(':').next())
             .unwrap_or(rest),
         "events" | "states" => rest.rsplit(['/', ':']).next().unwrap_or(rest),
+        // `table/orders/stream/2026-…`, `stream/clicks`.
+        "dynamodb" | "kinesis" => rest.split('/').nth(1).unwrap_or(rest),
+        // `<api>/<stage>/<method>/<path>`
+        "execute-api" => rest.splitn(3, '/').nth(2).unwrap_or(rest),
         _ => rest,
     }
 }
@@ -47,6 +51,7 @@ pub fn principal(from: &str) -> &'static str {
     match service(from) {
         "sns" => "sns.amazonaws.com",
         "s3" => "s3.amazonaws.com",
+        "execute-api" => "apigateway.amazonaws.com",
         _ => "events.amazonaws.com",
     }
 }
@@ -79,6 +84,22 @@ pub fn call(id: u64, parent: Option<u64>, what: Undelivered) -> Call {
     }
 }
 
+/// Whether a FIFO queue took a message for one it already had.
+pub fn duplicate(what: &Undelivered) -> bool {
+    matches!(&what.why, Withheld::Refused { code, .. } if code == "Duplicate")
+}
+
+/// What the rule itself has that keeps every event out: `State`, or
+/// `EventBusName`, the bus it is on. No event has such a field.
+fn aside(what: &Undelivered) -> Option<&Mismatch> {
+    match &what.why {
+        Withheld::Filtered(wrong) if service(&what.from) == "events" => wrong
+            .first()
+            .filter(|m| matches!(m.path.as_str(), "State" | "EventBusName")),
+        _ => None,
+    }
+}
+
 /// Whether the destination's own policy is what refused it: allowing the
 /// service there lets the next one through.
 pub fn kept_out(what: &Undelivered) -> bool {
@@ -99,6 +120,7 @@ fn sender(from: &str) -> &'static str {
     match service(from) {
         "sns" => "SNS",
         "s3" => "S3",
+        "execute-api" => "API Gateway",
         _ => "EventBridge",
     }
 }
@@ -106,7 +128,34 @@ fn sender(from: &str) -> &'static str {
 /// What did not arrive, and where.
 pub fn title(what: &Undelivered, zh: bool) -> String {
     let (from, to) = (name(&what.from), name(&what.to));
+    if duplicate(what) {
+        return if zh {
+            format!("{to} 把这条消息当作重复的，没有收下")
+        } else {
+            format!("{to} took the message for a duplicate and dropped it")
+        };
+    }
+    if let Some(rule) = aside(what) {
+        return match (rule.path.as_str(), zh) {
+            ("State", true) => format!("规则 {from} 已停用，事件没有送到 {to}"),
+            ("State", false) => {
+                format!("The rule {from} is disabled, so the event did not reach {to}")
+            }
+            (_, true) => format!("事件发到了别的总线，规则 {from} 收不到，没有送到 {to}"),
+            (_, false) => {
+                format!("The event went to another bus than the rule {from} is on")
+            }
+        };
+    }
     match (service(&what.from), &what.why, zh) {
+        ("sqs" | "dynamodb" | "kinesis", _, true) => {
+            format!("{from} 的记录被 {to} 的触发器过滤掉了")
+        }
+        ("sqs" | "dynamodb" | "kinesis", _, false) => {
+            format!("The trigger of {to} filtered out what came from {from}")
+        }
+        ("execute-api", _, true) => format!("API Gateway 不能调用 {to}"),
+        ("execute-api", _, false) => format!("API Gateway cannot invoke {to}"),
         ("sns", _, true) => format!("{from} 的消息没有送到 {to}"),
         ("sns", _, false) => format!("The message to {from} did not reach {to}"),
         // (Said as the notification is set up, too, before any event.)
@@ -127,7 +176,30 @@ pub fn title(what: &Undelivered, zh: bool) -> String {
 
 /// Why, in a line.
 pub fn reason(what: &Undelivered, zh: bool) -> String {
+    let plain = |json: &str| json.trim_matches('"').to_string();
+    if let Some(rule) = aside(what) {
+        let (wanted, got) = (
+            plain(&rule.wanted),
+            plain(rule.got.as_deref().unwrap_or_default()),
+        );
+        return match (rule.path.as_str(), zh) {
+            ("State", true) => "启用规则后，事件才会送出。".into(),
+            ("State", false) => "Enable the rule to have its events delivered.".into(),
+            (_, true) => format!("规则在总线 {wanted} 上，事件发到了 {got}。"),
+            (_, false) => format!("The rule is on the bus {wanted}; the event was put on {got}."),
+        };
+    }
     match &what.why {
+        Withheld::Refused { message, .. } if duplicate(what) => match (message.is_empty(), zh) {
+            (true, true) => "五分钟内有过同样的消息。".into(),
+            (true, false) => "The same message came within the last five minutes.".into(),
+            (_, true) => format!("五分钟内有过同一个去重 ID 的消息：{message}。"),
+            (_, false) => {
+                format!(
+                    "A message with the same deduplication ID came within the last five minutes: {message}."
+                )
+            }
+        },
         Withheld::Refused { .. } if kept_out(what) => {
             let sender = sender(&what.from);
             match (service(&what.to), zh) {
@@ -155,6 +227,18 @@ pub fn reason(what: &Undelivered, zh: bool) -> String {
 
 /// Why, in a few words: beside the name in a list.
 pub fn short(what: &Undelivered, zh: bool) -> String {
+    if duplicate(what) {
+        return if zh { "重复消息" } else { "duplicate" }.into();
+    }
+    if let Some(rule) = aside(what) {
+        return match (rule.path.as_str(), zh) {
+            ("State", true) => "规则已停用",
+            ("State", false) => "rule disabled",
+            (_, true) => "总线不同",
+            (_, false) => "another bus",
+        }
+        .into();
+    }
     match (&what.why, zh) {
         (Withheld::Refused { .. }, true) if kept_out(what) => "策略不允许".into(),
         (Withheld::Refused { .. }, false) if kept_out(what) => "not allowed".into(),

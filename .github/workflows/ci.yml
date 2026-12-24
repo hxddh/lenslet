@@ -46,7 +46,7 @@ jobs:
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 -- --ignored --nocapture
       - run: cargo build --release --locked -p lenslet
       - name: The window starts and serves AWS
         run: |
@@ -81,7 +81,7 @@ jobs:
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 -- --ignored --nocapture
       # CI builds the native (Apple silicon) app only; the release adds x86_64.
       - run: cargo build --release --locked -p lenslet
       - run: bash scripts/package-macos.sh 0.0.0-ci dist
