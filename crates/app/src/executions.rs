@@ -47,17 +47,44 @@ pub fn failure(description: &Value, history: Option<&Value>) -> Option<Failure> 
             "States.Failed"
         });
     let state = history.and_then(failed_state);
-    let cause = description["cause"].as_str().filter(|c| !c.is_empty());
+    let cause = description["cause"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .map(thrown);
     let message = match (state, cause) {
         (Some(state), Some(cause)) => Some(format!("{state}: {cause}")),
         (Some(state), None) => Some(state),
-        (None, cause) => cause.map(str::to_string),
+        (None, cause) => cause,
     };
     Some(Failure {
         code: code.to_string(),
         message,
         hint: Some(FAILED_EXECUTION.into()),
     })
+}
+
+/// What a cause says: where it is a function's own error, as Lambda hands it
+/// on in JSON, the error's type and message, and the line of its code.
+fn thrown(cause: &str) -> String {
+    let Ok(error) = serde_json::from_str::<Value>(cause) else {
+        return cause.to_string();
+    };
+    let Some(message) = error["errorMessage"].as_str() else {
+        return cause.to_string();
+    };
+    let mut said = match error["errorType"].as_str() {
+        Some(kind) => format!("{kind}: {message}"),
+        None => message.to_string(),
+    };
+    // (Python's stack is innermost last.)
+    if let Some(at) = error["stackTrace"]
+        .as_array()
+        .and_then(|s| s.last()?.as_str())
+    {
+        said.push('\n');
+        said.push_str(at.trim_end());
+    }
+    said
 }
 
 /// The last state the execution entered: the one it failed in. The history
@@ -179,6 +206,17 @@ pub async fn watch(emulator: Emulator, session: Session) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_a_functions_error_as_the_function_did() {
+        assert_eq!(
+            thrown(
+                r#"{"errorMessage":"'order'","errorType":"KeyError","stackTrace":["  File \"/var/task/app.py\", line 1, in handler\n"]}"#
+            ),
+            "KeyError: 'order'\n  File \"/var/task/app.py\", line 1, in handler"
+        );
+        assert_eq!(thrown("plain words"), "plain words");
+    }
 
     #[test]
     fn says_which_state_an_execution_failed_in() {

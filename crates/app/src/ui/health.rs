@@ -52,7 +52,10 @@ pub fn of(calls: &[Arc<Call>], resources: &[Group], id: &ResourceId) -> Health {
     // that names it.
     let invokes =
         |c: &Call| crate::functions::invoked(c).is_some_and(|(function, _)| function == name);
-    for c in calls.iter().filter(|c| c.touches(id)) {
+    for c in calls
+        .iter()
+        .filter(|c| c.undelivered.is_none() && c.touches(id))
+    {
         health.calls += 1;
         let failed = c.failed() && !c.unsupported;
         if failed {

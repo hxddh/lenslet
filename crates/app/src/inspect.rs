@@ -384,7 +384,13 @@ fn override_json(o: &Override) -> Value {
             target,
             setting,
             value,
-        } => ("fix", format!("{target}: {setting} = {value}")),
+        } => (
+            "fix",
+            match o.lets_in() {
+                Some(who) => format!("{target}: allow {who}"),
+                None => format!("{target}: {setting} = {value}"),
+            },
+        ),
     };
     json!({
         "key": o.key,
@@ -420,6 +426,12 @@ fn call_summary_json(c: &Call) -> Value {
             "action": a.action,
             "resource": a.resource,
         })).collect::<Vec<_>>(),
+        "undelivered": c.undelivered.as_ref().map(|u| json!({
+            "from": u.from,
+            "to": u.to,
+            "refused": matches!(u.why, crate::delivery::Withheld::Refused { .. }),
+            "reason": crate::delivery::reason(u, false),
+        })),
         "function": c.function.as_ref().map(|r| json!({
             "durationMs": r.duration_ms,
             "billedMs": r.billed_ms,
@@ -538,6 +550,20 @@ fn cause_json(diag: &Diagnosis) -> Value {
             "kind": "api_gateway",
             "status": status,
             "summary": format!("API Gateway refused the request ({status}) before your integration: check the route, its method and its authorizer"),
+        }),
+        Cause::Undelivered { what, fix } => json!({
+            "kind": "Undelivered",
+            "summary": crate::delivery::title(what, false),
+            "reason": crate::delivery::reason(what, false),
+            "from": what.from,
+            "to": what.to,
+            "fix": fix.as_ref().map(crate::fixes::Fix::target),
+        }),
+        Cause::Printed { function, lines } => json!({
+            "kind": "Printed",
+            "summary": format!("No call failed. {function} printed this"),
+            "function": function,
+            "lines": lines,
         }),
         Cause::NotEmulated => json!({
             "kind": "not_emulated",
@@ -935,6 +961,9 @@ fn print_diagnosis(v: &Value) {
         "Cause: {}",
         v["cause"]["summary"].as_str().unwrap_or("Call failed")
     );
+    if let Some(reason) = v["cause"]["reason"].as_str() {
+        println!("  {reason}");
+    }
     if let Some(chain) = v["chain"].as_array() {
         println!("Chain:");
         for (i, c) in chain.iter().enumerate() {
@@ -942,6 +971,15 @@ fn print_diagnosis(v: &Value) {
             let target = c["target"].as_str().unwrap_or("");
             let code = c["failure"]["code"].as_str().unwrap_or("");
             let msg = c["failure"]["message"].as_str().unwrap_or("");
+            if c["undelivered"].is_object() {
+                println!(
+                    "{indent}#{} {}.{} {target} [not delivered]",
+                    c["seq"].as_u64().unwrap_or(0),
+                    c["service"].as_str().unwrap_or(""),
+                    c["operation"].as_str().unwrap_or(""),
+                );
+                continue;
+            }
             println!(
                 "{indent}#{} {}.{} {} [{} {}ms]{}",
                 c["seq"].as_u64().unwrap_or(0),
@@ -980,6 +1018,14 @@ fn print_calls(v: &Value) {
         };
         let target = c["target"].as_str().unwrap_or("");
         let err = c["failure"]["code"].as_str().unwrap_or("");
+        if let Some(why) = c["undelivered"]["reason"].as_str() {
+            println!(
+                "{indent}#{:<4} not delivered  {}.{target}  {why}",
+                c["seq"].as_u64().unwrap_or(0),
+                c["service"].as_str().unwrap_or(""),
+            );
+            continue;
+        }
         println!(
             "{indent}#{:<4} {:>3} {:>5}ms  {}.{} {}{}",
             c["seq"].as_u64().unwrap_or(0),

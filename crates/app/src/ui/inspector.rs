@@ -7,8 +7,11 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 
 use super::{
-    CopyAs, Lang, Page, Preview, Ui, calls, engine, lang, run::took, sidebar::service_title,
-    style::*, t, ts,
+    CopyAs, Lang, Page, Preview, Ui, calls, engine, lang,
+    run::{took, zh},
+    sidebar::service_title,
+    style::*,
+    t, ts,
 };
 use crate::session::{Call, Exchange, ResourceId};
 
@@ -73,8 +76,38 @@ fn part(title: String) -> View {
     view().child(section(title).pb(px(7.0)))
 }
 
+/// What was not delivered: why, and between what.
+fn withheld(ui: Ui, call: &Arc<Call>, what: &crate::delivery::Undelivered) -> View {
+    let c = call.as_ref();
+    let line = [service_title(&c.service), ts("not delivered", "未送达")].join(" · ");
+    let mut why = part(ts("Why", "原因")).child(
+        words(crate::delivery::reason(what, zh()))
+            .text_color(ink2())
+            .selectable(true),
+    );
+    if let Some(ways) = ways(ui, call) {
+        why = why.child(view().flex_row().pt(px(10.0)).child(ways));
+    }
+    let end = |title: String, arn: &str| {
+        part(title).child(mono(arn.to_string()).selectable(true).into_element())
+    };
+    view()
+        .child(
+            view()
+                .child(heading(crate::delivery::title(what, zh())).selectable(true))
+                .child(note(line)),
+        )
+        .child(why)
+        .child(end(ts("From", "来自"), &what.from))
+        .child(end(ts("To", "送往"), &what.to))
+        .child(origin(ui, call))
+}
+
 fn about(ui: Ui, call: Arc<Call>) -> View {
     let c = call.as_ref();
+    if let Some(what) = &c.undelivered {
+        return withheld(ui, &call, what);
+    }
     let mut line = vec![service_title(&c.service), took(c.ms)];
     line.push(if c.unsupported {
         ts("not emulated", "未模拟")
@@ -305,6 +338,9 @@ fn hint_said(hint: &str) -> String {
 /// One button for what the failure asks for, where Lenslet can do it.
 fn ways(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
     use lenslet_core::problem::{self, Denial};
+    if call.undelivered.is_some() {
+        return fix(ui, call);
+    }
     let f = call.failure.as_ref()?;
     let message = f.message.as_deref().unwrap_or_default();
     let denial = problem::denial(&f.code, message);
@@ -356,8 +392,12 @@ fn ways(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
             .into_element(),
         );
     }
-    // A fix Lenslet can make: a timeout, memory, a table's billing, a
-    // queue's visibility timeout.
+    fix(ui, call)
+}
+
+/// A fix Lenslet can make: a timeout, memory, a table's billing, a queue's
+/// visibility timeout, who a queue or a function lets in.
+fn fix(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
     use crate::diagnosis::Cause;
     let cause = ui
         .snap
@@ -366,7 +406,8 @@ fn ways(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
         Cause::TimedOut { fix, .. }
         | Cause::OutOfMemory { fix, .. }
         | Cause::Throttled { fix, .. }
-        | Cause::Visibility { fix: Some(fix) } => fix,
+        | Cause::Visibility { fix: Some(fix) }
+        | Cause::Undelivered { fix: Some(fix), .. } => fix,
         _ => return None,
     };
     let region = call.region.clone();
@@ -488,7 +529,13 @@ fn origin(ui: Ui, call: &Arc<Call>) -> View {
             let seq = p.seq;
             view()
                 .flex_row()
-                .child(link(said, move || ui.show_call(seq)))
+                .child(
+                    pressable(move || ui.show_call(seq))
+                        .px(px(4.0))
+                        .mx(px(-4.0))
+                        .flex_shrink(1.0)
+                        .child(note(said).text_color(accent()).flex_shrink(1.0)),
+                )
                 .into_element()
         }
         None if c.internal => note(ts("AWS itself", "AWS 自身"))

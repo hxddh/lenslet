@@ -30,7 +30,7 @@ use crate::{
 /// The sides of what is on the page.
 const EDGE: f32 = 22.0;
 
-fn zh() -> bool {
+pub(super) fn zh() -> bool {
     lang().get() == Lang::Zh
 }
 
@@ -603,6 +603,13 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
         Cause::YourApi { status } => format!("Your own API answered {status}"),
         Cause::ApiGateway { status } if zh => format!("API Gateway 拒绝了请求（{status}）"),
         Cause::ApiGateway { status } => format!("API Gateway refused the request ({status})"),
+        Cause::Undelivered { what, .. } => crate::delivery::title(what, zh),
+        Cause::Printed { function, .. } if zh => {
+            format!("没有调用失败，但 {function} 打印了这些")
+        }
+        Cause::Printed { function, .. } => {
+            format!("No call failed, but {function} printed this")
+        }
         Cause::NotEmulated => ts(
             "AWS Emulator does not serve this operation",
             "AWS Emulator 不支持这个操作",
@@ -658,6 +665,8 @@ fn told(cause: &Cause, message: &str) -> String {
         // The title says all of it; the message is beside.
         Cause::NotAllowed { role: Some(_), .. } => String::new(),
         Cause::KnownGap { title, .. } => title.to_string(),
+        Cause::Undelivered { what, .. } => crate::delivery::reason(what, zh),
+        Cause::Printed { lines, .. } => lines.join("\n"),
         Cause::YourApi { .. } => ts(
             "The function or integration behind the route chose this status.",
             "这个状态码由路由背后的函数或集成决定。",
@@ -707,7 +716,9 @@ fn why(ui: Ui) -> impl IntoElement {
         let last = chain.len().saturating_sub(1);
         for (i, step) in chain.iter().enumerate() {
             let seq = step.seq;
-            let color = move || if i == last { red() } else { ink2() };
+            // (What a function printed is not said to be the failure.)
+            let failed = i == last && !matches!(diagnosis.cause, Cause::Printed { .. });
+            let color = move || if failed { red() } else { ink2() };
             if i > 0 {
                 steps = steps.child(icon_in(Icon::Next, 14.0, ink3));
             }
@@ -822,7 +833,8 @@ fn acts(ui: Ui, diagnosis: &crate::diagnosis::Diagnosis, rerun: bool) -> Option<
         Cause::TimedOut { fix, .. }
         | Cause::OutOfMemory { fix, .. }
         | Cause::Throttled { fix, .. }
-        | Cause::Visibility { fix: Some(fix) } => row().child(fix_with(fix)).into_element(),
+        | Cause::Visibility { fix: Some(fix) }
+        | Cause::Undelivered { fix: Some(fix), .. } => row().child(fix_with(fix)).into_element(),
         Cause::KeptFromRole {
             role: Some(role), ..
         } => row()
@@ -1256,7 +1268,10 @@ fn fixed(o: &Override) -> String {
             target,
             setting,
             value,
-        } => format!("{target}: {setting} = {value}"),
+        } => match o.lets_in() {
+            Some(who) => format!("{target}: {} {who}", t("allowed", "允许")),
+            None => format!("{target}: {setting} = {value}"),
+        },
     }
 }
 

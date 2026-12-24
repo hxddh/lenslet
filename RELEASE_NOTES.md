@@ -1,3 +1,40 @@
+# Lenslet 23.0.0
+
+What did not happen, and why. Until now Lenslet explained the calls that
+failed. The hardest mistakes make none fail: the message is published, the
+test finds the queue empty, and nothing anywhere says why. Now it does.
+
+## What did not arrive
+- **Every delivery kept back is there to see,** in the calls, under the one
+  that sent it: SNS to a queue or a function, EventBridge to a rule's
+  targets, an S3 notification. Lenslet has it, and the reason, from the
+  emulator where it decides it; nothing is guessed.
+- **It says what did not match.** `detail.total must be a number > 100; it is
+  the text "250", not a number.` `The notification takes keys that end with
+  .jpg (case matters); this one is cat.JPG.`
+- **A policy in the way is one click.** A queue that does not let SNS or
+  EventBridge send to it, a function that does not let S3, SNS or EventBridge
+  invoke it: *Allow and Run Again*. It stands through Rewind, and gives way
+  once your code sets it itself.
+- **No false alarms.** Filters are there to keep things out. A command that
+  passed is never marked for one, and one that failed is only told of a
+  filter when nothing at all came of what was sent.
+
+## Failures that had no explanation
+- **A function that caught its own exception:** when the command failed and no
+  call did, the run shows the error the function printed.
+- **A function a queue set off is part of the run,** under the call that sent
+  its message, with its own calls under it. It used to be left out. So are
+  the functions a state machine's execution runs.
+- **A state machine's failure leads to the function that failed in it,** in
+  that function's own words, not a block of JSON.
+
+## Conclusions that were wrong
+- A bucket not allowed to invoke a function was told as a function that is
+  not there.
+- A bucket or table name too short was told as a known gap of the emulator.
+  It is AWS's own rule.
+
 # Lenslet 22.0.0
 
 A new window, and conclusions you can lean on. The whole interface is

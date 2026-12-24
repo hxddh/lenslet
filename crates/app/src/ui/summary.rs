@@ -434,6 +434,12 @@ impl Summary {
             .filter(|c| id.is_none() || c.run == id)
             .collect();
         let diagnosis = crate::diagnosis::diagnose(calls, run.as_ref(), runs, resources);
+        // What did not arrive is no call: only the diagnosis speaks of it.
+        let all = scope.clone();
+        let scope: Vec<&Arc<Call>> = scope
+            .into_iter()
+            .filter(|c| c.undelivered.is_none())
+            .collect();
         let mut changed = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for c in scope
@@ -480,7 +486,7 @@ impl Summary {
             chain: diagnosis
                 .iter()
                 .flat_map(|d| &d.chain)
-                .filter_map(|seq| scope.iter().find(|c| c.seq == *seq))
+                .filter_map(|seq| all.iter().find(|c| c.seq == *seq))
                 .map(|c| Step {
                     seq: c.seq,
                     service: c.service.clone(),

@@ -29,7 +29,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use smithy_server_runtime::observer::{CallObserver, ObservedCall, set_call_observer};
+use smithy_server_runtime::observer::{
+    CallObserver, ObservedCall, Undelivered, Work, set_call_observer,
+};
 
 use crate::{
     resources::Refresher,
@@ -144,11 +146,27 @@ struct Chains {
     /// The latest function invocation on each chain: a function runs after
     /// an asynchronous invocation returned, and its own calls hang under it.
     invoked: HashMap<String, u64>,
+    /// The call that sent each SQS message, by the message's id.
+    messages: HashMap<String, u64>,
+}
+
+impl Chains {
+    /// The call that what happens on the chain `root` now hangs under.
+    fn innermost(&self, root: &str) -> Option<u64> {
+        self.open
+            .get(root)
+            .and_then(|open| open.last().copied())
+            .or_else(|| self.invoked.get(root).copied())
+            .or_else(|| self.started.get(root).copied())
+    }
 }
 
 /// The X-Ray root of a tracing header: `Root=1-...;Parent=...` gives `1-...`.
 pub fn trace_root(headers: &http::HeaderMap) -> Option<String> {
-    let value = headers.get("x-amzn-trace-id")?.to_str().ok()?;
+    root_of(headers.get("x-amzn-trace-id")?.to_str().ok()?)
+}
+
+fn root_of(value: &str) -> Option<String> {
     value
         .split(';')
         .find_map(|part| part.trim().strip_prefix("Root="))
@@ -174,7 +192,7 @@ pub fn chain_started(headers: &http::HeaderMap, id: u64) {
 static OBSERVER: std::sync::OnceLock<Arc<Observer>> = std::sync::OnceLock::new();
 
 impl CallObserver for Observer {
-    fn begin(&self, depth: u8, router: u64, headers: &http::HeaderMap) -> u64 {
+    fn begin(&self, depth: u8, router: u64, headers: &mut http::HeaderMap, body: &[u8]) -> u64 {
         if depth == 0 {
             // Calls from outside are recorded where they arrive.
             return 0;
@@ -189,22 +207,29 @@ impl CallObserver for Observer {
             })
             .ok()
             .flatten();
+        // A poller's invocation is on no task of yours and no chain: the
+        // messages it hands on say who sent them, and it starts a chain for
+        // what the function does.
+        let sender = if on_task.is_none() && trace_root(headers).is_none() {
+            // (Whether to trace it stays the function's to say.)
+            let chain = trace_header(id);
+            let chain = chain.trim_end_matches(";Sampled=0");
+            if let Ok(value) = http::HeaderValue::from_str(chain) {
+                headers.insert("x-amzn-trace-id", value);
+            }
+            self.sender_of(body)
+        } else {
+            None
+        };
         let parent = {
             let mut chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
             let root = trace_root(headers);
-            let on_chain = root.as_ref().and_then(|root| {
-                chains
-                    .open
-                    .get(root)
-                    .and_then(|open| open.last().copied())
-                    .or_else(|| chains.invoked.get(root).copied())
-                    .or_else(|| chains.started.get(root).copied())
-            });
+            let on_chain = root.as_ref().and_then(|root| chains.innermost(root));
             if let Some(root) = root {
                 chains.open.entry(root.clone()).or_default().push(id);
                 chains.chain_of.insert(id, root);
             }
-            on_task.or(on_chain)
+            on_task.or(on_chain).or(sender)
         };
         // Made by the engine being rebuilt, whatever it hangs under.
         let offline = {
@@ -246,17 +271,29 @@ impl CallObserver for Observer {
         self.close(token);
     }
 
+    fn carry(&self, work: Work) -> Work {
+        match STACK.try_with(|stack| stack.borrow().last().copied()) {
+            Ok(Some(id)) => Box::pin(within(id, work)),
+            _ => work,
+        }
+    }
+
     fn end(&self, token: u64, depth: u8, call: &ObservedCall<'_>) {
+        self.note_messages(token, call);
         if depth == 0 || token == 0 {
             return;
         }
         self.forget(token, call.uri.path().ends_with("/invocations"));
-        let Some(open) = self.close(token) else {
+        let Some(mut open) = self.close(token) else {
             return;
         };
         let Some(engine) = open.engine.clone() else {
             return;
         };
+        // The poller took the message before its send had been answered.
+        if open.parent.is_none() {
+            open.parent = self.sender_of(call.body);
+        }
         let body = Bytes::copy_from_slice(call.body);
         let mut recorded = record(
             Sent {
@@ -278,6 +315,11 @@ impl CallObserver for Observer {
         if open.parent.is_none() && !changes_resources(&recorded) {
             return;
         }
+        // Nor is a function without a policy a failure of anyone's: the
+        // service that asked says what it made of it (`undelivered`).
+        if recorded.operation == "GetPolicy" && recorded.status == 404 {
+            return;
+        }
         recorded.id = token;
         recorded.parent = open.parent;
         recorded.internal = true;
@@ -288,9 +330,91 @@ impl CallObserver for Observer {
         }
         engine.session.record(recorded);
     }
+
+    fn undelivered(&self, router: u64, trace: Option<&str>, what: Undelivered) {
+        let engine = self
+            .engines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&router)
+            .cloned();
+        // (An account being rebuilt says nothing.)
+        let Some(engine) = engine else { return };
+        let on_task = STACK
+            .try_with(|stack| stack.borrow().last().copied())
+            .ok()
+            .flatten();
+        let parent = on_task.or_else(|| {
+            let root = root_of(trace?)?;
+            let chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+            chains.innermost(&root)
+        });
+        let Some(parent) = parent else { return };
+        let id = next_id();
+        let call = crate::delivery::call(id, Some(parent), what);
+        // Refused by the destination's own answer: that call says so.
+        if engine.session.failed_inside(parent, &call) {
+            return;
+        }
+        engine.session.link(id, parent);
+        engine.session.record(call);
+    }
+}
+
+/// The values of every `MessageId` in an SQS answer, JSON or XML.
+fn message_ids(body: &str) -> impl Iterator<Item = &str> {
+    body.split("MessageId").skip(1).filter_map(|rest| {
+        let rest = rest.trim_start_matches(['"', ':', ' ', '>']);
+        rest.split(['"', '<']).next().filter(|id| id.len() == 36)
+    })
 }
 
 impl Observer {
+    /// Remember which call sent the messages `call` sent, if it sent any.
+    fn note_messages(&self, token: u64, call: &ObservedCall<'_>) {
+        if !call.response.status().is_success() {
+            return;
+        }
+        let sends = |bytes: &[u8]| bytes.windows(11).any(|w| w == b"SendMessage");
+        let target = call.headers.get("x-amz-target");
+        // (A form begins with its action; an object put in S3 can be large.)
+        let form = &call.body[..call.body.len().min(4096)];
+        if !target.map_or_else(|| sends(form), |t| sends(t.as_bytes())) {
+            return;
+        }
+        // (A call from outside is told by its task.)
+        let sender = match token {
+            0 => STACK
+                .try_with(|stack| stack.borrow().last().copied())
+                .ok()
+                .flatten(),
+            token => Some(token),
+        };
+        let (Some(sender), Ok(answer)) = (sender, std::str::from_utf8(call.response.body())) else {
+            return;
+        };
+        let mut chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+        if chains.messages.len() > 100_000 {
+            chains.messages.clear();
+        }
+        for id in message_ids(answer) {
+            chains.messages.insert(id.to_string(), sender);
+        }
+    }
+
+    /// The call that sent the first message of the batch an SQS poller hands
+    /// a function.
+    fn sender_of(&self, event: &[u8]) -> Option<u64> {
+        let event = std::str::from_utf8(event).ok()?;
+        if !event.contains("\"aws:sqs\"") {
+            return None;
+        }
+        let event: serde_json::Value = serde_json::from_str(event).ok()?;
+        let id = event["Records"][0]["messageId"].as_str()?;
+        let chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+        chains.messages.get(id).copied()
+    }
+
     /// The call `token` ended: the one still to record, if it is.
     fn close(&self, token: u64) -> Option<Open> {
         let open = self
@@ -389,7 +513,7 @@ mod tests {
 
     /// An SQS poller's call to Lambda: made inside nothing, with no tracing.
     fn rootless(observer: &Observer, router: u64) -> u64 {
-        let token = observer.begin(1, router, &http::HeaderMap::new());
+        let token = observer.begin(1, router, &mut http::HeaderMap::new(), b"{}");
         let (method, uri) = (
             http::Method::POST,
             http::Uri::from_static("/2015-03-31/functions/f/invocations"),
@@ -410,6 +534,54 @@ mod tests {
     }
 
     #[test]
+    fn a_pollers_invocation_is_under_the_send_of_its_message() {
+        let session = Session::default();
+        let observer = observing(0x1000, &session);
+        let id = "c1c23036-6013-453f-8322-7c1f50ca1934";
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-amz-target",
+            http::HeaderValue::from_static("AmazonSQS.SendMessage"),
+        );
+        let method = http::Method::POST;
+        let call = |uri: &'static str, body: &'static [u8], answer: String, token: u64| {
+            let response = http::Response::new(Bytes::from(answer));
+            observer.end(
+                token,
+                1,
+                &ObservedCall {
+                    method: &method,
+                    uri: &http::Uri::from_static(uri),
+                    headers: &headers,
+                    body,
+                    response: &response,
+                },
+            );
+        };
+        let send = observer.begin(1, 0x1000, &mut headers.clone(), b"{}");
+        call(
+            "/",
+            b"{}",
+            format!(r#"{{"MD5OfMessageBody":"x","MessageId":"{id}"}}"#),
+            send,
+        );
+        let event =
+            format!(r#"{{"Records":[{{"messageId":"{id}","eventSource":"aws:sqs"}}]}}"#).leak();
+        let mut given = http::HeaderMap::new();
+        let invoke = observer.begin(1, 0x1000, &mut given, event.as_bytes());
+        assert_eq!(
+            observer.open.lock().unwrap()[&invoke].parent,
+            Some(send),
+            "the send of its message"
+        );
+        // What the function does hangs under its invocation.
+        let does = observer.begin(1, 0x1000, &mut given.clone(), b"{}");
+        assert_eq!(observer.open.lock().unwrap()[&does].parent, Some(invoke));
+        let xml = format!("<SendMessageResult><MessageId>{id}</MessageId></SendMessageResult>");
+        assert_eq!(message_ids(&xml).collect::<Vec<_>>(), [id]);
+    }
+
+    #[test]
     fn the_account_in_use_is_recorded_while_another_is_rebuilt() {
         let session = Session::default();
         let (live, building) = (0x1000, 0x2000);
@@ -423,7 +595,7 @@ mod tests {
         assert!(calls[0].internal);
         // The engine being rebuilt does the same: not recorded, and while
         // its call is open it is not settled.
-        let open = observer.begin(1, building, &http::HeaderMap::new());
+        let open = observer.begin(1, building, &mut http::HeaderMap::new(), b"{}");
         assert!(!rebuild.settled(0));
         observer.abort(open, 1);
         rootless(&observer, building);

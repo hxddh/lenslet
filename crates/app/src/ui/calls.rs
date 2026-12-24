@@ -11,6 +11,7 @@ use nsh_core::{
 
 use super::{
     CopyAs, Filter, Order, Page, Ui, engine,
+    run::zh,
     sidebar::service_title,
     style::*,
     t,
@@ -161,6 +162,14 @@ pub fn target(call: &Call) -> String {
 
 /// What a row says after the operation: the failure, else what it acted on.
 fn about(call: &Call) -> String {
+    if let Some(what) = &call.undelivered {
+        return format!(
+            "{} {} · {}",
+            target(call),
+            t("not delivered", "未送达"),
+            crate::delivery::short(what, zh())
+        );
+    }
     match &call.failure {
         _ if call.unsupported => ts("Not emulated", "未模拟"),
         Some(f) if call.failed() => f.code.clone(),
@@ -191,7 +200,8 @@ pub fn row(
     // Said in color only when it is a failure, or not emulated.
     let tint = move |plain: AdaptiveColor| match kind.get() {
         Kind::Failed => red(),
-        Kind::Unsupported => orange(),
+        Kind::Unsupported | Kind::Refused => orange(),
+        Kind::Filtered => ink3(),
         _ => plain,
     };
     let say = move |f: fn(&Call) -> String| {
@@ -290,21 +300,26 @@ pub fn row(
         },
     ))
     .child(
-        note(say(|c| ms_label(c.ms as f64)))
-            .w(px(58.0))
-            .flex_shrink_0()
-            .text_right()
-            .text_color(ink3()),
+        note(say(|c| match c.undelivered {
+            Some(_) => String::new(),
+            None => ms_label(c.ms as f64),
+        }))
+        .w(px(58.0))
+        .flex_shrink_0()
+        .text_right()
+        .text_color(ink3()),
     )
 }
 
 /// The actions on one call.
 pub fn call_menu(ui: Ui, call: &Call) -> Vec<MenuItem> {
+    let called = call.undelivered.is_none();
     let mut items = vec![
         MenuItem::new(t("Copy as AWS CLI", "复制为 AWS CLI"))
             .disabled(crate::copy_as::aws_cli(call).is_none())
             .on_select(move || ui.copy_call_as(CopyAs::Cli)),
         MenuItem::new(t("Copy as curl", "复制为 curl"))
+            .disabled(!called)
             .on_select(move || ui.copy_call_as(CopyAs::Curl)),
         MenuItem::new(t("Copy as boto3", "复制为 boto3"))
             .disabled(crate::copy_as::boto3(call).is_none())

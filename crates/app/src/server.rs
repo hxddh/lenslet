@@ -284,6 +284,13 @@ async fn answer(
                 {
                     session.retire_fixes(&sent);
                     let fixes = session.fixes_for(&target);
+                    // Who a resource lets in counts from its very first
+                    // delivery: at once, before your code hears of it.
+                    let (policies, fixes): (Vec<_>, Vec<_>) =
+                        fixes.into_iter().partition(crate::session::Sent::lets_in);
+                    for fix in policies {
+                        crate::replay::when_ready(&emulator, &fix).await;
+                    }
                     if !fixes.is_empty() {
                         let (emulator, session) = (emulator.clone(), session.clone());
                         tokio::spawn(async move {
@@ -301,9 +308,17 @@ async fn answer(
                     }
                 }
                 if let Some(target) = sent.changed() {
-                    session.code_changed(target, &sent);
+                    session.code_changed(target.clone(), &sent);
                     // What your code sets itself, Lenslet stops setting for it.
                     session.retire_fixes(&sent);
+                    // It set the policy that was there before the fix.
+                    if sent.sets_setting("Policy") {
+                        for fix in session.fixes_for(&target) {
+                            if fix.fix_setting() == Some("Policy") {
+                                crate::replay::when_ready(&emulator, &fix).await;
+                            }
+                        }
+                    }
                 }
                 if !session.keep(sent, generation) && asked < 3 {
                     continue;
@@ -487,6 +502,7 @@ pub fn record(
         request: exchange(&trace.request.headers, content_type, request_text, body),
         response: exchange(&trace.response.headers, response_type, response_text, rbody),
         function: None,
+        undelivered: None,
     }
 }
 

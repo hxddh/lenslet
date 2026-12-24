@@ -1031,6 +1031,7 @@ mod tests {
             },
             response: Exchange::default(),
             function: None,
+            undelivered: None,
         }
     }
 

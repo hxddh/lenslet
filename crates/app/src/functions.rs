@@ -49,6 +49,9 @@ pub struct Report {
     pub max_memory_mb: u64,
     /// The function's timeout when it ran.
     pub timeout_ms: Option<u64>,
+    /// What the function itself printed that speaks of an error, though the
+    /// run succeeded: an exception it caught, and carried on.
+    pub grumbles: Vec<String>,
 }
 
 impl Report {
@@ -254,6 +257,39 @@ pub fn read(events: &[Event], request_id: &str) -> Option<Run> {
     Some(run)
 }
 
+/// The lines of a run that speak of an error, with what follows them (a
+/// traceback is many lines): the first few.
+fn grumbles(lines: &[String]) -> Vec<String> {
+    const MOST: usize = 8;
+    let own = |line: &&String| {
+        let platform = ["START ", "END ", "REPORT ", "INIT_START ", "XRAY "];
+        !platform.iter().any(|p| line.starts_with(p)) && !line.contains("\"platform.")
+    };
+    let speaks = |line: &str| {
+        let line = line.to_lowercase();
+        [
+            "error",
+            "exception",
+            "traceback",
+            "failed",
+            "failure",
+            "fatal",
+        ]
+        .iter()
+        .any(|w| line.contains(w))
+    };
+    let own: Vec<&String> = lines.iter().filter(own).collect();
+    let Some(first) = own.iter().position(|l| speaks(l)) else {
+        return Vec::new();
+    };
+    own[first..]
+        .iter()
+        .flat_map(|l| l.lines())
+        .take(MOST)
+        .map(|l| l.chars().take(400).collect())
+        .collect()
+}
+
 fn is_other_start(event: &str, request_id: &str) -> bool {
     (event.starts_with("START RequestId:") && !event.contains(request_id))
         || (event.contains("\"platform.start\"") && !event.contains(request_id))
@@ -299,6 +335,7 @@ fn spent(event: &str) -> Option<Report> {
             memory_mb: m["memorySizeMB"].as_u64().unwrap_or(0),
             max_memory_mb: m["maxMemoryUsedMB"].as_u64().unwrap_or(0),
             timeout_ms: None,
+            grumbles: Vec::new(),
         });
     }
     let field = |name: &str| {
@@ -314,6 +351,7 @@ fn spent(event: &str) -> Option<Report> {
         memory_mb: field("Memory Size:").unwrap_or(0.0) as u64,
         max_memory_mb: field("Max Memory Used:").unwrap_or(0.0) as u64,
         timeout_ms: None,
+        grumbles: Vec::new(),
     })
 }
 
@@ -443,7 +481,12 @@ pub async fn watch(emulator: Emulator, session: Session) {
             };
             runs.retain(|p| match read(&events, &p.request_id) {
                 Some(run) if run.ended => {
-                    let run = with_timeout(run, timeout_ms);
+                    let mut run = with_timeout(run, timeout_ms);
+                    if run.failure.is_none()
+                        && let Some(report) = &mut run.report
+                    {
+                        report.grumbles = grumbles(&run.lines);
+                    }
                     session.ran(p.seq, run.report.unwrap_or_default(), run.failure);
                     false
                 }
@@ -466,6 +509,21 @@ mod tests {
                 message: l.to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn hears_what_a_run_that_succeeded_grumbled() {
+        let lines = |all: &[&str]| all.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            grumbles(&lines(&[
+                "START RequestId: failed-1 Version: $LATEST",
+                "got 1 record",
+                "error Expecting value",
+                "REPORT RequestId: failed-1\tDuration: 1.00 ms",
+            ])),
+            ["error Expecting value"]
+        );
+        assert!(grumbles(&lines(&["END RequestId: error", "done"])).is_empty());
     }
 
     #[test]
