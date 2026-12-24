@@ -14,6 +14,7 @@ pub mod functions;
 pub mod gaps;
 pub mod inspect;
 pub mod observe;
+pub mod printed;
 pub mod project;
 pub mod replay;
 pub mod resource_id;

@@ -461,7 +461,11 @@ pub fn record(
     } else {
         problem::from_response
     };
-    trace.problem = read(status, &trace.response.headers, Some(&response_text.shown));
+    trace.problem =
+        read(status, &trace.response.headers, Some(&response_text.shown)).or_else(|| {
+            (status < 400)
+                .then(|| problem::partly_failed(&trace.service, &operation, &response_text.shown))?
+        });
     let target = lenslet_core::target::summary(&trace);
     let failure = trace.problem.as_ref().map(|p| Failure {
         code: p.code.clone(),

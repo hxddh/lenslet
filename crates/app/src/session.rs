@@ -287,15 +287,17 @@ pub struct Run {
     pub cut: bool,
     /// The dead-letter queues and the messages each held as it started.
     pub dead_letters: Vec<(ResourceId, u64)>,
-    /// The access keys other than the terminal's that signed calls while it
-    /// ran, and how many calls each did: a command whose code sets keys of
-    /// its own makes calls that are not counted as its.
+    /// The access keys that signed calls while it ran and were in use outside
+    /// it as well, and how many calls each did: whose they are cannot be
+    /// told, so they are not counted as its.
     pub own_keys: Vec<(String, usize)>,
+    /// The end of what it printed, as plain text: the errors its code did
+    /// not handle are there, by name. Kept in memory only.
+    pub printed: Arc<str>,
 }
 
 impl Run {
-    /// How many calls came in while it ran that were signed with keys other
-    /// than the terminal's.
+    /// How many calls came in while it ran that may be another program's.
     pub fn own_key_calls(&self) -> usize {
         self.own_keys.iter().map(|(_, n)| n).sum()
     }
@@ -515,6 +517,7 @@ impl Sent {
                 "s3.amazonaws.com",
                 "sns.amazonaws.com",
                 "events.amazonaws.com",
+                "apigateway.amazonaws.com",
             ]
             .into_iter()
             .find(|p| self.sets_setting(p)),
@@ -781,6 +784,55 @@ pub fn standing_grants(log: &[Sent]) -> Vec<&Sent> {
     standing.into_iter().map(|(_, sent)| sent).collect()
 }
 
+/// Whether an object in `value` has all of `keys`.
+fn has(value: &serde_json::Value, keys: &serde_json::Value, depth: usize) -> bool {
+    use serde_json::Value;
+    let holds = |o: &serde_json::Map<String, Value>| {
+        keys.as_object()
+            .is_some_and(|k| !k.is_empty() && k.iter().all(|(name, v)| o.get(name) == Some(v)))
+    };
+    match value {
+        _ if depth > 16 => false,
+        Value::Object(o) => holds(o) || o.values().any(|v| has(v, keys, depth + 1)),
+        Value::Array(all) => all.iter().any(|v| has(v, keys, depth + 1)),
+        _ => false,
+    }
+}
+
+/// What a terminal shows of `bytes`: without the escape sequences that color
+/// it, each run of blanks one space.
+fn plain(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // `ESC [ … letter`
+                Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+                // `ESC ] … BEL`, or `ESC \`.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' => {}
+            ' ' | '\t' => {
+                if !out.ends_with([' ', '\n']) {
+                    out.push(' ');
+                }
+            }
+            c if c == '\n' || !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Whether a call's answer hands out credentials: STS's (`AssumeRole`,
 /// `GetSessionToken`, …) and a new IAM user's access key. Only these name
 /// keys the terminal's programs then sign with; an `AccessKeyId` anywhere
@@ -911,6 +963,15 @@ struct Inner {
     /// The access keys the terminal's programs sign with: its own, and the
     /// ones AWS handed them (an assumed role's).
     terminal_keys: std::collections::HashSet<String>,
+    /// The keys the code of the command running now sets itself (`test`): no
+    /// other program was using them when it began to.
+    run_keys: std::collections::HashSet<String>,
+    /// When each other key last signed a call that was no command's.
+    elsewhere: std::collections::HashMap<String, u64>,
+    /// The end of what the command running now printed, as it came.
+    output: Vec<u8>,
+    /// More was printed than its run was told.
+    unread: bool,
     /// The run of each call from outside still being served, decided as it
     /// arrived: the calls AWS makes inside it end, and are recorded, first.
     arriving: std::collections::HashMap<u64, Option<u64>>,
@@ -1048,8 +1109,49 @@ impl Inner {
     /// client that does not say.
     fn terminal(&self, key: Option<&str>, client: Option<&str>) -> bool {
         match key {
-            Some(key) => key == TERMINAL_KEY || self.terminal_keys.contains(key),
+            Some(key) => {
+                key == TERMINAL_KEY
+                    || self.terminal_keys.contains(key)
+                    || (self.current.is_some() && self.run_keys.contains(key))
+            }
             None => client.is_some_and(|client| !client.starts_with("Mozilla")),
+        }
+    }
+
+    /// A call signed with `key` arrives. A command whose code sets a key of
+    /// its own (tests that sign as `test`) makes its calls with it: a key
+    /// first seen while a command runs is that command's. One that signed
+    /// calls outside any command a moment ago is some other program's.
+    fn meet(&mut self, key: &str) {
+        /// How long a program may be quiet and still be thought to be there.
+        const THERE_MS: u64 = 60_000;
+        if key == TERMINAL_KEY || self.terminal_keys.contains(key) || self.run_keys.contains(key) {
+            return;
+        }
+        let now = now_ms();
+        let there = self
+            .elsewhere
+            .get(key)
+            .is_some_and(|&at| now.saturating_sub(at) < THERE_MS);
+        if self.current.is_some() && !there {
+            self.run_keys.insert(key.to_string());
+        } else {
+            if self.elsewhere.len() > 10_000 {
+                self.elsewhere.clear();
+            }
+            self.elsewhere.insert(key.to_string(), now);
+        }
+    }
+
+    /// Tell the run of the command running now what it printed.
+    fn read_output(&mut self) {
+        if !std::mem::take(&mut self.unread) {
+            return;
+        }
+        let text = plain(&self.output);
+        let current = self.current;
+        if let Some(run) = self.runs.iter_mut().find(|r| Some(r.id) == current) {
+            run.printed = text.into();
         }
     }
 
@@ -1268,11 +1370,14 @@ impl Session {
     /// when the terminal sent it.
     pub fn arrive(&self, id: u64, key: Option<&str>, client: Option<&str>) {
         let mut inner = self.lock();
+        if let Some(key) = key {
+            inner.meet(key);
+        }
         let run = if inner.terminal(key, client) {
             inner.current
         } else {
-            // Signed by someone else while a command runs: maybe its own
-            // code, with keys of its own.
+            // Signed with a key another program is using: maybe the command's
+            // own code all the same.
             if let (Some(key), Some(current)) = (key, inner.current)
                 && let Some(run) = inner.runs.iter_mut().find(|r| r.id == current)
             {
@@ -1297,6 +1402,55 @@ impl Session {
                 && c.undelivered.is_none()
                 && (&c.service, &c.operation, &c.target)
                     == (&call.service, &call.operation, &call.target)
+        })
+    }
+
+    /// The latest call `is` it, of those recorded lately.
+    fn latest(&self, is: impl Fn(&Call) -> bool) -> Option<u64> {
+        // It is most often one of the last: the others are not even copied.
+        [200, 5_000].into_iter().find_map(|most| {
+            let lately = {
+                let inner = self.lock();
+                inner.calls[inner.calls.len().saturating_sub(most)..].to_vec()
+            };
+            lately.iter().rfind(|c| c.id != 0 && is(c)).map(|c| c.id)
+        })
+    }
+
+    /// The call that made the change a DynamoDB stream's record tells of: the
+    /// latest to write the item with these keys to the table.
+    pub fn wrote(&self, table: &str, keys: &serde_json::Value) -> Option<u64> {
+        // The keys' values, to pass over what does not even mention them.
+        let values: Vec<&str> = keys
+            .as_object()?
+            .values()
+            .filter_map(|v| v.as_object()?.values().next()?.as_str())
+            .filter(|v| v.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .collect();
+        self.latest(|c| {
+            let body = &c.request.body;
+            c.service == "dynamodb"
+                && c.status < 400
+                && matches!(
+                    c.operation.as_str(),
+                    "PutItem"
+                        | "UpdateItem"
+                        | "DeleteItem"
+                        | "BatchWriteItem"
+                        | "TransactWriteItems"
+                )
+                && body.contains(table)
+                && values.iter().all(|v| body.contains(v))
+                && serde_json::from_str(body).is_ok_and(|body| has(&body, keys, 0))
+        })
+    }
+
+    /// The call a Kinesis record was put with, by its sequence number.
+    pub fn put_record(&self, sequence_number: &str) -> Option<u64> {
+        self.latest(|c| {
+            c.service == "kinesis"
+                && c.operation.starts_with("PutRecord")
+                && c.response.body.contains(sequence_number)
         })
     }
 
@@ -1335,10 +1489,13 @@ impl Session {
         }
         inner.arriving.remove(&call.id);
         inner.callers.remove(&call.id);
-        // Keys AWS hands the terminal's programs are the terminal's too.
-        if call.key.is_some() && terminal && call.status < 400 && vends_keys(&call) {
+        // Keys AWS hands the terminal's programs are the terminal's too, and
+        // the ones it hands another program are that program's.
+        if call.key.is_some() && call.status < 400 && vends_keys(&call) {
             for key in vended_keys(&call.response.body) {
-                if inner.terminal_keys.len() < 10_000 {
+                if !terminal {
+                    inner.elsewhere.insert(key, now_ms());
+                } else if inner.terminal_keys.len() < 10_000 {
                     inner.terminal_keys.insert(key);
                 }
             }
@@ -1363,9 +1520,28 @@ impl Session {
         inner.version += 1;
     }
 
+    /// The command running now printed `text`.
+    pub fn printed(&self, text: &[u8]) {
+        /// As much as is kept: an error is at the end, after its traceback.
+        const MOST: usize = 64 * 1024;
+        let mut inner = self.lock();
+        if inner.current.is_none() {
+            return;
+        }
+        inner.output.extend_from_slice(text);
+        if inner.output.len() > 2 * MOST {
+            let gone = inner.output.len() - MOST;
+            inner.output.drain(..gone);
+        }
+        inner.unread = true;
+    }
+
     /// A command starts in the terminal.
     pub fn start_run(&self, command: String) -> u64 {
         let mut inner = self.lock();
+        inner.read_output();
+        inner.output.clear();
+        inner.run_keys.clear();
         // A run the shell never said the end of is over now.
         if let Some(open) = inner.current.take()
             && let Some(run) = inner.runs.iter_mut().find(|r| r.id == open)
@@ -1396,6 +1572,7 @@ impl Session {
             cut: false,
             dead_letters,
             own_keys: Vec::new(),
+            printed: "".into(),
         });
         inner.current = Some(id);
         inner.version += 1;
@@ -1405,6 +1582,9 @@ impl Session {
     /// The command running now ended with `exit`.
     pub fn end_run(&self, exit: i32) {
         let mut inner = self.lock();
+        inner.read_output();
+        inner.output.clear();
+        inner.run_keys.clear();
         let Some(id) = inner.current.take() else {
             return;
         };
@@ -1822,10 +2002,11 @@ impl Session {
 
     /// The session, when it changed since `version`.
     pub fn snapshot_since(&self, version: Option<u64>) -> Option<Snapshot> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if version == Some(inner.version) {
             return None;
         }
+        inner.read_output();
         Some(Snapshot {
             version: inner.version,
             calls: inner.calls.clone(),
@@ -2405,6 +2586,77 @@ mod tests {
         let run = session.run(run).unwrap();
         assert_eq!(run.own_keys, vec![("AKIAOWN".to_string(), 2)]);
         assert_eq!(run.own_key_calls(), 2);
+    }
+
+    #[test]
+    fn a_key_first_seen_in_a_run_is_that_runs() {
+        let session = Session::default();
+        let arrive = |id| {
+            session.arrive(id, Some("test"), Some("boto3 1.35.0"));
+            session.lock().arriving[&id]
+        };
+        let first = session.start_run("pytest".into());
+        assert_eq!(arrive(1), Some(first));
+        session.end_run(1);
+        // Between commands it is nobody's, so in the next one it is not told.
+        assert_eq!(arrive(2), None);
+        let second = session.start_run("pytest".into());
+        assert_eq!(arrive(3), None);
+        assert_eq!(session.run(second).unwrap().own_key_calls(), 1);
+    }
+
+    #[test]
+    fn keeps_the_end_of_what_a_run_printed() {
+        let session = Session::default();
+        session.printed(b"a prompt");
+        let id = session.start_run("make".into());
+        session.printed(b"\x1b[31mred\x1b[0m  and\tplain\r\n");
+        session.printed(b"\x1b]0;title\x07done\r\n");
+        session.record(call("s3", None));
+        assert_eq!(
+            &*session.snapshot().runs[0].printed,
+            "red and plain\ndone\n"
+        );
+        session.printed("é".repeat(200_000).as_bytes());
+        session.printed(b"\nthe error");
+        session.end_run(1);
+        let printed = session.run(id).unwrap().printed;
+        assert!(printed.ends_with("the error") && printed.len() < 140_000);
+        session.printed(b"a prompt");
+        session.start_run("true".into());
+        session.end_run(0);
+        assert_eq!(&*session.snapshot().runs[1].printed, "");
+    }
+
+    #[test]
+    fn finds_the_write_a_streams_record_tells_of() {
+        let session = Session::default();
+        let write = |id, operation: &str, body: &str| {
+            let mut c = call("dynamodb", None);
+            (c.id, c.operation, c.status) = (id, operation.into(), 200);
+            c.request.body = body.into();
+            session.record(c);
+        };
+        write(
+            1,
+            "PutItem",
+            r#"{"TableName":"orders","Item":{"id":{"S":"1"},"n":{"N":"2"}}}"#,
+        );
+        write(
+            2,
+            "BatchWriteItem",
+            r#"{"RequestItems":{"orders":[{"PutRequest":{"Item":{"id":{"S":"2"}}}}]}}"#,
+        );
+        write(
+            3,
+            "GetItem",
+            r#"{"TableName":"orders","Key":{"id":{"S":"1"}}}"#,
+        );
+        let of = |table, id| session.wrote(table, &serde_json::json!({ "id": { "S": id } }));
+        assert_eq!(of("orders", "1"), Some(1));
+        assert_eq!(of("orders", "2"), Some(2));
+        assert_eq!(of("orders", "3"), None);
+        assert_eq!(of("carts", "1"), None);
     }
 
     #[test]

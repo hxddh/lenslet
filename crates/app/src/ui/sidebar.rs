@@ -167,7 +167,8 @@ fn runs(ui: Ui) -> impl IntoElement {
             let failed = computed(move || failed_of(id));
             let state = computed(move || match run.get().exit {
                 None => State::Running,
-                Some(0) if failed.get() == 0 => State::Passed,
+                // (Interrupted is no failure.)
+                Some(0 | 130) => State::Passed,
                 _ => State::Failed,
             });
             let facts = move || {

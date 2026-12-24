@@ -1,3 +1,49 @@
+# Lenslet 24.0.0
+
+The right reason. Code handles failures all the time: it looks for a bucket
+and makes it when there is none, takes a lock that is taken, tests that an
+error comes. Lenslet used to blame the first call that failed, handled or
+not. Now it blames the one the command ended with, or says it does not know.
+
+## Which failure it was
+- **It reads the error your command ended with.** Every SDK names the call in
+  it, in the operation or the request's id. The call named is the one the
+  card explains, however many failed and were handled before. What a command
+  prints is kept in memory while Lenslet runs, and never written to disk.
+- **A command that succeeded shows no failure.** No red, no card; the calls
+  that failed on the way are in the list, as calls that failed. One stopped
+  with Ctrl+C is *Interrupted*, not failed.
+- **Your own bug is your own.** When the command ended with a `KeyError` of
+  its own, no call is blamed for it.
+- **When it cannot tell, it says so:** *The last call that failed is …*, and
+  no more than that.
+- **The same inside a function.** What it caught and went on from is not why
+  it failed.
+
+## Runs that lost their calls
+- **Code that sets keys of its own** (`test`/`test` in a test's client, a
+  profile) is part of the run. Only a key some other program was just using
+  is left out, and the run says so.
+- **Functions a DynamoDB or Kinesis stream sets off** hang under the write
+  that did it, as a queue's do.
+- **What a state machine's functions call** is under them again, so a missing
+  permission there has its *Allow and Run Again*.
+
+## API Gateway
+- A route's function that does not let API Gateway in was told as an answer
+  of your own API. It is now said as it is, and allowing it is one click.
+- So is a request no route matches.
+
+## What failed in silence
+- **An answer of 200 with failures in it:** entries of `PutEvents`,
+  `SendMessageBatch`, `PublishBatch`, `PutRecords`, `DeleteObjects` that were
+  not taken, and why.
+- **A trigger's filter** that kept a queue's message or a stream's record from
+  the function, with the condition that was not met.
+- **An event put on another bus** than its rule is on, and a rule that is
+  disabled.
+- **A message a FIFO queue took for a duplicate,** and by which ID.
+
 # Lenslet 23.0.0
 
 What did not happen, and why. Until now Lenslet explained the calls that

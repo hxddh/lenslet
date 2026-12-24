@@ -86,6 +86,50 @@ pub fn function_error(headers: &[HeaderTrace], body: &str) -> Option<Problem> {
     })
 }
 
+/// The problem in an answer that says 200 though some of what it was given
+/// failed: a batch, each entry of which is answered for on its own.
+pub fn partly_failed(service: &str, operation: &str, body: &str) -> Option<Problem> {
+    let entries = match (service, operation) {
+        ("events", "PutEvents") => "Entries",
+        ("kinesis", "PutRecords") => "Records",
+        ("firehose", "PutRecordBatch") => "RequestResponses",
+        ("sqs", "SendMessageBatch" | "DeleteMessageBatch" | "ChangeMessageVisibilityBatch")
+        | ("sns", "PublishBatch") => "Failed",
+        ("s3", "DeleteObjects") => "Error",
+        _ => return None,
+    };
+    let mut failed: Vec<(String, Option<String>)> = Vec::new();
+    if let Ok(answer) = serde_json::from_str::<serde_json::Value>(body) {
+        for entry in answer[entries].as_array().into_iter().flatten() {
+            let text = |names: [&str; 2]| names.iter().find_map(|n| entry[*n].as_str());
+            if let Some(code) = text(["ErrorCode", "Code"]) {
+                let message = text(["ErrorMessage", "Message"]).map(str::to_string);
+                failed.push((code.to_string(), message));
+            }
+        }
+    } else {
+        // `<Failed><member>…`, `<BatchResultErrorEntry>…`, `<Error>…`: each
+        // entry that failed has a code.
+        let within = |text: &str, tag: &str| {
+            let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+            Some(rest.split_once(&format!("</{tag}>"))?.0.to_string())
+        };
+        for entry in body.split("<Code>").skip(1) {
+            let code = entry.split('<').next().unwrap_or_default().to_string();
+            failed.push((code, within(entry, "Message")));
+        }
+    }
+    let (code, message) = failed.first().cloned()?;
+    Some(Problem {
+        code,
+        message,
+        hint: Some(format!(
+            "The answer was 200, but {} of the entries sent failed: the code has to look for that itself.",
+            failed.len()
+        )),
+    })
+}
+
 /// The problem of a call to your own deployed API (`execute-api`): the
 /// status is the API's answer, so no hint may read it as AWS's. API Gateway
 /// names its own refusals in `x-amzn-ErrorType`; what the integration
@@ -95,6 +139,8 @@ pub fn api_response(status: u16, headers: &[HeaderTrace], body: Option<&str>) ->
     problem.hint = Some(
         if gateway_answered(headers) {
             "API Gateway refused this itself, before your integration: the route, its method or its authorizer."
+        } else if status == 404 && problem.message.as_deref() == Some("Not Found") {
+            "An HTTP API answers this when no route matches the request."
         } else {
             "Your own API answered this: the function or integration behind the route chose the status."
         }
@@ -574,6 +620,66 @@ mod tests {
         ] {
             let hint = hint(code, status).unwrap_or_default();
             assert!(hint.contains(needle), "{code}: {hint}");
+        }
+    }
+
+    #[test]
+    fn a_batch_answered_200_may_have_failed_in_part() {
+        let code = |service, operation, body| {
+            partly_failed(service, operation, body).map(|p| (p.code, p.message))
+        };
+        let said = |code: &str, message: &str| Some((code.to_string(), Some(message.to_string())));
+        assert_eq!(
+            code(
+                "events",
+                "PutEvents",
+                r#"{"FailedEntryCount":1,"Entries":[{"EventId":"1"},{"ErrorCode":"MalformedDetail","ErrorMessage":"no"}]}"#
+            ),
+            said("MalformedDetail", "no")
+        );
+        assert_eq!(
+            code(
+                "sqs",
+                "SendMessageBatch",
+                r#"{"Successful":[],"Failed":[{"Id":"1","SenderFault":true,"Code":"X","Message":"long"}]}"#
+            ),
+            said("X", "long")
+        );
+        assert_eq!(
+            code(
+                "s3",
+                "DeleteObjects",
+                "<DeleteResult><Deleted><Key>a</Key></Deleted><Error><Key>b</Key><Code>AccessDenied</Code><Message>no</Message></Error></DeleteResult>"
+            ),
+            said("AccessDenied", "no")
+        );
+        assert_eq!(
+            code(
+                "sns",
+                "PublishBatch",
+                "<r><Failed><member><Id>1</Id><Code>E</Code></member></Failed></r>"
+            ),
+            Some(("E".into(), None))
+        );
+        for (service, operation, body) in [
+            (
+                "events",
+                "PutEvents",
+                r#"{"FailedEntryCount":0,"Entries":[{"EventId":"1"}]}"#,
+            ),
+            (
+                "sns",
+                "PublishBatch",
+                "<r><Failed/><Successful><member/></Successful></r>",
+            ),
+            (
+                "s3",
+                "DeleteObjects",
+                "<DeleteResult><Deleted><Key>a</Key></Deleted></DeleteResult>",
+            ),
+            ("s3", "GetObject", "<Code>x</Code>"),
+        ] {
+            assert_eq!(code(service, operation, body), None, "{service} {body}");
         }
     }
 

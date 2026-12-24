@@ -519,6 +519,7 @@ mod tests {
             cut: false,
             dead_letters: Vec::new(),
             own_keys: Vec::new(),
+            printed: "".into(),
         }
     }
 

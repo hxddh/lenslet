@@ -321,4 +321,5 @@ def its_own_policy_again():
     got(q)
 
 
-globals()[sys.argv[1]]()
+if __name__ == "__main__":
+    globals()[sys.argv[1]]()
