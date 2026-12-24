@@ -11,6 +11,7 @@ use std::{collections::HashMap, sync::Arc};
 use lenslet_core::{access::Access, problem::Denial};
 
 use crate::{
+    delivery::{self, Undelivered, Withheld},
     fixes::Fix,
     session::{Call, Group, ResourceId, Run},
 };
@@ -69,6 +70,15 @@ pub enum Cause {
     /// API Gateway refused the request before your integration saw it: no
     /// such route, or its authorizer said no.
     ApiGateway { status: u16 },
+    /// A message, an event or a notification AWS did not pass on, and the fix
+    /// where one lets it through. No call failed of it.
+    Undelivered { what: Undelivered, fix: Option<Fix> },
+    /// No call failed, nor was anything kept back: what the run's function
+    /// printed of an error it went on from. What it means is not said.
+    Printed {
+        function: String,
+        lines: Vec<String>,
+    },
     /// AWS Emulator does not serve this.
     NotEmulated,
     /// AWS Emulator is known to differ from AWS here, with this very error.
@@ -94,7 +104,9 @@ pub struct Missing {
 }
 
 /// Why the calls of `run` (or every call) failed: the first failure the run
-/// made, followed down what it caused. `None` when nothing failed.
+/// made, followed down what it caused. A command that failed with no call
+/// failing: what AWS kept from arriving, else what its functions printed of
+/// an error. `None` when there is nothing to say.
 pub fn diagnose(
     calls: &[Arc<Call>],
     run: Option<&Run>,
@@ -106,7 +118,26 @@ pub fn diagnose(
         .iter()
         .filter(|c| id.is_none() || c.run == id)
         .collect();
-    let chain = chain(&scope)?;
+    // (Interrupted, or never said to have ended: not a failure to explain.)
+    let failed = run.is_some_and(|r| r.exit.is_some_and(|e| !matches!(e, 0 | -1 | 130)));
+    let chain = match chain(&scope) {
+        Some(mut chain) => {
+            // A call refused for what its own check found: that is why.
+            let root = scope.iter().find(|c| Some(&c.seq) == chain.last())?;
+            if let Some(refused) = scope
+                .iter()
+                .find(|c| root.id != 0 && c.parent == Some(root.id) && refused(c))
+            {
+                chain.push(refused.seq);
+            }
+            chain
+        }
+        None if failed => {
+            let call = withheld(&scope).or_else(|| grumbling(&scope))?;
+            above(call, &scope)
+        }
+        None => return None,
+    };
     let root = *chain.last()?;
     let call = scope.iter().find(|c| c.seq == root)?;
     Some(Diagnosis {
@@ -165,6 +196,128 @@ fn chain(scope: &[&Arc<Call>]) -> Option<Vec<usize>> {
     Some(chain)
 }
 
+/// A delivery the destination refused.
+fn refused(c: &Call) -> bool {
+    c.undelivered
+        .as_ref()
+        .is_some_and(|u| matches!(u.why, Withheld::Refused { .. }))
+}
+
+/// The delivery that did not arrive which best accounts for a command that
+/// found something missing: one refused, else one filtered out. Filters are
+/// there to keep things out, so one counts only where nothing at all came of
+/// what was sent; and neither counts where another like it did arrive.
+fn withheld<'a>(scope: &[&'a Arc<Call>]) -> Option<&'a Arc<Call>> {
+    let by_id: HashMap<u64, &Arc<Call>> = scope.iter().map(|c| (c.id, *c)).collect();
+    // What was sent, and to what: `Publish` to the topic `orders`.
+    let source = |c: &Call| {
+        let parent = by_id.get(&c.parent?)?;
+        Some((parent.operation.clone(), name_of(parent)))
+    };
+    let mut arrived = std::collections::HashSet::new();
+    let mut fruitful = std::collections::HashSet::new();
+    for c in scope
+        .iter()
+        .filter(|c| c.internal && c.undelivered.is_none() && !c.failed())
+        .filter(|c| {
+            matches!(
+                c.operation.as_str(),
+                "SendMessage" | "Invoke" | "Publish" | "StartExecution" | "PutRecord"
+            )
+        })
+    {
+        arrived.insert((source(c), c.operation.as_str(), name_of(c)));
+        fruitful.insert(c.parent);
+    }
+    let candidates = || {
+        scope.iter().copied().filter(|c| {
+            c.undelivered.is_some()
+                && !arrived.contains(&(source(c), c.operation.as_str(), name_of(c)))
+        })
+    };
+    candidates()
+        .find(|c| refused(c))
+        .or_else(|| candidates().find(|c| !fruitful.contains(&c.parent)))
+}
+
+/// The last run of a function that printed something of an error and went on.
+fn grumbling<'a>(scope: &[&'a Arc<Call>]) -> Option<&'a Arc<Call>> {
+    scope
+        .iter()
+        .copied()
+        .filter(|c| c.function.as_ref().is_some_and(|f| !f.grumbles.is_empty()))
+        .last()
+}
+
+/// `call` under the calls it happened inside, from the run's own down.
+fn above(call: &Call, scope: &[&Arc<Call>]) -> Vec<usize> {
+    let mut chain = vec![call.seq];
+    let mut at = call.parent;
+    while let Some(parent) = at.and_then(|id| scope.iter().find(|c| c.id == id && id != 0)) {
+        if chain.contains(&parent.seq) || chain.len() > 32 {
+            break;
+        }
+        chain.push(parent.seq);
+        at = parent.parent;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Why `what` did not arrive, and what lets the next one through.
+fn undelivered(what: &Undelivered, calls: &[Arc<Call>], resources: &[Group]) -> Cause {
+    let service = delivery::service(&what.to);
+    let name = delivery::name(&what.to).to_string();
+    let to = ResourceId::new(service, delivery::region(&what.to), name.clone());
+    let there = resources
+        .iter()
+        .any(|g| g.service == service && g.items.iter().any(|r| r.key(g.service) == to))
+        || calls
+            .iter()
+            .any(|c| whole(c, "Create") && !c.failed() && c.touches(&to));
+    let principal = delivery::principal(&what.from);
+    let fix = match service {
+        _ if !delivery::kept_out(what) || !there => None,
+        "sqs" => Some(Fix::QueuePolicy {
+            queue: name,
+            principal,
+            source: what.from.clone(),
+        }),
+        "lambda" => Some(Fix::Invoke {
+            function: name,
+            principal,
+        }),
+        _ => None,
+    };
+    Cause::Undelivered {
+        what: what.clone(),
+        fix,
+    }
+}
+
+/// Whether an error is about what was given itself (a name too short, a value
+/// out of its range): AWS says the same, whatever the emulator is known to
+/// get wrong with that error's code.
+fn about_the_input(code: &str, message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    code == "InvalidBucketName"
+        || [
+            "length greater than",
+            "length less than",
+            "member must",
+            "at least",
+            "at most",
+            "characters long",
+            "must be between",
+            "must be greater than",
+            "must be less than",
+            "regular expression",
+            "is not valid",
+        ]
+        .iter()
+        .any(|said| message.contains(said))
+}
+
 /// The errors that say what a call named is not there.
 const MISSING: &[&str] = &[
     "NoSuchBucket",
@@ -187,6 +340,20 @@ const MISSING: &[&str] = &[
 pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) -> Cause {
     if call.unsupported {
         return Cause::NotEmulated;
+    }
+    if let Some(what) = &call.undelivered {
+        return undelivered(what, calls, resources);
+    }
+    if let (false, Some(run), Some((function, _))) = (
+        call.failed(),
+        &call.function,
+        crate::functions::invoked(call),
+    ) && !run.grumbles.is_empty()
+    {
+        return Cause::Printed {
+            function,
+            lines: run.grumbles.clone(),
+        };
     }
     let Some(failure) = call.failure.as_ref() else {
         return Cause::Other;
@@ -251,6 +418,7 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
     }
     if let Some(known) = crate::gaps::known(&call.service, &call.operation, Some(code))
         && known.exact
+        && !about_the_input(code, message)
     {
         return Cause::KnownGap {
             title: known.title,

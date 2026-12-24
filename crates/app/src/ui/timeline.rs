@@ -19,11 +19,20 @@ pub enum Kind {
     Failed,
     /// Not served by the engine at all.
     Unsupported,
+    /// Not a call: what the destination would not take.
+    Refused,
+    /// Not a call: what a filter kept back, as it may be meant to.
+    Filtered,
 }
 
 impl Kind {
     pub fn of(c: &Call) -> Kind {
-        if c.unsupported {
+        if let Some(what) = &c.undelivered {
+            match what.why {
+                crate::delivery::Withheld::Refused { .. } => Kind::Refused,
+                crate::delivery::Withheld::Filtered(_) => Kind::Filtered,
+            }
+        } else if c.unsupported {
             Kind::Unsupported
         } else if c.failed() {
             Kind::Failed
@@ -39,7 +48,8 @@ impl Kind {
             Kind::Ok => bar(),
             Kind::Internal => aws(),
             Kind::Failed => red(),
-            Kind::Unsupported => orange(),
+            Kind::Unsupported | Kind::Refused => orange(),
+            Kind::Filtered => ink3(),
         }
     }
 }

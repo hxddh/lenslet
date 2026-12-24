@@ -25,16 +25,24 @@ inside AWS:
   failed, with the state it failed in, and so is a message that ended in a
   dead-letter queue. On AWS this takes CloudTrail, X-Ray and CloudWatch
   together.
+- **What did not arrive, too.** A topic's message its subscription filtered
+  out, an event that matched no rule, an upload whose notification did not
+  apply, a queue or a function whose policy keeps the service out: AWS says
+  nothing of these. Lenslet puts each under the call that sent it, with the
+  condition that was not met and what was there instead.
 - **Anything, in a few letters.** ⌘K (Ctrl+Shift+P on Linux and Windows)
   finds any run, resource or action, and looks for the rest in the calls.
 - **Why it failed, and the fix.** A failed run opens on the chain from what
   your code did to the failure at the bottom of it (an upload, the function
   it set off, the table write that function was denied) and what that
   failure says: the role is missing a permission, the table was deleted by
-  an earlier command, the function ran out of time. Where Lenslet can make
-  the fix (allow the role, raise the timeout, bill the table per request,
-  lengthen a queue's visibility timeout), it is one click, and it stays
-  through Rewind and Run Again.
+  an earlier command, the function ran out of time. When no call failed and
+  the command did, it says what was kept from arriving and why, or shows the
+  error a function printed and went on from. Where Lenslet can make the fix
+  (allow the role, let a topic into a queue or a bucket into a function,
+  raise the timeout, bill the table per request, lengthen a queue's
+  visibility timeout), it is one click, and it stays through Rewind and Run
+  Again.
 - **Its time, on a line.** A strip at the top of a run shows every call where
   it happened, failures in red: press one to open it. Each call in the list
   has its place on the same scale: what ran side by side and what waited on
@@ -183,18 +191,20 @@ cargo run --release
 ```
 
 The observer patch lets Lenslet see the calls AWS makes inside the emulator
-(a notification invoking a function, the function's own calls). On macOS a
+(a notification invoking a function, the function's own calls) and the
+deliveries it decides not to make, and why. On macOS a
 function's memory is not measured, so its memory size is not enforced; its
 timeout is.
 
 Format Lenslet's own crates with `cargo fmt -p lenslet -p lenslet-core`:
 `cargo fmt --all` reaches the emulator's crates too, and rewrites them.
 
-The tests that drive a whole app with boto3 (`chain`, `rewind`) need a
-Python with boto3:
+The tests that drive a whole app with boto3 (`chain`, `rewind`, and `v23`,
+which runs a script for each common mistake and checks what Lenslet makes of
+it) need a Python with boto3:
 
 ```bash
-LENSLET_PYTHON=python3 cargo test -p lenslet --test chain --test rewind -- --ignored
+LENSLET_PYTHON=python3 cargo test -p lenslet --test chain --test rewind --test v23 -- --ignored
 ```
 
 The window uses [Native Shell](https://github.com/longbridge/nsh): AppKit on
@@ -209,7 +219,10 @@ way, `crates/core` reads it: which service and operation it is, which IAM
 permissions it needs on which resources, and why it failed. The observer
 patch reports the calls AWS makes inside the emulator too; Lenslet hangs each
 under its cause, on the same task, or through the X-Ray tracing header AWS
-carries onto everything a call causes. A function's run is read from its
+carries onto everything a call causes; a function a queue set off hangs under
+the call that sent the message it was given. Where SNS, EventBridge or S3
+passes nothing on, the patch reports that and the reason from the code that
+decides it. A function's run is read from its
 log group by the invocation's request id. Rewind sends the calls that
 changed the account again, in order, to a new engine of its own, each once
 what the one before set off is over, with the ids the emulator made up the

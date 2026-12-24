@@ -28,15 +28,28 @@ pub enum Fix {
         url: String,
         seconds: u64,
     },
+    /// A queue's policy that lets a service send what `source` has for it.
+    QueuePolicy {
+        queue: String,
+        principal: &'static str,
+        source: String,
+    },
+    /// A function's policy that lets a service invoke it.
+    Invoke {
+        function: String,
+        principal: &'static str,
+    },
 }
 
 impl Fix {
     /// The service and the name of the resource it is made to.
     fn named(&self) -> (&'static str, &str) {
         match self {
-            Fix::Timeout { function, .. } | Fix::Memory { function, .. } => ("lambda", function),
+            Fix::Timeout { function, .. }
+            | Fix::Memory { function, .. }
+            | Fix::Invoke { function, .. } => ("lambda", function),
             Fix::OnDemand { table } => ("dynamodb", table),
-            Fix::Visibility { queue, .. } => ("sqs", queue),
+            Fix::Visibility { queue, .. } | Fix::QueuePolicy { queue, .. } => ("sqs", queue),
         }
     }
 
@@ -68,6 +81,7 @@ impl Fix {
                 "{} {seconds} s",
                 t("Set the visibility timeout to", "把可见性超时设为")
             ),
+            Fix::QueuePolicy { .. } | Fix::Invoke { .. } => t("Allow", "允许").to_string(),
         }
     }
 
@@ -128,8 +142,85 @@ impl Fix {
                 })
                 .to_string(),
             ),
+            // Made of the policy the queue has: see `queue_policy`.
+            Fix::QueuePolicy { .. } => None,
+            Fix::Invoke {
+                function,
+                principal,
+            } => Ask::request_in(
+                "lambda",
+                region,
+                http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/2015-03-31/functions/{function}/policy"))
+                    .header("content-type", "application/json"),
+                json!({
+                    "StatementId": format!("lenslet-{}", principal.split('.').next()?),
+                    "Action": "lambda:InvokeFunction",
+                    "Principal": principal,
+                })
+                .to_string(),
+            ),
         }
     }
+}
+
+/// The call that adds to the queue's policy what lets `principal` send it what
+/// comes from `source`: the statements it has stay.
+async fn queue_policy(
+    emulator: &Emulator,
+    region: &str,
+    queue: &str,
+    principal: &str,
+    source: &str,
+) -> Option<http::Request<Bytes>> {
+    let ask = Ask::for_region(emulator, region);
+    let url = ask
+        .json(
+            "sqs",
+            "AmazonSQS.GetQueueUrl",
+            "1.0",
+            json!({ "QueueName": queue }),
+        )
+        .await?;
+    let url = url["QueueUrl"].as_str()?.to_string();
+    let has = ask
+        .json(
+            "sqs",
+            "AmazonSQS.GetQueueAttributes",
+            "1.0",
+            json!({ "QueueUrl": url, "AttributeNames": ["All"] }),
+        )
+        .await?;
+    let has = &has["Attributes"];
+    let mut policy: serde_json::Value = has["Policy"]
+        .as_str()
+        .and_then(|p| serde_json::from_str(p).ok())
+        .unwrap_or_else(|| json!({ "Version": "2012-10-17", "Statement": [] }));
+    if !policy["Statement"].is_array() {
+        policy["Statement"] = json!([policy["Statement"].take()]);
+    }
+    let statement = json!({
+        "Effect": "Allow",
+        "Principal": { "Service": principal },
+        "Action": "sqs:SendMessage",
+        "Resource": has["QueueArn"],
+        "Condition": { "ArnEquals": { "aws:SourceArn": source } },
+    });
+    let statements = policy["Statement"].as_array_mut()?;
+    if !statements.contains(&statement) {
+        statements.push(statement);
+    }
+    Ask::request_in(
+        "sqs",
+        region,
+        http::Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/x-amz-json-1.0")
+            .header("x-amz-target", "AmazonSQS.SetQueueAttributes"),
+        json!({ "QueueUrl": url, "Attributes": { "Policy": policy.to_string() } }).to_string(),
+    )
 }
 
 /// Make `fix` to the account in the default region.
@@ -141,7 +232,15 @@ pub async fn make(emulator: &Emulator, fix: &Fix) -> Result<Sent, String> {
 pub async fn make_in(emulator: &Emulator, fix: &Fix, region: &str) -> Result<Sent, String> {
     // On the engine's threads: no window language here.
     let failed = || format!("could not change {}", fix.target());
-    let request = fix.request(region).ok_or_else(failed)?;
+    let request = match fix {
+        Fix::QueuePolicy {
+            queue,
+            principal,
+            source,
+        } => queue_policy(emulator, region, queue, principal, source).await,
+        _ => fix.request(region),
+    };
+    let request = request.ok_or_else(failed)?;
     let mut sent = Sent::of(&request, crate::session::now_ms());
     sent.fix = Some(fix.resource(Some(region)));
     // A function or table still taking its last change (another fix, a
@@ -150,6 +249,10 @@ pub async fn make_in(emulator: &Emulator, fix: &Fix, region: &str) -> Result<Sen
     let response = loop {
         let response = emulator.handle(sent.request()).await;
         let busy = String::from_utf8_lossy(response.body());
+        // (Allowed already, by the statement of an earlier fix.)
+        if matches!(fix, Fix::Invoke { .. }) && busy.contains("already exists") {
+            return Ok(sent);
+        }
         let busy = busy.contains("ResourceConflictException") || busy.contains("ResourceInUse");
         if response.status().is_success() || !busy || tokio::time::Instant::now() > until {
             break response;

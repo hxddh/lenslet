@@ -60,6 +60,8 @@ pub struct Call {
     pub response: Exchange,
     /// What the function it invoked spent, from its run's `REPORT`.
     pub function: Option<crate::functions::Report>,
+    /// Not a call: what would have been one, that AWS did not make, and why.
+    pub undelivered: Option<crate::delivery::Undelivered>,
 }
 
 impl Call {
@@ -352,6 +354,7 @@ impl Sent {
     pub fn changed(&self) -> Option<ResourceId> {
         self.resource_of(&[
             ("lambda", "UpdateFunctionConfiguration", ""),
+            ("lambda", "AddPermission", ""),
             ("dynamodb", "UpdateTable", "TableName"),
             ("sqs", "SetQueueAttributes", "QueueUrl"),
         ])
@@ -414,8 +417,13 @@ impl Sent {
             .ok()
             .or_else(|| serde_json::from_str(&lenslet_core::cbor::decode_cbor_json(&body)?).ok());
         if let Some(v) = json {
+            // The service a function's policy lets in is a setting of its own.
+            if setting.ends_with(".amazonaws.com") {
+                return (v["Principal"] == setting)
+                    .then(|| v["Action"].as_str().unwrap_or_default().to_string());
+            }
             let val = match setting {
-                "VisibilityTimeout" => v.get("Attributes").and_then(|a| a.get(setting)),
+                "VisibilityTimeout" | "Policy" => v.get("Attributes").and_then(|a| a.get(setting)),
                 _ => v.get(setting),
             }?;
             return match val {
@@ -425,7 +433,7 @@ impl Sent {
             };
         }
         let form = std::str::from_utf8(&body).ok()?;
-        if setting == "VisibilityTimeout" {
+        if matches!(setting, "VisibilityTimeout" | "Policy") {
             for i in 1..=32 {
                 for prefix in ["Attribute", "Attributes.entry"] {
                     if lenslet_core::wire::form_field(form, &format!("{prefix}.{i}.Name"))
@@ -458,6 +466,8 @@ impl Sent {
                 .ok()
                 .zip(fix_value.parse::<u64>().ok())
                 .is_some_and(|(a, f)| a >= f),
+            // The policy the fix added to, as it was: the fix still adds to it.
+            "Policy" => !policy_within(&actual, fix_value),
             _ => actual == fix_value,
         }
     }
@@ -465,6 +475,18 @@ impl Sent {
     /// Whether this call's decoded body explicitly sets `setting`.
     pub(crate) fn sets_setting(&self, setting: &str) -> bool {
         self.setting_value(setting).is_some()
+    }
+
+    /// Whether this change to a resource takes over Lenslet's fix `setting` =
+    /// `value` to it: your code's own value wins, but for a policy without
+    /// what the fix added, which is the one it was added to.
+    pub(crate) fn takes_over(&self, setting: &str, value: &str) -> bool {
+        match setting {
+            "Policy" => self
+                .setting_value(setting)
+                .is_some_and(|theirs| !policy_within(&theirs, value)),
+            _ => self.sets_setting(setting),
+        }
     }
 
     /// The SigV4 signing region of this call, if signed.
@@ -487,9 +509,23 @@ impl Sent {
                 }
             }
             "UpdateTable" => Some("BillingMode"),
+            "SetQueueAttributes" if self.sets_setting("Policy") => Some("Policy"),
             "SetQueueAttributes" => Some("VisibilityTimeout"),
+            "AddPermission" => [
+                "s3.amazonaws.com",
+                "sns.amazonaws.com",
+                "events.amazonaws.com",
+            ]
+            .into_iter()
+            .find(|p| self.sets_setting(p)),
             _ => None,
         }
+    }
+
+    /// Whether this fix is to a resource's own policy: who it lets in.
+    pub(crate) fn lets_in(&self) -> bool {
+        self.fix_setting()
+            .is_some_and(|s| s == "Policy" || s.ends_with(".amazonaws.com"))
     }
 
     /// What a fix sets: its resource and the setting it changes (a later fix
@@ -592,6 +628,20 @@ pub enum OverrideKind {
 }
 
 impl Override {
+    /// What it lets in, when it is a fix to a resource's own policy.
+    pub fn lets_in(&self) -> Option<String> {
+        let OverrideKind::Fix { setting, value, .. } = &self.what else {
+            return None;
+        };
+        if setting.ends_with(".amazonaws.com") {
+            return Some(setting.to_string());
+        }
+        let policy: serde_json::Value = serde_json::from_str(value).ok()?;
+        // The fix's own statement is the last.
+        let last = policy["Statement"].as_array()?.last()?;
+        last["Principal"]["Service"].as_str().map(str::to_string)
+    }
+
     /// The code that makes it your own: the policy to give the role, or the
     /// call (boto3's) that sets the setting.
     pub fn snippet(&self) -> String {
@@ -609,6 +659,11 @@ impl Override {
                     "Timeout" | "MemorySize" => format!(
                         "{client}.update_function_configuration(FunctionName=\"{name}\", {setting}={value})"
                     ),
+                    "Policy" => value.clone(),
+                    principal if principal.ends_with(".amazonaws.com") => format!(
+                        "{client}.add_permission(FunctionName=\"{name}\", StatementId=\"{}\", Action=\"{value}\", Principal=\"{principal}\", SourceArn=source_arn)",
+                        principal.split('.').next().unwrap_or_default()
+                    ),
                     "BillingMode" => format!(
                         "{client}.update_table(TableName=\"{name}\", BillingMode=\"{value}\")"
                     ),
@@ -618,6 +673,21 @@ impl Override {
                 }
             }
         }
+    }
+}
+
+/// Whether every statement of the policy `a` is one of `b`'s.
+fn policy_within(a: &str, b: &str) -> bool {
+    let statements = |p: &str| -> Option<Vec<serde_json::Value>> {
+        let mut p: serde_json::Value = serde_json::from_str(p).ok()?;
+        Some(match p["Statement"].take() {
+            serde_json::Value::Array(all) => all,
+            one => vec![one],
+        })
+    };
+    match (statements(a), statements(b)) {
+        (Some(a), Some(b)) => a.iter().all(|s| b.contains(s)),
+        _ => a.is_empty(),
     }
 }
 
@@ -654,7 +724,8 @@ pub fn overrides(log: &[Sent]) -> Vec<Override> {
         };
         let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap_or_default();
         let value = match setting {
-            "VisibilityTimeout" => &body["Attributes"][setting],
+            "VisibilityTimeout" | "Policy" => &body["Attributes"][setting],
+            s if s.ends_with(".amazonaws.com") => &body["Action"],
             _ => &body[setting],
         };
         let value = value
@@ -1131,7 +1202,7 @@ impl Stats {
 
     fn of(calls: &[Arc<Call>]) -> Stats {
         let mut stats = Stats::default();
-        for call in calls {
+        for call in calls.iter().filter(|c| c.undelivered.is_none()) {
             stats.add(call);
         }
         stats
@@ -1218,6 +1289,17 @@ impl Session {
         inner.arriving.insert(id, run);
     }
 
+    /// Whether a call like `call` was made inside `parent` and failed.
+    pub fn failed_inside(&self, parent: u64, call: &Call) -> bool {
+        self.lock().calls.iter().rev().take(1_000).any(|c| {
+            c.parent == Some(parent)
+                && c.failed()
+                && c.undelivered.is_none()
+                && (&c.service, &c.operation, &c.target)
+                    == (&call.service, &call.operation, &call.target)
+        })
+    }
+
     /// AWS began the call `id` inside the call `caller`.
     pub fn link(&self, id: u64, caller: u64) {
         let mut inner = self.lock();
@@ -1271,7 +1353,10 @@ impl Session {
                 calls.push(call.seq);
             }
         }
-        Arc::make_mut(&mut inner.stats).add(&call);
+        // (What was not delivered is no call.)
+        if call.undelivered.is_none() {
+            Arc::make_mut(&mut inner.stats).add(&call);
+        }
         inner.call_bytes += call.size();
         inner.calls.push(Arc::new(call));
         inner.trim_calls();
@@ -1547,7 +1632,13 @@ impl Session {
             inner.changed.clear();
         }
         let now = now_ms();
-        for setting in ["Timeout", "MemorySize", "BillingMode", "VisibilityTimeout"] {
+        for setting in [
+            "Timeout",
+            "MemorySize",
+            "BillingMode",
+            "VisibilityTimeout",
+            "Policy",
+        ] {
             if sent.sets_setting(setting) {
                 inner.changed.insert((target.clone(), setting), now);
             }
@@ -1578,7 +1669,7 @@ impl Session {
                         && if creating {
                             sent.created_satisfies(setting, value)
                         } else {
-                            sent.sets_setting(setting)
+                            sent.takes_over(setting, value)
                         }
                 }
                 OverrideKind::Grant { .. } => false,
@@ -2426,6 +2517,7 @@ mod tests {
             request: Exchange::default(),
             response: Exchange::default(),
             function: None,
+            undelivered: None,
         }
     }
 

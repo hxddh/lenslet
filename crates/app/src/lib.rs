@@ -4,6 +4,7 @@
 
 pub mod account;
 pub mod copy_as;
+pub mod delivery;
 pub mod diagnosis;
 pub mod emulator;
 pub mod engine;

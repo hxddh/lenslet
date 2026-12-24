@@ -653,8 +653,22 @@ impl Replay {
             }
             self.made.insert(target);
         } else if let Some(target) = sent.changed() {
-            self.fixes
-                .retain(|((t, setting), _)| *t != target || !sent.sets_setting(setting));
+            self.fixes.retain(|((t, setting), fix)| {
+                *t != target
+                    || !fix
+                        .setting_value(setting)
+                        .is_some_and(|value| sent.takes_over(setting, &value))
+            });
+            // The policy that was there before the fix: the fix adds to it.
+            if sent.sets_setting("Policy") {
+                for (_, fix) in self
+                    .fixes
+                    .iter()
+                    .filter(|((t, setting), _)| *t == target && *setting == "Policy")
+                {
+                    when_ready(&self.built, &self.issued.apply(fix)).await;
+                }
+            }
         } else if let Some(target) = sent.deleted() {
             self.made.remove(&target);
         }
