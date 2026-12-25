@@ -13,6 +13,7 @@ use lenslet_core::{access::Access, problem::Denial};
 use crate::{
     delivery::{self, Undelivered, Withheld},
     fixes::Fix,
+    quiet::Quiet,
     session::{Call, Group, ResourceId, Run},
 };
 
@@ -27,8 +28,8 @@ pub struct Diagnosis {
     /// The region of the root call, if signed for one.
     pub region: Option<String>,
     pub cause: Cause,
-    /// Nothing says this failure is why: it is only the last call that
-    /// failed.
+    /// Nothing says this is why: it is only the last call that failed, or
+    /// what is known of the last read.
     pub unsure: bool,
 }
 
@@ -82,6 +83,8 @@ pub enum Cause {
         function: String,
         lines: Vec<String>,
     },
+    /// Nothing failed: why the last read found nothing, or not all.
+    Quiet(Quiet),
     /// AWS Emulator does not serve this.
     NotEmulated,
     /// AWS Emulator is known to differ from AWS here, with this very error.
@@ -106,52 +109,193 @@ pub struct Missing {
     pub like: Vec<ResourceId>,
 }
 
-/// Why `run` failed. A call that failed is not yet a reason: code handles
-/// failures all the time. The error the command ended with is in what it
-/// printed, and names its call; so that call it is, followed down what it
-/// caused. Else what failed inside AWS, where no code of the command's could
-/// see it, then what AWS kept from arriving. Else the last call the command
-/// made, if that failed, and only as that; else what its functions printed
-/// of an error. `None` when there is nothing to say: always so of a command
-/// that succeeded. Of every call (no `run`), the first failure.
+/// Why a command failed: of itself, or of each test of its that did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Explained {
+    pub why: Option<Diagnosis>,
+    /// Its failed tests, by name; `why` is the first of these that has one.
+    pub tests: Vec<(String, Option<Diagnosis>)>,
+}
+
+/// Why `run` failed: `explain`'s first reason.
 pub fn diagnose(
     calls: &[Arc<Call>],
     run: Option<&Run>,
     runs: &[Run],
     resources: &[Group],
 ) -> Option<Diagnosis> {
+    explain(calls, run, runs, resources).why
+}
+
+/// Why `run` failed. Where its output tells its tests apart, each that failed
+/// is explained by its own calls alone, and what a test that passed saw fail
+/// is no reason: it was meant to.
+pub fn explain(
+    calls: &[Arc<Call>],
+    run: Option<&Run>,
+    runs: &[Run],
+    resources: &[Group],
+) -> Explained {
     let id = run.map(|r| r.id);
     let scope: Vec<&Arc<Call>> = calls
         .iter()
         .filter(|c| id.is_none() || c.run == id)
         .collect();
-    let mut unsure = false;
-    let tree = Tree::of(&scope, run.is_some());
-    let mut chain = match run {
-        None => tree.down(tree.tops().find(|c| tree.fails(c, 0))?),
-        Some(run) if run.exit == Some(0) => return None,
-        Some(run) => {
-            // (Interrupted, or not said to have ended: not a failure yet.)
-            let failed = run.exit.is_some_and(|e| !matches!(e, -1 | 130));
-            let last = || {
-                let last = tree.tops().filter(|c| !c.internal).last()?;
-                let handled = crate::printed::own_error(&run.printed, 0);
-                (tree.fails(last, 0) && !handled).then_some(last)
-            };
-            if let Some(top) = tree.named(&run.printed).or_else(|| tree.inside()) {
-                tree.down(top)
-            } else if !failed {
-                return None;
-            } else if let Some(call) = withheld(&scope) {
-                above(call, &scope)
-            } else if let Some(top) = last() {
-                unsure = true;
-                tree.down(top)
-            } else {
-                above(grumbling(&scope)?, &scope)
-            }
-        }
+    let why = |scope: &[&Arc<Call>], end: End| {
+        let (chain, cause_of) = reason(scope, calls, end)?;
+        finish(scope, chain, cause_of, calls, runs, resources)
     };
+    let Some(run) = run else {
+        return Explained {
+            why: why(&scope, End::Unknown),
+            tests: Vec::new(),
+        };
+    };
+    if run.exit == Some(0) {
+        return Explained::default();
+    }
+    // (Interrupted, or not said to have ended: not a failure yet.)
+    let failed = run.exit.is_some_and(|e| !matches!(e, -1 | 130));
+    let whole = End::Command {
+        printed: &run.printed,
+        failed,
+    };
+    if run.tests.is_empty() || !failed {
+        return Explained {
+            why: why(&scope, whole),
+            tests: Vec::new(),
+        };
+    }
+    let (of_test, rest) = by_test(&scope, &run.tests);
+    let tests: Vec<_> = run
+        .tests
+        .iter()
+        .zip(&of_test)
+        .filter(|(test, _)| test.failed())
+        .map(|(test, own)| {
+            let end = End::Test { said: &test.said };
+            // One that made no such call itself died of a fixture's that
+            // failed before it, and is told again.
+            let d = why(own, end).or_else(|| {
+                let tree = Tree::of(&scope, true);
+                let top = tree.named(&test.said, true)?;
+                finish(&scope, tree.down(top), None, calls, runs, resources)
+            });
+            (test.name.clone(), d)
+        })
+        .collect();
+    Explained {
+        why: if tests.is_empty() {
+            why(&rest, whole)
+        } else {
+            tests.iter().find_map(|(_, d)| d.clone())
+        },
+        tests,
+    }
+}
+
+/// The calls of each test, and those after the last. A call goes where the
+/// one that caused it does.
+#[allow(clippy::type_complexity)]
+fn by_test<'a>(
+    scope: &[&'a Arc<Call>],
+    tests: &[crate::suite::Test],
+) -> (Vec<Vec<&'a Arc<Call>>>, Vec<&'a Arc<Call>>) {
+    let by_id: HashMap<u64, &Arc<Call>> = scope
+        .iter()
+        .filter(|c| c.id != 0)
+        .map(|c| (c.id, *c))
+        .collect();
+    let mut of_test = vec![Vec::new(); tests.len()];
+    let mut rest = Vec::new();
+    for &c in scope {
+        let mut top = c;
+        for _ in 0..32 {
+            let Some(parent) = top.parent.and_then(|p| by_id.get(&p)) else {
+                break;
+            };
+            top = parent;
+        }
+        let at = tests.partition_point(|t| t.to <= top.after);
+        of_test.get_mut(at).unwrap_or(&mut rest).push(c);
+    }
+    (of_test, rest)
+}
+
+/// How what is explained ended.
+#[derive(Clone, Copy)]
+enum End<'a> {
+    /// Every call there is, of no command.
+    Unknown,
+    /// A command: the end of what it printed.
+    Command { printed: &'a str, failed: bool },
+    /// A test that failed: the error it died of.
+    Test { said: &'a str },
+}
+
+/// How a chain is told to be a reason, where its last call does not say.
+enum Told {
+    /// Nothing says it is: it is only the last call that failed.
+    Unsure,
+    Quiet(Quiet),
+}
+
+/// The chain of calls that explains `scope`. A call that failed is not yet a
+/// reason: code handles failures all the time. The error the command ended
+/// with is in what it printed, and names its call; so that call it is,
+/// followed down what it caused. Else what failed inside AWS, where no code
+/// of the command's could see it, then what AWS kept from arriving. Else the
+/// last call the command made, if that failed, and only as that; else what
+/// its functions printed of an error; else why the last thing it read was not
+/// there. `None` when there is nothing to say. Of every call (no command),
+/// the first failure.
+fn reason(
+    scope: &[&Arc<Call>],
+    calls: &[Arc<Call>],
+    end: End,
+) -> Option<(Vec<usize>, Option<Told>)> {
+    let tree = Tree::of(scope, !matches!(end, End::Unknown));
+    let (said, test, failed) = match end {
+        End::Unknown => {
+            let top = tree.tops().find(|c| tree.fails(c, 0))?;
+            return Some((tree.down(top), None));
+        }
+        End::Command { printed, failed } => (printed, false, failed),
+        End::Test { said } => (said, true, true),
+    };
+    if let Some(top) = tree.named(said, test).or_else(|| tree.inside()) {
+        return Some((tree.down(top), None));
+    }
+    if !failed {
+        return None;
+    }
+    if let Some(call) = withheld(scope) {
+        return Some((above(call, scope), None));
+    }
+    let own = if test {
+        crate::printed::own_mistake(said)
+    } else {
+        crate::printed::own_error(said, 0)
+    };
+    let last = tree.tops().filter(|c| !c.internal).last();
+    if let Some(top) = last.filter(|c| tree.fails(c, 0) && !own) {
+        return Some((tree.down(top), Some(Told::Unsure)));
+    }
+    if let Some(call) = grumbling(scope) {
+        return Some((above(call, scope), None));
+    }
+    let (seq, quiet) = crate::quiet::found(scope, calls)?;
+    Some((vec![seq], Some(Told::Quiet(quiet))))
+}
+
+fn finish(
+    scope: &[&Arc<Call>],
+    mut chain: Vec<usize>,
+    told: Option<Told>,
+    calls: &[Arc<Call>],
+    runs: &[Run],
+    resources: &[Group],
+) -> Option<Diagnosis> {
     // A call refused for what its own check found: that is why.
     let bottom = scope.iter().find(|c| Some(&c.seq) == chain.last())?;
     if let Some(refused) = scope
@@ -163,11 +307,14 @@ pub fn diagnose(
     let root = *chain.last()?;
     let call = scope.iter().find(|c| c.seq == root)?;
     Some(Diagnosis {
-        cause: cause(call, calls, runs, resources),
         region: call.region.clone(),
         chain,
         root,
-        unsure,
+        unsure: told.is_some(),
+        cause: match told {
+            Some(Told::Quiet(quiet)) => Cause::Quiet(quiet),
+            _ => cause(call, calls, runs, resources),
+        },
     })
 }
 
@@ -287,7 +434,10 @@ impl<'a> Tree<'a> {
                 .copied()
                 // (The runtime keeps its log after it.)
                 .rfind(|k| k.undelivered.is_none() && k.service != "logs")
-                .filter(|k| gave_up && self.fails(k, depth))
+                // A function it invoked that failed was answered as well: its
+                // code may not have looked.
+                .filter(|k| gave_up || (c.failed() && k.status < 400))
+                .filter(|k| self.fails(k, depth))
         })
     }
 
@@ -303,12 +453,13 @@ impl<'a> Tree<'a> {
     }
 
     /// The call whose error the command ended with: the last one `printed`
-    /// names, unless an error of the code's own came after.
-    fn named(&self, printed: &str) -> Option<&'a Arc<Call>> {
+    /// names, unless an error of the code's own came after (a test's error is
+    /// one, with what it came of), or the same call went through later.
+    fn named(&self, printed: &str, test: bool) -> Option<&'a Arc<Call>> {
         if printed.is_empty() {
             return None;
         }
-        let refused = |c: &&Arc<Call>| !c.internal && (c.unsupported || c.failed());
+        let refused = |c: &&Arc<Call>| !c.internal && self.fails(c, 0) && c.failed();
         // The last ones: what a command ended with, it did at its end.
         let mut last: Vec<_> = self.tops().filter(refused).collect();
         last.drain(..last.len().saturating_sub(300));
@@ -316,7 +467,7 @@ impl<'a> Tree<'a> {
             .into_iter()
             .filter_map(|c| Some((crate::printed::named(printed, c)?, c)))
             .max_by_key(|(at, c)| (*at, c.seq))?;
-        (!crate::printed::own_error(printed, at)).then_some(call)
+        (test || !crate::printed::own_error(printed, at)).then_some(call)
     }
 
     /// The first of the command's calls that was answered as well, and yet
@@ -439,6 +590,9 @@ fn undelivered(what: &Undelivered, calls: &[Arc<Call>], resources: &[Group]) -> 
 fn about_the_input(code: &str, message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     code == "InvalidBucketName"
+        // A condition of the caller's own that was not met.
+        || code == "ConditionalCheckFailedException"
+        || message.contains("conditionalcheckfailed")
         || [
             "length greater than",
             "length less than",
@@ -729,7 +883,7 @@ fn missing(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) 
 
 /// Whether two names are near enough to be mistaken for each other: the
 /// same but for case, one in the other, or a couple of letters apart.
-fn alike(a: &str, b: &str) -> bool {
+pub(crate) fn alike(a: &str, b: &str) -> bool {
     let (a, b) = (a.to_lowercase(), b.to_lowercase());
     if a == b || (b.len() >= 3 && a.contains(&b)) || (a.len() >= 3 && b.contains(&a)) {
         return true;

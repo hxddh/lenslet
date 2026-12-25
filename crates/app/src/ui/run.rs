@@ -610,6 +610,13 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
         Cause::Printed { function, .. } => {
             format!("No call failed, but {function} printed this")
         }
+        Cause::Quiet(quiet) => {
+            format!(
+                "{}{}",
+                t("Possible cause: ", "可能的原因："),
+                quiet.title(zh)
+            )
+        }
         Cause::NotEmulated => ts(
             "AWS Emulator does not serve this operation",
             "AWS Emulator 不支持这个操作",
@@ -667,6 +674,7 @@ fn told(cause: &Cause, message: &str) -> String {
         Cause::KnownGap { title, .. } => title.to_string(),
         Cause::Undelivered { what, .. } => crate::delivery::reason(what, zh),
         Cause::Printed { lines, .. } => lines.join("\n"),
+        Cause::Quiet(quiet) => quiet.reason(zh),
         Cause::YourApi { .. } => ts(
             "The function or integration behind the route chose this status.",
             "这个状态码由路由背后的函数或集成决定。",
@@ -680,23 +688,17 @@ fn told(cause: &Cause, message: &str) -> String {
     }
 }
 
-/// Why the run failed: from what it did to what failed first, what that
-/// says, and what to do about it.
+/// Why the run failed, or each of its tests that did.
 fn why(ui: Ui) -> impl IntoElement {
     let seen = computed(move || {
         ui.summary.with(|s| {
-            s.diagnosis.clone().map(|d| {
-                (
-                    d,
-                    s.chain.clone(),
-                    s.root_message.clone(),
-                    if s.one_cause {
-                        Vec::new()
-                    } else {
-                        s.groups.clone()
-                    },
-                )
-            })
+            // (Of several reasons, each says its own failures.)
+            let groups = if s.one_cause || s.reasons.len() > 1 {
+                Vec::new()
+            } else {
+                s.groups.clone()
+            };
+            (s.reasons.clone(), s.unexplained.clone(), groups)
         })
     });
     let rerun = computed(move || match ui.run() {
@@ -704,99 +706,158 @@ fn why(ui: Ui) -> impl IntoElement {
         None => false,
     });
     dynamic(move || {
-        let Some((diagnosis, chain, message, groups)) = seen.get() else {
-            return view().into_element();
-        };
-        let mut steps = view()
+        /// As many reasons as are told at once.
+        const MOST: usize = 5;
+        let (reasons, unexplained, groups) = seen.get();
+        let mut all = view();
+        let more = reasons.len().saturating_sub(MOST);
+        for reason in reasons.into_iter().take(MOST) {
+            all = all.child(reason_card(ui, reason, rerun.get(), &groups));
+        }
+        let mut notes = Vec::new();
+        if more > 0 {
+            notes.push(if zh() {
+                format!("还有 {more} 个原因，修好这些再运行就会看到。")
+            } else {
+                format!(
+                    "{}: fix these and run again to see.",
+                    count(more, "more reason", "more reasons", "")
+                )
+            });
+        }
+        if !unexplained.is_empty() {
+            let names = named(&unexplained);
+            notes.push(if zh() {
+                format!("{names}：没有 AWS 调用能解释，请看终端里的输出。")
+            } else {
+                format!("{names}: no AWS call explains it, see what the terminal shows.")
+            });
+        }
+        for said in notes {
+            all = all.child(note(said).mx(px(EDGE)).pt(px(10.0)).selectable(true));
+        }
+        all.into_element()
+    })
+}
+
+/// A few tests by name, and how many more.
+fn named(tests: &[String]) -> String {
+    const MOST: usize = 4;
+    let names = tests[..tests.len().min(MOST)].join(t(", ", "、"));
+    match tests.len().saturating_sub(MOST) {
+        0 => names,
+        n if zh() => format!("{names} 等 {} 个测试", n + MOST),
+        n => format!("{names} and {n} more"),
+    }
+}
+
+/// From what the run did to what failed first, what that says, and what to
+/// do about it.
+fn reason_card(
+    ui: Ui,
+    reason: super::summary::Reason,
+    rerun: bool,
+    groups: &[super::summary::FailureGroup],
+) -> AnyElement {
+    let super::summary::Reason {
+        tests,
+        diagnosis,
+        chain,
+        message,
+    } = reason;
+    let mut steps = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(8.0))
+        .gap_y(px(2.0));
+    let last = chain.len().saturating_sub(1);
+    for (i, step) in chain.iter().enumerate() {
+        let seq = step.seq;
+        // (What a function printed is not said to be the failure.)
+        let failed =
+            i == last && !matches!(diagnosis.cause, Cause::Printed { .. } | Cause::Quiet(_));
+        let color = move || if failed { red() } else { ink2() };
+        if i > 0 {
+            steps = steps.child(icon_in(Icon::Next, 14.0, ink3));
+        }
+        let what = words(step.what.clone()).text_color(color());
+        steps = steps.child(
+            pressable(move || ui.show_call(seq))
+                .gap(px(7.0))
+                .px(px(4.0))
+                .mx(px(-4.0))
+                .child(icon_in(Icon::of_service(&step.service), 16.0, color))
+                .child(if i == last {
+                    what.font_weight(FontWeight::MEDIUM)
+                } else {
+                    what
+                }),
+        );
+    }
+    let mut title = said(&diagnosis.cause, chain.last());
+    let mut told = told(&diagnosis.cause, &message);
+    // Only the last call that failed: what is said of it is no verdict.
+    if diagnosis.unsure && !matches!(diagnosis.cause, Cause::Quiet(_)) {
+        let known = !matches!(diagnosis.cause, Cause::Other);
+        let what = chain.last().map(|s| s.what.clone()).unwrap_or_default();
+        let of_it = std::mem::replace(
+            &mut title,
+            if zh() {
+                format!("最后失败的调用是 {what}")
+            } else {
+                format!("The last call that failed is {what}")
+            },
+        );
+        if known {
+            told = format!("{of_it}{}{told}", t(". ", "。")).trim().to_string();
+        }
+    }
+    let mut card = view()
+        .mx(px(EDGE))
+        .mt(px(16.0))
+        .px(px(18.0))
+        .py(px(15.0))
+        .rounded(card_radius())
+        .bg(red_bg())
+        .when(!tests.is_empty(), |card| {
+            card.child(note(named(&tests)).pb(px(6.0)).selectable(true))
+        })
+        .child(steps)
+        .child(heading(title).pt(px(9.0)).selectable(true));
+    if !told.is_empty() {
+        card = card.child(
+            words(told)
+                .pt(px(2.0))
+                .text_color(ink2())
+                .number_of_lines(4)
+                .selectable(true),
+        );
+    }
+    if let Some(acts) = acts(ui, &diagnosis, rerun) {
+        card = card.child(view().pt(px(13.0)).child(acts));
+    }
+    // What else failed, when it is not all of one.
+    if groups.len() > 1 {
+        let mut others = view()
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap_x(px(8.0))
-            .gap_y(px(2.0));
-        let last = chain.len().saturating_sub(1);
-        for (i, step) in chain.iter().enumerate() {
-            let seq = step.seq;
-            // (What a function printed is not said to be the failure.)
-            let failed = i == last && !matches!(diagnosis.cause, Cause::Printed { .. });
-            let color = move || if failed { red() } else { ink2() };
-            if i > 0 {
-                steps = steps.child(icon_in(Icon::Next, 14.0, ink3));
-            }
-            let what = words(step.what.clone()).text_color(color());
-            steps = steps.child(
-                pressable(move || ui.show_call(seq))
-                    .gap(px(7.0))
-                    .px(px(4.0))
-                    .mx(px(-4.0))
-                    .child(icon_in(Icon::of_service(&step.service), 16.0, color))
-                    .child(if i == last {
-                        what.font_weight(FontWeight::MEDIUM)
-                    } else {
-                        what
-                    }),
-            );
+            .pt(px(12.0))
+            .gap_x(px(14.0))
+            .child(note(ts("All failures:", "全部失败：")));
+        for g in groups.iter().take(5).cloned() {
+            let label = format!("{} · {} ×{}", g.operation, g.code, g.count);
+            others = others.child(link(label, move || {
+                ui.view.set(Tab::Calls);
+                ui.filter.set(Filter::Failed);
+                ui.service.set(Some(g.service.clone()));
+                ui.query.set(g.code.clone());
+            }));
         }
-        let mut title = said(&diagnosis.cause, chain.last());
-        let mut told = told(&diagnosis.cause, &message);
-        // Only the last call that failed: what is said of it is no verdict.
-        if diagnosis.unsure {
-            let known = !matches!(diagnosis.cause, Cause::Other);
-            let what = chain.last().map(|s| s.what.clone()).unwrap_or_default();
-            let of_it = std::mem::replace(
-                &mut title,
-                if zh() {
-                    format!("最后失败的调用是 {what}")
-                } else {
-                    format!("The last call that failed is {what}")
-                },
-            );
-            if known {
-                told = format!("{of_it}{}{told}", t(". ", "。")).trim().to_string();
-            }
-        }
-        let mut card = view()
-            .mx(px(EDGE))
-            .mt(px(16.0))
-            .px(px(18.0))
-            .py(px(15.0))
-            .rounded(card_radius())
-            .bg(red_bg())
-            .child(steps)
-            .child(heading(title).pt(px(9.0)).selectable(true));
-        if !told.is_empty() {
-            card = card.child(
-                words(told)
-                    .pt(px(2.0))
-                    .text_color(ink2())
-                    .number_of_lines(4)
-                    .selectable(true),
-            );
-        }
-        if let Some(acts) = acts(ui, &diagnosis, rerun.get()) {
-            card = card.child(view().pt(px(13.0)).child(acts));
-        }
-        // What else failed, when it is not all of one.
-        if groups.len() > 1 {
-            let mut others = view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .pt(px(12.0))
-                .gap_x(px(14.0))
-                .child(note(ts("All failures:", "全部失败：")));
-            for g in groups.into_iter().take(5) {
-                let label = format!("{} · {} ×{}", g.operation, g.code, g.count);
-                others = others.child(link(label, move || {
-                    ui.view.set(Tab::Calls);
-                    ui.filter.set(Filter::Failed);
-                    ui.service.set(Some(g.service.clone()));
-                    ui.query.set(g.code.clone());
-                }));
-            }
-            card = card.child(others);
-        }
-        card.into_element()
-    })
+        card = card.child(others);
+    }
+    card.into_element()
 }
 
 /// What the failure asks for: the one thing to do first, then the others.

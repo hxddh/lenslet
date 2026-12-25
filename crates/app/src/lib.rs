@@ -16,12 +16,14 @@ pub mod inspect;
 pub mod observe;
 pub mod printed;
 pub mod project;
+pub mod quiet;
 pub mod replay;
 pub mod resource_id;
 pub mod resources;
 pub mod server;
 pub mod session;
 pub mod shell;
+pub mod suite;
 mod ui;
 pub mod windows;
 

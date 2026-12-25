@@ -62,6 +62,10 @@ pub struct Call {
     pub function: Option<crate::functions::Report>,
     /// Not a call: what would have been one, that AWS did not make, and why.
     pub undelivered: Option<crate::delivery::Undelivered>,
+    /// How much its command had printed when it arrived.
+    pub after: u64,
+    /// The answer is one page, and there is more to read.
+    pub more: bool,
 }
 
 impl Call {
@@ -294,6 +298,8 @@ pub struct Run {
     /// The end of what it printed, as plain text: the errors its code did
     /// not handle are there, by name. Kept in memory only.
     pub printed: Arc<str>,
+    /// The tests it ran, where its output tells them apart.
+    pub tests: Arc<Vec<crate::suite::Test>>,
 }
 
 impl Run {
@@ -801,7 +807,7 @@ fn has(value: &serde_json::Value, keys: &serde_json::Value, depth: usize) -> boo
 
 /// What a terminal shows of `bytes`: without the escape sequences that color
 /// it, each run of blanks one space.
-fn plain(bytes: &[u8]) -> String {
+pub(crate) fn plain(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -970,11 +976,13 @@ struct Inner {
     elsewhere: std::collections::HashMap<String, u64>,
     /// The end of what the command running now printed, as it came.
     output: Vec<u8>,
+    /// The tests it runs, as they go by.
+    suite: crate::suite::Suite,
     /// More was printed than its run was told.
     unread: bool,
     /// The run of each call from outside still being served, decided as it
     /// arrived: the calls AWS makes inside it end, and are recorded, first.
-    arriving: std::collections::HashMap<u64, Option<u64>>,
+    arriving: std::collections::HashMap<u64, (Option<u64>, u64)>,
     /// The caller of each call AWS makes, while its caller is not recorded.
     callers: std::collections::HashMap<u64, u64>,
     permissions: BTreeMap<Access, Vec<usize>>,
@@ -1150,8 +1158,10 @@ impl Inner {
         }
         let text = plain(&self.output);
         let current = self.current;
+        let tests = self.suite.tests();
         if let Some(run) = self.runs.iter_mut().find(|r| Some(r.id) == current) {
             run.printed = text.into();
+            run.tests = Arc::new(tests);
         }
     }
 
@@ -1242,7 +1252,7 @@ impl Inner {
             if let Some(call) = self.by_id.get(&id).and_then(|&seq| self.find(seq)) {
                 return call.run;
             }
-            if let Some(&run) = self.arriving.get(&id) {
+            if let Some(&(run, _)) = self.arriving.get(&id) {
                 return run;
             }
             id = *self.callers.get(&id)?;
@@ -1391,7 +1401,8 @@ impl Session {
         if inner.arriving.len() > 100_000 {
             inner.arriving.clear();
         }
-        inner.arriving.insert(id, run);
+        let after = inner.suite.total;
+        inner.arriving.insert(id, (run, after));
     }
 
     /// Whether a call like `call` was made inside `parent` and failed.
@@ -1481,13 +1492,16 @@ impl Session {
                 (true, None) => None,
                 // From outside: as it was when it arrived.
                 (false, _) => match inner.arriving.get(&call.id) {
-                    Some(&run) => run,
+                    Some(&(run, _)) => run,
                     None if terminal => inner.current,
                     None => None,
                 },
             };
         }
-        inner.arriving.remove(&call.id);
+        call.after = match inner.arriving.remove(&call.id) {
+            Some((_, after)) => after,
+            None => inner.suite.total,
+        };
         inner.callers.remove(&call.id);
         // Keys AWS hands the terminal's programs are the terminal's too, and
         // the ones it hands another program are that program's.
@@ -1528,6 +1542,16 @@ impl Session {
         if inner.current.is_none() {
             return;
         }
+        if inner.suite.read(text) {
+            // A test ended, and with it its own calls: one not answered yet
+            // is the next test's, that came before the mark was heard.
+            let (now, current) = (inner.suite.total, inner.current);
+            for (run, after) in inner.arriving.values_mut() {
+                if *run == current {
+                    *after = now;
+                }
+            }
+        }
         inner.output.extend_from_slice(text);
         if inner.output.len() > 2 * MOST {
             let gone = inner.output.len() - MOST;
@@ -1541,6 +1565,7 @@ impl Session {
         let mut inner = self.lock();
         inner.read_output();
         inner.output.clear();
+        inner.suite = Default::default();
         inner.run_keys.clear();
         // A run the shell never said the end of is over now.
         if let Some(open) = inner.current.take()
@@ -1573,6 +1598,7 @@ impl Session {
             dead_letters,
             own_keys: Vec::new(),
             printed: "".into(),
+            tests: Default::default(),
         });
         inner.current = Some(id);
         inner.version += 1;
@@ -1584,6 +1610,7 @@ impl Session {
         let mut inner = self.lock();
         inner.read_output();
         inner.output.clear();
+        inner.suite = Default::default();
         inner.run_keys.clear();
         let Some(id) = inner.current.take() else {
             return;
@@ -2593,7 +2620,7 @@ mod tests {
         let session = Session::default();
         let arrive = |id| {
             session.arrive(id, Some("test"), Some("boto3 1.35.0"));
-            session.lock().arriving[&id]
+            session.lock().arriving[&id].0
         };
         let first = session.start_run("pytest".into());
         assert_eq!(arrive(1), Some(first));
@@ -2603,6 +2630,36 @@ mod tests {
         let second = session.start_run("pytest".into());
         assert_eq!(arrive(3), None);
         assert_eq!(session.run(second).unwrap().own_key_calls(), 1);
+    }
+
+    #[test]
+    fn a_call_goes_to_the_test_it_was_made_in() {
+        let session = Session::default();
+        let run = session.start_run("pytest".into());
+        let arrive = |id| session.arrive(id, Some(TERMINAL_KEY), None);
+        let answer = |id| {
+            session.record(Call {
+                id,
+                ..call("ssm", None)
+            })
+        };
+        arrive(1);
+        answer(1);
+        // The next test's call is here before the mark of the last is heard.
+        arrive(2);
+        session.printed(b"F");
+        answer(2);
+        session.printed(b".");
+        session.printed(b"\n1 failed, 1 passed in 0.10s\n");
+        session.end_run(1);
+        let tests = session.run(run).unwrap().tests;
+        let of: Vec<_> = session
+            .snapshot()
+            .calls
+            .iter()
+            .map(|c| tests.partition_point(|t| t.to <= c.after))
+            .collect();
+        assert_eq!((tests.len(), of), (2, vec![0, 1]));
     }
 
     #[test]
@@ -2770,6 +2827,8 @@ mod tests {
             response: Exchange::default(),
             function: None,
             undelivered: None,
+            after: 0,
+            more: false,
         }
     }
 

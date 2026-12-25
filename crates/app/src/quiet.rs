@@ -1,0 +1,315 @@
+//! Why a read came back with nothing, or with less than there is, when no
+//! call failed and nothing was kept back: the item goes by another key, the
+//! message is still on its way or someone has it, only the first page was
+//! read, the trigger is off. Facts from the calls Lenslet recorded; that they
+//! are why the command failed is not said.
+
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::{
+    delivery,
+    diagnosis::name_of,
+    session::{Call, ResourceId},
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Quiet {
+    /// No item has the key; the keys written there lately, the nearest first.
+    NoItem {
+        table: String,
+        key: String,
+        written: Vec<String>,
+    },
+    /// The queue's message is not to be seen for so many seconds after it was
+    /// sent.
+    Delayed { queue: String, seconds: u64 },
+    /// It was received before, and not deleted: hidden until its visibility
+    /// timeout ends.
+    InFlight { queue: String },
+    /// The queue's trigger had it already.
+    Taken { queue: String, function: String },
+    /// The answer was one page, and there is more.
+    OnePage { what: String },
+    /// The trigger that would have passed on what was sent is disabled.
+    Off { function: String, source: String },
+}
+
+impl Quiet {
+    pub fn title(&self, zh: bool) -> String {
+        match self {
+            Quiet::NoItem { table, key, .. } if zh => format!("{table} 里没有 {key} 这一条"),
+            Quiet::NoItem { table, key, .. } => format!("{table} has no item with {key}"),
+            Quiet::Delayed { queue, .. } if zh => format!("{queue} 的消息还在延迟中"),
+            Quiet::Delayed { queue, .. } => format!("The message in {queue} is still delayed"),
+            Quiet::InFlight { queue } if zh => format!("{queue} 的消息之前已被取走，还没有删除"),
+            Quiet::InFlight { queue } => {
+                format!("The message in {queue} was received before, and not deleted")
+            }
+            Quiet::Taken { queue, function } if zh => {
+                format!("{queue} 的消息已被触发器交给 {function}")
+            }
+            Quiet::Taken { queue, function } => {
+                format!("The trigger of {function} took the message from {queue}")
+            }
+            Quiet::OnePage { what } if zh => format!("{what} 只读了第一页"),
+            Quiet::OnePage { what } => format!("Only one page of {what} was read"),
+            Quiet::Off { function, .. } if zh => format!("{function} 的触发器已停用"),
+            Quiet::Off { function, .. } => format!("The trigger of {function} is disabled"),
+        }
+    }
+
+    pub fn reason(&self, zh: bool) -> String {
+        match self {
+            Quiet::NoItem { written, .. } if written.is_empty() => pick(
+                zh,
+                "Nothing written to it was seen.",
+                "没有看到往里写过东西。",
+            ),
+            Quiet::NoItem { written, .. } if zh => format!("写进去的是 {}。", written.join("、")),
+            Quiet::NoItem { written, .. } => format!("Written to it: {}.", written.join(", ")),
+            Quiet::Delayed { seconds, .. } if zh => {
+                format!("它要在发出 {seconds} 秒后才能收到，读的时候还没到。")
+            }
+            Quiet::Delayed { seconds, .. } => {
+                format!(
+                    "It can be received {seconds} s after it is sent, and was asked for sooner."
+                )
+            }
+            Quiet::InFlight { .. } => pick(
+                zh,
+                "It stays hidden until its visibility timeout ends.",
+                "可见性超时结束之前，别人收不到它。",
+            ),
+            Quiet::Taken { .. } => pick(
+                zh,
+                "A queue with a trigger is emptied by it.",
+                "有触发器的队列，消息会先被触发器取走。",
+            ),
+            Quiet::OnePage { .. } => pick(
+                zh,
+                "The answer says there is more: ask again from where it ended, or use a paginator.",
+                "返回里说明后面还有：从结束处接着读，或使用分页器。",
+            ),
+            Quiet::Off { source, .. } if zh => format!("发到 {source} 的内容没有交给它。"),
+            Quiet::Off { source, .. } => format!("What was sent to {source} was not passed on."),
+        }
+    }
+}
+
+fn pick(zh: bool, en: &str, said: &str) -> String {
+    if zh { said } else { en }.to_string()
+}
+
+/// What the last thing `scope` read says of why it found nothing, else that a
+/// trigger it relied on is off: the call that shows it, and what it is.
+pub fn found(scope: &[&Arc<Call>], calls: &[Arc<Call>]) -> Option<(usize, Quiet)> {
+    // (Tests clean up after themselves.)
+    let last = scope
+        .iter()
+        .rfind(|c| !c.internal && c.undelivered.is_none() && !c.operation.starts_with("Delete"));
+    last.filter(|c| !c.failed())
+        .and_then(|c| Some((c.seq, read(c, calls)?)))
+        .or_else(|| off(scope, calls))
+}
+
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+fn read(call: &Call, calls: &[Arc<Call>]) -> Option<Quiet> {
+    let request = json(&call.request.body);
+    let what = name_of(call)?;
+    match (call.service.as_str(), call.operation.as_str()) {
+        ("dynamodb", "GetItem") => no_item(call, &what, &request, calls),
+        ("dynamodb", "Scan" | "Query") => {
+            (call.more && request["Limit"].is_null()).then_some(Quiet::OnePage { what })
+        }
+        ("s3", "ListObjectsV2" | "ListObjects") => {
+            (call.more && !call.path.contains("max-keys=")).then_some(Quiet::OnePage { what })
+        }
+        ("sqs", "ReceiveMessage") if !received(call) => no_message(call, what, calls),
+        _ => None,
+    }
+}
+
+/// The calls before `call` that went to the same thing, the latest first.
+fn before<'a>(
+    call: &'a Call,
+    calls: &'a [Arc<Call>],
+) -> impl Iterator<Item = &'a Arc<Call>> + use<'a> {
+    let id = name_of(call).map(|name| ResourceId::of_call(call, &name));
+    calls.iter().rev().filter(move |c| {
+        c.seq < call.seq
+            && c.generation == call.generation
+            && !c.failed()
+            && c.undelivered.is_none()
+            && id.as_ref().is_some_and(|id| c.touches(id))
+    })
+}
+
+fn no_item(call: &Call, table: &str, request: &Value, calls: &[Arc<Call>]) -> Option<Quiet> {
+    let answer = json(&call.response.body);
+    if !answer.is_object() || !answer["Item"].is_null() {
+        return None;
+    }
+    let key = request["Key"].as_object()?;
+    let names: Vec<&String> = key.keys().collect();
+    // `id="o-1"`, as a call's target says it.
+    let say = |item: &Value| {
+        let parts: Option<Vec<String>> = names
+            .iter()
+            .map(|name| {
+                let value = item.get(name.as_str())?.as_object()?;
+                let (kind, value) = value.iter().next()?;
+                Some(match (kind.as_str(), value.as_str()) {
+                    ("S", Some(s)) => format!("{name}={s:?}"),
+                    (_, Some(s)) => format!("{name}={s}"),
+                    _ => return None,
+                })
+            })
+            .collect();
+        parts.map(|p| p.join(", "))
+    };
+    let wanted = say(&request["Key"])?;
+    let mut gone: Vec<String> = Vec::new();
+    let mut written: Vec<String> = Vec::new();
+    for c in before(call, calls).take(500) {
+        let body = json(&c.request.body);
+        let one = |entry: &Value| match c.operation.as_str() {
+            "PutItem" => say(&entry["Item"]).map(|k| (k, true)),
+            "UpdateItem" => say(&entry["Key"]).map(|k| (k, true)),
+            "DeleteItem" => say(&entry["Key"]).map(|k| (k, false)),
+            _ => None,
+        };
+        let batch = body["RequestItems"][table].as_array();
+        let changes = one(&body)
+            .into_iter()
+            .chain(batch.into_iter().flatten().filter_map(|r| {
+                say(&r["PutRequest"]["Item"])
+                    .map(|k| (k, true))
+                    .or_else(|| say(&r["DeleteRequest"]["Key"]).map(|k| (k, false)))
+            }));
+        for (key, put) in changes {
+            // (The latest first: what was deleted since is not there.)
+            if gone.contains(&key) || written.contains(&key) {
+                continue;
+            }
+            if put { &mut written } else { &mut gone }.push(key);
+        }
+    }
+    // It was there, and has expired or was deleted some other way.
+    if written.contains(&wanted) {
+        return None;
+    }
+    written.sort_by_key(|k| !crate::diagnosis::alike(k, &wanted));
+    written.truncate(3);
+    Some(Quiet::NoItem {
+        table: table.into(),
+        key: wanted,
+        written,
+    })
+}
+
+/// Whether an answer of `ReceiveMessage` holds a message.
+fn received(call: &Call) -> bool {
+    call.response.body.contains("ReceiptHandle")
+}
+
+fn no_message(call: &Call, queue: String, calls: &[Arc<Call>]) -> Option<Quiet> {
+    let earlier: Vec<_> = before(call, calls).take(500).collect();
+    let at = earlier
+        .iter()
+        .position(|c| c.operation.starts_with("SendMessage"))?;
+    let sent = earlier[at];
+    let function = calls
+        .iter()
+        .filter(|c| c.internal && c.operation == "Invoke" && c.undelivered.is_none())
+        .find(|c| sent.id != 0 && c.parent == Some(sent.id))
+        .and_then(|c| name_of(c));
+    if let Some(function) = function {
+        return Some(Quiet::Taken { queue, function });
+    }
+    let since = &earlier[..at];
+    if since
+        .iter()
+        .any(|c| c.operation.starts_with("DeleteMessage") || c.operation == "PurgeQueue")
+    {
+        return None;
+    }
+    if since
+        .iter()
+        .any(|c| c.operation == "ReceiveMessage" && received(c))
+    {
+        return Some(Quiet::InFlight { queue });
+    }
+    // The message's own delay, else its queue's as it was last set.
+    let seconds = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+    let body = json(&sent.request.body);
+    let delay = seconds(&body["DelaySeconds"]).or_else(|| {
+        earlier
+            .iter()
+            .filter(|c| matches!(c.operation.as_str(), "CreateQueue" | "SetQueueAttributes"))
+            .find_map(|c| seconds(&json(&c.request.body)["Attributes"]["DelaySeconds"]))
+    })?;
+    let waited = (call.at_ms + call.ms).saturating_sub(sent.at_ms);
+    (waited < delay * 1000).then_some(Quiet::Delayed {
+        queue,
+        seconds: delay,
+    })
+}
+
+/// A disabled trigger of something `scope` sent to.
+fn off(scope: &[&Arc<Call>], calls: &[Arc<Call>]) -> Option<(usize, Quiet)> {
+    let generation = scope.last()?.generation;
+    // Each mapping by its id: what it reads, what it invokes, whether it is on.
+    let mut mappings: Vec<(String, String, String, bool)> = Vec::new();
+    for c in calls
+        .iter()
+        .filter(|c| c.service == "lambda" && c.generation == generation && !c.failed())
+        .filter(|c| c.operation.ends_with("EventSourceMapping"))
+    {
+        let answer = json(&c.response.body);
+        let said = |name: &str| answer[name].as_str().unwrap_or_default().to_string();
+        let id = said("UUID");
+        let on = json(&c.request.body)["Enabled"].as_bool();
+        match c.operation.as_str() {
+            "CreateEventSourceMapping" => mappings.push((
+                id,
+                said("EventSourceArn"),
+                delivery::name(&said("FunctionArn")).to_string(),
+                on.unwrap_or(true),
+            )),
+            "UpdateEventSourceMapping" => {
+                if let (Some(m), Some(on)) = (mappings.iter_mut().find(|m| m.0 == id), on) {
+                    m.3 = on;
+                }
+            }
+            "DeleteEventSourceMapping" => mappings.retain(|m| m.0 != id),
+            _ => {}
+        }
+    }
+    mappings
+        .iter()
+        .filter(|m| !m.3)
+        .find_map(|(_, source, function, _)| {
+            let name = delivery::name(source);
+            let sent = scope.iter().rfind(|c| {
+                c.service == delivery::service(source)
+                    && c.undelivered.is_none()
+                    && !c.failed()
+                    && ["Send", "Put", "Update", "BatchWrite", "TransactWrite"]
+                        .iter()
+                        .any(|verb| c.operation.starts_with(verb))
+                    && name_of(c).as_deref() == Some(name)
+            })?;
+            Some((
+                sent.seq,
+                Quiet::Off {
+                    function: function.clone(),
+                    source: name.to_string(),
+                },
+            ))
+        })
+}

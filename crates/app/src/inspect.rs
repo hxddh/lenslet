@@ -91,29 +91,32 @@ pub async fn handle(
             )
         }
         "/_lenslet/v1/diagnosis" => {
-            let diag =
-                crate::diagnosis::diagnose(&snap.calls, selected_run, &snap.runs, &snap.resources)
-                    .or_else(|| {
-                        // If no explicit run was requested and the latest run succeeded,
-                        // keep it clean and report no failure for that run; only fall back
-                        // to all calls when there are no runs yet.
-                        if run_param.is_none() && selected_run.is_none() {
-                            crate::diagnosis::diagnose(
-                                &snap.calls,
-                                None,
-                                &snap.runs,
-                                &snap.resources,
-                            )
-                        } else {
-                            None
-                        }
-                    });
+            // Of a run, why it failed (nothing, of one that went well); of
+            // every call only when there are no runs yet.
+            let explained =
+                crate::diagnosis::explain(&snap.calls, selected_run, &snap.runs, &snap.resources);
+            let diag = explained
+                .why
+                .filter(|_| selected_run.is_some() || run_param.is_none());
+            let tests: Vec<Value> = explained
+                .tests
+                .iter()
+                .map(|(name, why)| {
+                    json!({
+                        "name": name,
+                        "root": why.as_ref().map(|d| d.root),
+                        "cause": why.as_ref().map(cause_json),
+                        "certain": why.as_ref().map(|d| !d.unsure),
+                    })
+                })
+                .collect();
             let Some(diag) = diag else {
                 return json_response(
                     StatusCode::OK,
                     json!({
                         "failed": false,
                         "run": selected_run.map(run_json),
+                        "tests": tests,
                     }),
                 );
             };
@@ -150,6 +153,7 @@ pub async fn handle(
                     "cause": cause_json(&diag),
                     "certain": !diag.unsure,
                     "functionLogs": function_logs,
+                    "tests": tests,
                 }),
             )
         }
@@ -566,6 +570,11 @@ fn cause_json(diag: &Diagnosis) -> Value {
             "function": function,
             "lines": lines,
         }),
+        Cause::Quiet(quiet) => json!({
+            "kind": "nothing_there",
+            "summary": quiet.title(false),
+            "reason": quiet.reason(false),
+        }),
         Cause::NotEmulated => json!({
             "kind": "not_emulated",
             "summary": "AWS Emulator does not emulate this service or operation",
@@ -954,6 +963,25 @@ fn print_diagnosis(v: &Value) {
             );
         }
     }
+    // Each failed test, and why: the chain is the first one's that has one.
+    let tests = v["tests"].as_array().map_or(&[][..], |t| t);
+    if !tests.is_empty() {
+        println!("Failed tests:");
+        for test in tests {
+            println!(
+                "  {}: {}{}",
+                test["name"].as_str().unwrap_or(""),
+                match test["certain"].as_bool() {
+                    Some(false) if test["cause"]["kind"] == "nothing_there" => "maybe ",
+                    Some(false) => "maybe the last call that failed: ",
+                    _ => "",
+                },
+                test["cause"]["summary"]
+                    .as_str()
+                    .unwrap_or("no AWS call explains it")
+            );
+        }
+    }
     if v["failed"].as_bool() != Some(true) {
         let exit = v["run"]["exit"].as_i64().unwrap_or(0);
         println!(
@@ -968,7 +996,9 @@ fn print_diagnosis(v: &Value) {
     }
     println!(
         "{}: {}",
-        if v["certain"].as_bool() == Some(false) {
+        if v["cause"]["kind"] == "nothing_there" {
+            "Possible cause"
+        } else if v["certain"].as_bool() == Some(false) {
             "Last call that failed (nothing says it is the cause)"
         } else {
             "Cause"
