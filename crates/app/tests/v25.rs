@@ -25,6 +25,10 @@ fn python(engine: &Engine, case: &str) -> Command {
         .args(["-c", "exec \"$@\" 2>&1", "sh", &python])
         .args([concat!(env!("CARGO_MANIFEST_DIR"), "/tests/v25.py"), case])
         .env("COLUMNS", "80")
+        // (pytest shows its list of failures whole there, and cut to the
+        // terminal's width elsewhere.)
+        .env_remove("CI")
+        .env_remove("BUILD_NUMBER")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("AWS_ENDPOINT_URL", engine.endpoint())
         .env("AWS_ACCESS_KEY_ID", TERMINAL_KEY)
