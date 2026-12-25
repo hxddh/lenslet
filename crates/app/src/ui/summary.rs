@@ -10,6 +10,7 @@ use std::sync::Arc;
 use lenslet_core::access::Access;
 
 use super::sidebar::service_title;
+use crate::diagnosis::{Cause, Diagnosis};
 use crate::{
     server::changes_resources,
     session::{Call, ResourceId, Run},

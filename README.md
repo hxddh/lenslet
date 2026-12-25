@@ -39,8 +39,10 @@ inside AWS:
   the function it set off, the table write that function was denied) and what
   that failure says: the role is missing a permission, the table was deleted
   by an earlier command, the function ran out of time. When no call failed
-  and the command did, it says what was kept from arriving and why, or shows
-  the error a function printed and went on from. Where Lenslet can make the
+  and the command did, it says what was kept from arriving and why, shows
+  the error a function printed and went on from, or says what is known of the
+  last read (another key, a delayed message, only one page). In a run of
+  pytest or unittest, each failed test is explained by its own calls. Where Lenslet can make the
   fix (allow the role, let a topic into a queue or a bucket into a function,
   raise the timeout, bill the table per request, lengthen a queue's
   visibility timeout), it is one click, and it stays through Rewind and Run

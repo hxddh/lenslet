@@ -79,8 +79,10 @@ pub fn named(text: &str, c: &Call) -> Option<usize> {
         .flatten();
     // A service the emulator does not have answers in no SDK's terms: the
     // SDK shows the answer itself.
+    // (Up to a quote, which it may show escaped.)
+    let start = start.split('\'').next().unwrap_or_default();
     let by_message = (c.unsupported && start.len() >= 20)
-        .then(|| text.rfind(&start))
+        .then(|| text.rfind(start))
         .flatten();
     by_id
         .max(by_name)

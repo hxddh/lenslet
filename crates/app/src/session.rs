@@ -1542,7 +1542,16 @@ impl Session {
         if inner.current.is_none() {
             return;
         }
-        inner.suite.read(text);
+        if inner.suite.read(text) {
+            // A test ended, and with it its own calls: one not answered yet
+            // is the next test's, that came before the mark was heard.
+            let (now, current) = (inner.suite.total, inner.current);
+            for (run, after) in inner.arriving.values_mut() {
+                if *run == current {
+                    *after = now;
+                }
+            }
+        }
         inner.output.extend_from_slice(text);
         if inner.output.len() > 2 * MOST {
             let gone = inner.output.len() - MOST;
@@ -2621,6 +2630,36 @@ mod tests {
         let second = session.start_run("pytest".into());
         assert_eq!(arrive(3), None);
         assert_eq!(session.run(second).unwrap().own_key_calls(), 1);
+    }
+
+    #[test]
+    fn a_call_goes_to_the_test_it_was_made_in() {
+        let session = Session::default();
+        let run = session.start_run("pytest".into());
+        let arrive = |id| session.arrive(id, Some(TERMINAL_KEY), None);
+        let answer = |id| {
+            session.record(Call {
+                id,
+                ..call("ssm", None)
+            })
+        };
+        arrive(1);
+        answer(1);
+        // The next test's call is here before the mark of the last is heard.
+        arrive(2);
+        session.printed(b"F");
+        answer(2);
+        session.printed(b".");
+        session.printed(b"\n1 failed, 1 passed in 0.10s\n");
+        session.end_run(1);
+        let tests = session.run(run).unwrap().tests;
+        let of: Vec<_> = session
+            .snapshot()
+            .calls
+            .iter()
+            .map(|c| tests.partition_point(|t| t.to <= c.after))
+            .collect();
+        assert_eq!((tests.len(), of), (2, vec![0, 1]));
     }
 
     #[test]

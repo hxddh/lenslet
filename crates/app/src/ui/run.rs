@@ -610,8 +610,13 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
         Cause::Printed { function, .. } => {
             format!("No call failed, but {function} printed this")
         }
-        Cause::Quiet(quiet) if zh => format!("没有调用失败，但{}", spaced(&quiet.title(zh))),
-        Cause::Quiet(quiet) => format!("No call failed, but {}", lower(&quiet.title(zh))),
+        Cause::Quiet(quiet) => {
+            format!(
+                "{}{}",
+                t("Possible cause: ", "可能的原因："),
+                quiet.title(zh)
+            )
+        }
         Cause::NotEmulated => ts(
             "AWS Emulator does not serve this operation",
             "AWS Emulator 不支持这个操作",
@@ -625,23 +630,6 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
             Some(step) => format!("{} failed", step.what),
             None => String::new(),
         },
-    }
-}
-
-/// A title to go on a sentence with.
-fn lower(title: &str) -> String {
-    match title.strip_prefix("The ").or(title.strip_prefix("Only ")) {
-        Some(_) => title[..1].to_lowercase() + &title[1..],
-        None => title.to_string(),
-    }
-}
-
-/// A Chinese sentence goes on with a space before a Latin name.
-fn spaced(title: &str) -> String {
-    if title.starts_with(|c: char| c.is_ascii()) {
-        format!(" {title}")
-    } else {
-        title.to_string()
     }
 }
 

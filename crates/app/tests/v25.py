@@ -19,12 +19,12 @@ from v24 import *
 
 H = os.path.dirname(os.path.abspath(__file__))
 PRE = f"import sys; sys.path.insert(0, {H!r})\nfrom v24 import *\nimport pytest\n"
-def pyt(body, runner="pytest"):
+def pyt(body, runner="pytest", *more):
     """Run `body` as a file of tests."""
     with tempfile.TemporaryDirectory() as d:
         (pathlib.Path(d) / "test_shop.py").write_text(PRE + body)
         a = ["pytest", "-p", "no:cacheprovider"] if runner == "pytest" else ["unittest", "test_shop"]
-        sys.exit(subprocess.run([sys.executable, "-m", *a], cwd=d).returncode)
+        sys.exit(subprocess.run([sys.executable, "-m", *a, *more], cwd=d).returncode)
 
 
 # -- several tests in one run
@@ -181,6 +181,38 @@ def t10_same_reason_twice():
 def test_a(): typo()
 def test_b(): typo()
 """)
+
+
+THREE = """
+import unittest
+class T(unittest.TestCase):
+    def test_a(self): typo()
+    def test_b(self):
+        with self.assertRaises(ClientError): typo()
+    def test_c(self): print("hello"); c("ssm").get_parameter(Name="/shop/key")
+"""
+
+
+def t11_verbose():
+    pyt(THREE, "pytest", "-v", "--tb=short")
+
+
+def t12_no_tracebacks():
+    pyt(THREE, "pytest", "-q", "--tb=no")
+
+
+def t13_unittest_verbose():
+    pyt(THREE, "unittest", "-v")
+
+
+def quick():
+    """Sixty tests that take no time, each with one call that says whose it is."""
+    pyt("""
+ssm = c("ssm")
+@pytest.mark.parametrize("n", range(60))
+def test_one(n):
+    ssm.put_parameter(Name=f"/quick/{n}", Value="1", Type="String"); assert n % 2
+""", "pytest", "--tb=short")
 
 
 if __name__ == "__main__":

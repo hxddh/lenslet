@@ -55,6 +55,8 @@ struct Section {
 pub struct Suite {
     /// How much was printed so far, in bytes.
     pub total: u64,
+    /// The marks heard so far.
+    ended: usize,
     line: Vec<u8>,
     /// The marks already read in this line.
     counted: usize,
@@ -76,8 +78,9 @@ pub struct Suite {
 }
 
 impl Suite {
-    /// The command printed `text`.
-    pub fn read(&mut self, text: &[u8]) {
+    /// The command printed `text`: whether a test ended in it.
+    pub fn read(&mut self, text: &[u8]) -> bool {
+        let before = self.ended;
         self.total += text.len() as u64;
         let mut lines = text.split(|b| *b == b'\n').peekable();
         while let Some(part) = lines.next() {
@@ -93,6 +96,7 @@ impl Suite {
                 self.counted = 0;
             }
         }
+        self.ended > before
     }
 
     /// The tests, where they can be told apart.
@@ -115,6 +119,7 @@ impl Suite {
                     self.unclear = true;
                     break;
                 }
+                self.ended += 1;
                 self.tests.push(Test {
                     mark,
                     to: self.total,
@@ -288,7 +293,9 @@ impl Suite {
                 return;
             }
         }
-        if let Some(section) = self.sections.last_mut() {
+        if ruled(line, '-').is_none()
+            && let Some(section) = self.sections.last_mut()
+        {
             keep(&mut section.said, line);
         }
     }
@@ -370,8 +377,11 @@ fn parallel(line: &str) -> bool {
 }
 
 /// The title in a rule of `with`: `==== FAILURES ====`. A bare rule's is
-/// empty.
+/// empty. (`_ _ _ _` parts a traceback, and is none.)
 fn ruled(line: &str, with: char) -> Option<&str> {
+    if !line.chars().take(2).eq([with, with]) {
+        return None;
+    }
     let title = line.trim_matches(with);
     let ruled = if title.is_empty() {
         line.len() >= 60
@@ -445,7 +455,7 @@ mod tests {
             .collect()
     }
 
-    const FAILURES: &str = "\n==== FAILURES ====\n____ test_a ____\n\n> typo()\nE   ClientError: gone\n\nx.py:3: ClientError\n____ T.test_c ____\nE   assert 1 == 2\n";
+    const FAILURES: &str = "\n==== FAILURES ====\n____ test_a ____\n\n> typo()\n_ _ _ _ _ _ _\nE   ClientError: gone\n\nx.py:3: ClientError\n____ T.test_c ____\nE   assert 1 == 2\n";
 
     #[test]
     fn tells_pytests_tests_apart() {

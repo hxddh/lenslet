@@ -189,6 +189,18 @@ fn explains_each_test_by_itself() {
             "GetParameter: no /shop/key",
         ),
         (
+            "t11_verbose",
+            "T.test_a: PutItem: no ordres | T.test_c: GetParameter: no /shop/key",
+        ),
+        (
+            "t12_no_tracebacks",
+            "T.test_a: maybe PutItem: no ordres | T.test_c: maybe GetParameter: no /shop/key",
+        ),
+        (
+            "t13_unittest_verbose",
+            "test_a: PutItem: no ordres | test_c: GetParameter: no /shop/key",
+        ),
+        (
             "t10_same_reason_twice",
             "test_a: PutItem: no ordres | test_b: PutItem: no ordres",
         ),
@@ -240,7 +252,7 @@ fn says_what_is_known_of_a_read_that_found_nothing() {
         ("r6_batch_item_failures", "nothing"),
         (
             "r7_mapping_disabled",
-            "SendMessage: The trigger of r7f is disabled What was sent to r7 was not passed on.",
+            "SendMessage: The trigger of r7f is disabled What was sent to r7tb was not passed on.",
         ),
         ("r8_other_s3_event", "nothing"),
         (
@@ -249,12 +261,32 @@ fn says_what_is_known_of_a_read_that_found_nothing() {
         ),
         (
             "r10_no_rule_matches_kind",
-            "PutEvents > SendMessage: The event did not match the rule r10, so it did not reach r10",
+            "PutEvents > SendMessage: The event does not match the rule r10, so it did not reach r10",
         ),
         ("r11_query_wrong_region_empty", "nothing"),
         (
             "r12_other_item_written",
-            "GetItem: r12tb has no item with id=\"1\" Written to it: id=\"order#1\".",
+            "GetItem: r12 has no item with id=\"1\" Written to it: id=\"order#1\".",
         ),
     ]);
+}
+
+/// Each call goes to the test that made it, however quick they are.
+#[test]
+#[ignore = "needs LENSLET_PYTHON with boto3 and pytest"]
+fn gives_each_call_to_its_test() {
+    let engine = Engine::start(0).expect("start the engine");
+    assert_eq!(run(&engine, "quick"), 1);
+    let snap = engine.snapshot();
+    let tests = &snap.runs.last().unwrap().tests;
+    assert_eq!(tests.len(), 60, "{}", snap.runs.last().unwrap().printed);
+    let mut wrong = Vec::new();
+    for call in snap.calls.iter().filter(|c| c.operation == "PutParameter") {
+        let at = tests.partition_point(|t| t.to <= call.after);
+        let name = call.target.as_deref().unwrap_or_default();
+        if !name.ends_with(&format!("/{at}")) {
+            wrong.push(format!("{name} in {at}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }

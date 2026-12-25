@@ -1,3 +1,41 @@
+# Lenslet 25.0.0
+
+Each failed test, its own reason. A run of tests is many small programs: some
+expect an error and pass, one fails for a reason of its own. Lenslet used to
+look at them all as one command, and could blame what a test that passed had
+meant to happen.
+
+## Tests
+- **Each failed test is explained by itself.** Lenslet reads the marks pytest
+  and unittest print as each test ends, so it knows which calls each one made.
+  Tests that failed for the same reason share one card, with their names on it.
+- **What a passing test saw fail is no reason.** A test that checks for a 404
+  or a refused write no longer takes the blame for the one after it.
+- **A test no AWS call explains is named as such**, so you know to look at its
+  own code.
+- Where the marks do not add up to the count at the end, or tests run side by
+  side (`pytest -n`), the command is explained as a whole, as before.
+- `lenslet diagnosis` lists the failed tests and why; its JSON has `tests`.
+
+## Reasons that were wrong or missing
+- A failure that later went through is no longer blamed, however often it was
+  logged: a retry, a server's request that failed once.
+- A condition that did not hold, in a transaction or a single write, is no
+  longer called a known gap of the emulator.
+- A service the emulator does not have is said to be that, where the SDK only
+  shows an answer it could not read.
+- A presigned URL that was refused is found from the HTTP error it ended in.
+- A function that failed because the function it invoked did leads to that one.
+
+## When nothing failed
+A command can fail with every call answered. When there is no other reason,
+Lenslet says what it knows of the last read, as a fact and not a verdict:
+- the item that is not there, and the keys that were written;
+- the message that is still delayed, was received and not deleted, or was
+  taken by the queue's trigger;
+- a scan, a query or a listing that was only the first page;
+- a trigger that is disabled.
+
 # Lenslet 24.0.0
 
 The right reason. Code handles failures all the time: it looks for a bucket

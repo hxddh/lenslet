@@ -972,9 +972,8 @@ fn print_diagnosis(v: &Value) {
                 "  {}: {}{}",
                 test["name"].as_str().unwrap_or(""),
                 match test["certain"].as_bool() {
-                    Some(false) if test["cause"]["kind"] != "nothing_there" => {
-                        "maybe the last call that failed: "
-                    }
+                    Some(false) if test["cause"]["kind"] == "nothing_there" => "maybe ",
+                    Some(false) => "maybe the last call that failed: ",
                     _ => "",
                 },
                 test["cause"]["summary"]
@@ -998,7 +997,7 @@ fn print_diagnosis(v: &Value) {
     println!(
         "{}: {}",
         if v["cause"]["kind"] == "nothing_there" {
-            "No call failed, but"
+            "Possible cause"
         } else if v["certain"].as_bool() == Some(false) {
             "Last call that failed (nothing says it is the cause)"
         } else {
