@@ -40,13 +40,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - run: python -m pip install boto3
+      - run: python -m pip install boto3 pytest
       - run: cargo fmt -p lenslet -p lenslet-core -- --check
       - run: cargo test --workspace --locked
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 -- --ignored --nocapture
       - run: cargo build --release --locked -p lenslet
       - name: The window starts and serves AWS
         run: |
@@ -76,12 +76,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - run: python -m pip install boto3
+      - run: python -m pip install boto3 pytest
       - run: cargo test --workspace --locked
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 -- --ignored --nocapture
       # CI builds the native (Apple silicon) app only; the release adds x86_64.
       - run: cargo build --release --locked -p lenslet
       - run: bash scripts/package-macos.sh 0.0.0-ci dist

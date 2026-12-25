@@ -472,6 +472,14 @@ pub fn record(
         message: p.message.clone(),
         hint: p.hint.clone(),
     });
+    // (Read from all of it: a page is larger than what is kept of it.)
+    let more = match operation.as_str() {
+        "Scan" | "Query" => response_text.shown.contains("\"LastEvaluatedKey\":{"),
+        "ListObjectsV2" | "ListObjects" => response_text
+            .shown
+            .contains("<IsTruncated>true</IsTruncated>"),
+        _ => false,
+    };
     let unsupported = status == 501
         || failure.as_ref().is_some_and(|f| f.code == "UnknownService")
         || (info.service != "aws" && !SERVICES.contains(&info.service.as_str()) && status >= 400);
@@ -507,6 +515,8 @@ pub fn record(
         response: exchange(&trace.response.headers, response_type, response_text, rbody),
         function: None,
         undelivered: None,
+        after: 0,
+        more,
     }
 }
 

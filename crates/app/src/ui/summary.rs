@@ -39,12 +39,63 @@ pub struct Summary {
     pub dead_letters: Vec<(ResourceId, u64, u64)>,
     /// Why it failed, and what to do.
     pub diagnosis: Option<crate::diagnosis::Diagnosis>,
-    /// The diagnosis' chain, from what the run did to what failed first.
-    pub chain: Vec<Step>,
+    /// The diagnoses to show: the run's one, or one for each different
+    /// reason its tests failed for.
+    pub reasons: Vec<Reason>,
+    /// Its failed tests no AWS call explains.
+    pub unexplained: Vec<String>,
     /// Every failure is on that chain: they are one.
     pub one_cause: bool,
+}
+
+/// A diagnosis as the window shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reason {
+    /// The tests that failed for it, where the run's can be told apart.
+    pub tests: Vec<String>,
+    pub diagnosis: Diagnosis,
+    /// Its chain, from what the run did to what failed first.
+    pub chain: Vec<Step>,
     /// The failure at the bottom of the chain, in its own words.
-    pub root_message: String,
+    pub message: String,
+}
+
+impl Reason {
+    fn of(diagnosis: Diagnosis, scope: &[&Arc<Call>]) -> Reason {
+        let call = |seq: usize| scope.iter().find(|c| c.seq == seq);
+        Reason {
+            tests: Vec::new(),
+            chain: diagnosis
+                .chain
+                .iter()
+                .filter_map(|&seq| call(seq))
+                .map(|c| Step {
+                    seq: c.seq,
+                    service: c.service.clone(),
+                    what: step(c),
+                })
+                .collect(),
+            message: call(diagnosis.root)
+                .and_then(|c| c.failure.as_ref()?.message.clone())
+                .unwrap_or_default(),
+            diagnosis,
+        }
+    }
+
+    /// Whether `other` is the same reason, met again.
+    fn same(&self, other: &Reason) -> bool {
+        let steps = |r: &Reason| r.chain.iter().map(|s| s.what.clone()).collect::<Vec<_>>();
+        let (a, b) = (&self.diagnosis, &other.diagnosis);
+        self.message == other.message
+            && (a.unsure, &a.region) == (b.unsure, &b.region)
+            && match (&a.cause, &b.cause) {
+                // (What it is like, and where it went, changes as calls go by.)
+                (Cause::Missing(a), Cause::Missing(b)) => {
+                    (&a.name, &a.bucket) == (&b.name, &b.bucket)
+                }
+                (a, b) => a == b && steps(self) == steps(other),
+            }
+    }
 }
 
 /// A call of the chain: which one, of what service, and what it was.
@@ -433,9 +484,28 @@ impl Summary {
             .iter()
             .filter(|c| id.is_none() || c.run == id)
             .collect();
-        let diagnosis = crate::diagnosis::diagnose(calls, run.as_ref(), runs, resources);
+        let explained = crate::diagnosis::explain(calls, run.as_ref(), runs, resources);
+        let diagnosis = explained.why;
+        let mut reasons: Vec<Reason> = Vec::new();
+        let mut unexplained = Vec::new();
+        for (test, why) in explained.tests {
+            let Some(why) = why else {
+                unexplained.push(test);
+                continue;
+            };
+            let reason = Reason::of(why, &scope);
+            match reasons.iter_mut().find(|r| r.same(&reason)) {
+                Some(known) => known.tests.push(test),
+                None => reasons.push(Reason {
+                    tests: vec![test],
+                    ..reason
+                }),
+            }
+        }
+        if reasons.is_empty() {
+            reasons.extend(diagnosis.clone().map(|d| Reason::of(d, &scope)));
+        }
         // What did not arrive is no call: only the diagnosis speaks of it.
-        let all = scope.clone();
         let scope: Vec<&Arc<Call>> = scope
             .into_iter()
             .filter(|c| c.undelivered.is_none())
@@ -483,21 +553,8 @@ impl Summary {
                     .filter(|c| c.failed() && !c.unsupported)
                     .all(|c| d.chain.contains(&c.seq))
             }),
-            chain: diagnosis
-                .iter()
-                .flat_map(|d| &d.chain)
-                .filter_map(|seq| all.iter().find(|c| c.seq == *seq))
-                .map(|c| Step {
-                    seq: c.seq,
-                    service: c.service.clone(),
-                    what: step(c),
-                })
-                .collect(),
-            root_message: diagnosis
-                .as_ref()
-                .and_then(|d| scope.iter().find(|c| c.seq == d.root))
-                .and_then(|c| c.failure.as_ref()?.message.clone())
-                .unwrap_or_default(),
+            reasons,
+            unexplained,
             run,
         }
     }
@@ -520,6 +577,7 @@ mod tests {
             dead_letters: Vec::new(),
             own_keys: Vec::new(),
             printed: "".into(),
+            tests: Default::default(),
         }
     }
 

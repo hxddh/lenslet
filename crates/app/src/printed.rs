@@ -77,7 +77,50 @@ pub fn named(text: &str, c: &Call) -> Option<usize> {
     let by_code = (!code.is_empty() && start.len() >= 8)
         .then(|| text.rfind(&format!("{code}: {start}")))
         .flatten();
-    by_id.max(by_name).max(by_code)
+    // A service the emulator does not have answers in no SDK's terms: the
+    // SDK shows the answer itself.
+    let by_message = (c.unsupported && start.len() >= 20)
+        .then(|| text.rfind(&start))
+        .flatten();
+    by_id
+        .max(by_name)
+        .max(by_code)
+        .max(by_message)
+        .max(by_status(text, c))
+}
+
+/// Where `text` last says a plain HTTP request (a presigned URL's) was
+/// answered as `c` was, in the words of the clients that say it.
+fn by_status(text: &str, c: &Call) -> Option<usize> {
+    let sdk = |client: &str| {
+        ["AWS ", "boto", "Terraform"]
+            .iter()
+            .any(|name| client.starts_with(name))
+    };
+    if c.status < 400 || c.service == "execute-api" || c.client.as_deref().is_none_or(sdk) {
+        return None;
+    }
+    let status = c.status;
+    [
+        // urllib, requests (either kind), httpx, curl.
+        format!("HTTP Error {status}: "),
+        format!("{status} Client Error: "),
+        format!("{status} Server Error: "),
+        format!("error '{status} "),
+        format!("returned error: {status}"),
+    ]
+    .iter()
+    .filter_map(|said| text.rfind(said))
+    .max()
+}
+
+/// Whether a test died of a mistake of its own (an assertion that did not
+/// hold), rather than of an error raised on purpose.
+pub fn own_mistake(said: &str) -> bool {
+    said.lines().any(|line| {
+        let name = line.split([':', ' ']).next().unwrap_or(line);
+        own_type(name)
+    })
 }
 
 /// Whether an error no call accounts for was printed after `from`: a
