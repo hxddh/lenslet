@@ -21,7 +21,7 @@ failure no longer stands beside a green terminal.
   the folder the command went to.
 
 ## Underneath
-- **AWS Emulator v1.0.1399** (it was v1.0.823), with some 2,100 fixes in the
+- **AWS Emulator v1.0.1399** (it was v1.0.823), with about 2,000 fixes in the
   services Lenslet serves: fewer failures that are the emulator's and not your
   code's. Its list of known gaps is up to date too.
 - Native Shell 0.11.1.
