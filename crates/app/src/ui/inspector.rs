@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use nsh_base::{EditorApi, EditorDecoration, EditorPosition, EditorRange, EditorScrollBeyond};
 use nsh_core::prelude::*;
 
 use super::{
@@ -35,7 +36,10 @@ pub fn inspector(ui: Ui) -> impl IntoElement {
     };
     view().flex_1().child(dynamic(move || {
         if let Some(p) = ui.preview.get() {
-            return page(preview(ui, p));
+            return match p.line {
+                Some(line) => code(ui, p, line).into_element(),
+                None => page(preview(ui, p)),
+            };
         }
         match call.get() {
             Some(Held(call)) => page(about(ui, call)),
@@ -44,23 +48,62 @@ pub fn inspector(ui: Ui) -> impl IntoElement {
     }))
 }
 
+/// What was opened, by name, and the way to close it.
+fn opened(ui: Ui, title: String) -> View {
+    view()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .child(heading(title).flex_1().selectable(true))
+        .child(tool_button(
+            Icon::Close,
+            || ts("Close", "关闭"),
+            || false,
+            move || ui.preview.set(None),
+        ))
+}
+
+/// A file of your code, at the line a failure came from.
+fn code(ui: Ui, p: Preview, line: u32) -> View {
+    /// The lines shown above it.
+    const ABOVE: u32 = 6;
+    let editor = component_ref::<nsh_base::Editor>();
+    let at = line.saturating_sub(1);
+    let mut mark = EditorDecoration::default();
+    mark.range = EditorRange::new(EditorPosition::new(at, 0), EditorPosition::new(at, 0));
+    mark.line_class = Some("bg-[#c4283a]/[0.10] dark:bg-[#ff7a85]/[0.16]".into());
+    effect(move || {
+        if let Some(api) = editor.api::<EditorApi>() {
+            api.reveal_line_at_top(at.saturating_sub(ABOVE));
+        }
+    });
+    let name = p.title.rsplit_once(':').map_or(&*p.title, |(file, _)| file);
+    view()
+        .flex_1()
+        .child(opened(ui, p.title.clone()).px(px(18.0)).pt(px(16.0)))
+        .child(
+            nsh_base::editor()
+                .component_ref(&editor)
+                .default_value(SharedString::from(p.body.clone()))
+                .language(SharedString::from(name.to_string()))
+                .read_only(true)
+                .active_line(false)
+                .scroll_beyond_last_line(EditorScrollBeyond::None)
+                .decorations(vec![mark])
+                .font_family(SharedString::from(MONO))
+                .font_size(px(12.0))
+                .line_height(px(18.0))
+                .accessibility_label(SharedString::from(p.title))
+                .flex_1()
+                .mt(px(10.0)),
+        )
+}
+
 /// An object, a message, an item, opened on a resource's page.
 fn preview(ui: Ui, p: Preview) -> View {
     let copied = p.body.clone();
     view()
-        .child(
-            view()
-                .flex_row()
-                .items_start()
-                .gap(px(8.0))
-                .child(heading(p.title).flex_1().selectable(true))
-                .child(tool_button(
-                    Icon::Close,
-                    || ts("Close", "关闭"),
-                    || false,
-                    move || ui.preview.set(None),
-                )),
-        )
+        .child(opened(ui, p.title))
         .child(json_block(p.body))
         .child(
             view()

@@ -17,13 +17,14 @@ use super::{
     Filter, Lang, Page, Ui, View as Tab, calls, engine, lang,
     sidebar::service_title,
     style::*,
-    summary::{Summary, segments},
+    summary::{Compared, Summary, Whole, segments},
     t,
     timeline::{Scale, strip},
     ts,
 };
 use crate::{
     diagnosis::Cause,
+    failures::Place,
     session::{Override, OverrideKind, ResourceId},
 };
 
@@ -342,6 +343,43 @@ fn verdict(s: &Summary) -> (String, String) {
     (lead, rest)
 }
 
+/// What became of the last run's failures; whether each is bad news.
+fn since(c: &Compared) -> Vec<(String, bool)> {
+    let mut said = Vec::new();
+    let mut of = |names: &[String], what: String, bad: bool| {
+        if !names.is_empty() {
+            let names = named(names.iter().map(String::as_str));
+            said.push((format!("{what}{names}"), bad));
+        }
+    };
+    of(&c.fixed, ts("Fixed: ", "已修好："), false);
+    of(
+        &c.other,
+        ts("Fails for another reason now: ", "换了一个原因失败："),
+        true,
+    );
+    of(&c.new, ts("New since last time: ", "上次没有失败："), true);
+    if said.is_empty() && c.still > 0 {
+        said.push((
+            ts("The same tests failed last time", "上次失败的也是这些"),
+            false,
+        ));
+    }
+    said.extend(c.whole.map(|whole| match whole {
+        Whole::Fixed => (ts("It failed last time", "上次失败，这次通过了"), false),
+        Whole::Broke => (ts("It passed last time", "上次是通过的"), true),
+        Whole::Same => (
+            ts("The same failure as last time", "与上次的失败相同"),
+            false,
+        ),
+        Whole::Other => (
+            ts("Another failure than last time", "和上次失败的原因不同"),
+            true,
+        ),
+    }));
+    said
+}
+
 /// What else is worth a word: what changed since the last time, messages
 /// gone to a dead-letter queue, a function near its limits. Each opens what
 /// it names.
@@ -359,39 +397,7 @@ fn asides(ui: Ui) -> impl IntoElement {
         let mut said: Vec<(String, bool, To)> = Vec::new();
         ui.summary.with(|s| {
             if let Some(c) = &s.compared {
-                if !c.fixed.is_empty() {
-                    let n = c.fixed.len();
-                    said.push((
-                        if zh {
-                            format!("上次的 {n} 个失败已修好")
-                        } else {
-                            format!(
-                                "{} from last time fixed",
-                                count(n, "failure", "failures", "")
-                            )
-                        },
-                        false,
-                        To::Call(c.fixed[0].1),
-                    ));
-                }
-                if let Some((what, seq)) = c.new.first() {
-                    let more = match c.new.len() {
-                        1 => String::new(),
-                        n => format!(" +{}", n - 1),
-                    };
-                    said.push((
-                        format!("{} {what}{more}", t("New since last time:", "上次没有：")),
-                        true,
-                        To::Call(*seq),
-                    ));
-                }
-                if c.fixed.is_empty() && c.new.is_empty() && c.still > 0 {
-                    said.push((
-                        ts("The same failures as last time", "与上次的失败相同"),
-                        false,
-                        To::Nothing,
-                    ));
-                }
+                said.extend(since(c).into_iter().map(|(l, bad)| (l, bad, To::Nothing)));
             }
             for (name, holds, came) in &s.dead_letters {
                 let line = match (s.run.is_some(), zh) {
@@ -726,7 +732,7 @@ fn why(ui: Ui) -> impl IntoElement {
             });
         }
         if !unexplained.is_empty() {
-            let names = named(&unexplained);
+            let names = named(unexplained.iter().map(|t| &*t.name));
             notes.push(if zh() {
                 format!("{names}：没有 AWS 调用能解释，请看终端里的输出。")
             } else {
@@ -736,19 +742,89 @@ fn why(ui: Ui) -> impl IntoElement {
         for said in notes {
             all = all.child(note(said).mx(px(EDGE)).pt(px(10.0)).selectable(true));
         }
+        if let Some(lines) = lines(ui, unexplained.iter().filter_map(|t| t.place.as_ref())) {
+            all = all.child(lines.mx(px(EDGE)));
+        }
         all.into_element()
     })
 }
 
 /// A few tests by name, and how many more.
-fn named(tests: &[String]) -> String {
+fn named<'a>(tests: impl Iterator<Item = &'a str>) -> String {
     const MOST: usize = 4;
+    let tests: Vec<&str> = tests.collect();
     let names = tests[..tests.len().min(MOST)].join(t(", ", "、"));
     match tests.len().saturating_sub(MOST) {
         0 => names,
         n if zh() => format!("{names} 等 {} 个测试", n + MOST),
         n => format!("{names} and {n} more"),
     }
+}
+
+/// The lines of your code a failure came from: each opens the file there.
+fn lines<'a>(ui: Ui, places: impl Iterator<Item = &'a Place>) -> Option<View> {
+    const MOST: usize = 3;
+    let mut each: Vec<&Place> = Vec::new();
+    for place in places {
+        if !each.contains(&place) {
+            each.push(place);
+        }
+    }
+    each.truncate(MOST);
+    if each.is_empty() {
+        return None;
+    }
+    let run = ui.run();
+    let (dir, ended) = ui.snap.with_untracked(|s| {
+        let run = s.runs.iter().find(|r| Some(r.id) == run);
+        (
+            run.and_then(|r| r.dir.clone()),
+            run.and_then(|r| r.ended_ms),
+        )
+    });
+    let mut all = view().pt(px(8.0)).gap(px(2.0));
+    for place in each {
+        let label = place.label(dir.as_deref());
+        let Some(path) = place.path(dir.as_deref()) else {
+            all = all.child(mono(label).text_color(ink2()).selectable(true));
+            continue;
+        };
+        let (title, line) = (label.clone(), place.line);
+        let mut row = pressable({
+            let path = path.clone();
+            move || ui.show_code(title.clone(), &path, line)
+        })
+        .self_start()
+        .max_w(relative(1.0))
+        .gap(px(12.0))
+        .px(px(6.0))
+        .mx(px(-6.0))
+        .py(px(2.0))
+        .child(mono(label).text_color(accent()).number_of_lines(1));
+        if let Some(code) = line_of(&path, line, ended) {
+            row = row.child(
+                mono(code)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_color(ink2())
+                    .number_of_lines(1),
+            );
+        }
+        all = all.child(row);
+    }
+    Some(all)
+}
+
+/// Line `line` of the file at `path`, as it was when the run ended.
+fn line_of(path: &std::path::Path, line: u32, ended_ms: Option<u64>) -> Option<String> {
+    let about = std::fs::metadata(path).ok()?;
+    let changed = about.modified().ok()?.duration_since(std::time::UNIX_EPOCH);
+    if about.len() > 4 << 20 || changed.ok()?.as_millis() as u64 > ended_ms? {
+        return None;
+    }
+    let code = std::fs::read_to_string(path).ok()?;
+    let code = code.lines().nth(line as usize - 1)?.trim();
+    (!code.is_empty()).then(|| code.chars().take(300).collect())
 }
 
 /// From what the run did to what failed first, what that says, and what to
@@ -761,6 +837,7 @@ fn reason_card(
 ) -> AnyElement {
     let super::summary::Reason {
         tests,
+        place,
         diagnosis,
         chain,
         message,
@@ -797,8 +874,12 @@ fn reason_card(
     }
     let mut title = said(&diagnosis.cause, chain.last());
     let mut told = told(&diagnosis.cause, &message);
-    // Only the last call that failed: what is said of it is no verdict.
-    if diagnosis.unsure && !matches!(diagnosis.cause, Cause::Quiet(_)) {
+    let guessed = diagnosis.unsure && !matches!(diagnosis.cause, Cause::Quiet(_));
+    if guessed && !tests.is_empty() {
+        // Likely this test's: its error does not say.
+        title = format!("{}{title}", t("Possible cause: ", "可能的原因："));
+    } else if guessed {
+        // Only the last call that failed: what is said of it is no verdict.
         let known = !matches!(diagnosis.cause, Cause::Other);
         let what = chain.last().map(|s| s.what.clone()).unwrap_or_default();
         let of_it = std::mem::replace(
@@ -821,7 +902,8 @@ fn reason_card(
         .rounded(card_radius())
         .bg(red_bg())
         .when(!tests.is_empty(), |card| {
-            card.child(note(named(&tests)).pb(px(6.0)).selectable(true))
+            let names = named(tests.iter().map(|t| &*t.name));
+            card.child(note(names).pb(px(6.0)).selectable(true))
         })
         .child(steps)
         .child(heading(title).pt(px(9.0)).selectable(true));
@@ -833,6 +915,10 @@ fn reason_card(
                 .number_of_lines(4)
                 .selectable(true),
         );
+    }
+    let places = tests.iter().filter_map(|t| t.place.as_ref()).chain(&place);
+    if let Some(lines) = lines(ui, places) {
+        card = card.child(lines);
     }
     if let Some(acts) = acts(ui, &diagnosis, rerun) {
         card = card.child(view().pt(px(13.0)).child(acts));

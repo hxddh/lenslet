@@ -250,6 +250,8 @@ pub enum View {
 pub struct Preview {
     pub title: String,
     pub body: String,
+    /// Of a file of code: the line to show, from 1.
+    pub line: Option<u32>,
 }
 
 /// The window's state: signals, so every part reads what it shows.
@@ -546,6 +548,22 @@ impl Ui {
         self.inspector.set(true);
     }
 
+    /// Open the file at `path` beside the work, at `line`.
+    pub fn show_code(&self, title: String, path: &std::path::Path, line: u32) {
+        match std::fs::read(path) {
+            Ok(code) => {
+                self.selected.set(None);
+                self.inspector.set(true);
+                self.preview.set(Some(Preview {
+                    title,
+                    body: String::from_utf8_lossy(&code).into_owned(),
+                    line: Some(line),
+                }));
+            }
+            Err(e) => self.say(format!("{}: {e}", path.display())),
+        }
+    }
+
     /// Select the next failed call in the list after the one selected (the
     /// one before it, `back`), around from the end.
     pub fn next_failure(&self, back: bool) {
@@ -764,14 +782,22 @@ impl Ui {
         lenslet_core::policy::compile(&accesses)
     }
 
+    /// The file picked in a dialog; or say why the dialog did not show.
+    pub fn picked(&self, answer: Result<Option<PathBuf>, String>) -> Option<PathBuf> {
+        answer.unwrap_or_else(|why| {
+            self.say(why);
+            None
+        })
+    }
+
     pub fn save_policy(&self) {
         let ui = *self;
         let policy = self.policy();
         ui.spawn(async move {
-            let dialog = nsh_core::file_dialog::SaveDialog::new()
+            let dialog = file_dialog()
                 .file_name("lenslet-policy.json")
                 .button_label(t("Save", "保存"));
-            if let Ok(Some(path)) = pick_save_path(dialog).await {
+            if let Some(path) = ui.picked(dialog.save_file().await) {
                 match std::fs::write(&path, policy) {
                     Ok(()) => ui.say(t("Saved the IAM policy", "已保存 IAM 策略")),
                     Err(e) => ui.say(e.to_string()),
@@ -784,14 +810,14 @@ impl Ui {
     pub fn save_account(&self) {
         let ui = *self;
         ui.spawn(async move {
-            let dialog = nsh_core::file_dialog::SaveDialog::new()
+            let dialog = file_dialog()
                 .file_name("account.lenslet.json")
                 .filter(nsh_core::file_dialog::FileFilter::new(
                     t("Lenslet account", "Lenslet 账户"),
                     ["json"],
                 ))
                 .button_label(t("Save", "保存"));
-            if let Ok(Some(path)) = pick_save_path(dialog).await {
+            if let Some(path) = ui.picked(dialog.save_file().await) {
                 // Written on the engine's threads: the account can be large.
                 ui.hold(ts("Saving the account…", "正在保存账户…"));
                 match engine().save_account_to(Some(path)).await {
@@ -807,16 +833,13 @@ impl Ui {
     pub fn open_account(&self) {
         let ui = *self;
         ui.spawn(async move {
-            let dialog = nsh_core::file_dialog::OpenDialog::files()
+            let dialog = file_dialog()
                 .filter(nsh_core::file_dialog::FileFilter::new(
                     t("Lenslet account", "Lenslet 账户"),
                     ["json"],
                 ))
                 .button_label(t("Open", "打开"));
-            let Ok(Some(paths)) = pick_paths(dialog).await else {
-                return;
-            };
-            if let Some(path) = paths.into_iter().next() {
+            if let Some(path) = ui.picked(dialog.open_file().await) {
                 ui.open_account_file(path).await;
             }
         });
@@ -853,10 +876,10 @@ impl Ui {
         let ui = *self;
         let calls = self.snap.with_untracked(|s| s.calls.clone());
         ui.spawn(async move {
-            let dialog = nsh_core::file_dialog::SaveDialog::new()
+            let dialog = file_dialog()
                 .file_name("lenslet-session.json")
                 .button_label(t("Export", "导出"));
-            if let Ok(Some(path)) = pick_save_path(dialog).await {
+            if let Some(path) = ui.picked(dialog.save_file().await) {
                 ui.hold(ts("Exporting the session…", "正在导出会话…"));
                 let written = offload(move || {
                     let json = session_json(&calls);
@@ -1324,7 +1347,7 @@ fn workbench() -> AnyElement {
                 Page::Resource(..) => {
                     ui.preview.with(|p| p.is_some()) || ui.selected.get().is_some()
                 }
-                _ => ui.shown.get().is_some(),
+                _ => ui.preview.with(|p| p.is_some()) || ui.shown.get().is_some(),
             }
     };
     let work = card().flex_1().child(toolbar(ui)).child(

@@ -155,11 +155,8 @@ pub fn panel(ui: Ui) -> impl IntoElement {
         move || {
             let restart = restart.clone();
             spawn(async move {
-                let dialog =
-                    nsh_core::file_dialog::OpenDialog::folders().directory(folder.get_untracked());
-                if let Ok(Some(paths)) = pick_paths(dialog).await
-                    && let Some(path) = paths.into_iter().next()
-                {
+                let dialog = file_dialog().directory(folder.get_untracked());
+                if let Some(path) = ui.picked(dialog.open_folder().await) {
                     folder.set(path);
                     restart();
                 }

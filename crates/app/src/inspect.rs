@@ -101,9 +101,12 @@ pub async fn handle(
             let tests: Vec<Value> = explained
                 .tests
                 .iter()
-                .map(|(name, why)| {
+                .map(|test| {
+                    let why = &test.why;
                     json!({
-                        "name": name,
+                        "name": test.name,
+                        "file": test.place.as_ref().map(|p| &p.file),
+                        "line": test.place.as_ref().map(|p| p.line),
                         "root": why.as_ref().map(|d| d.root),
                         "cause": why.as_ref().map(cause_json),
                         "certain": why.as_ref().map(|d| !d.unsure),
@@ -968,13 +971,17 @@ fn print_diagnosis(v: &Value) {
     if !tests.is_empty() {
         println!("Failed tests:");
         for test in tests {
+            let at = match (test["file"].as_str(), test["line"].as_u64()) {
+                (Some(file), Some(line)) => format!(" ({file}:{line})"),
+                _ => String::new(),
+            };
             println!(
-                "  {}: {}{}",
+                "  {}{at}: {}{}",
                 test["name"].as_str().unwrap_or(""),
-                match test["certain"].as_bool() {
-                    Some(false) if test["cause"]["kind"] == "nothing_there" => "maybe ",
-                    Some(false) => "maybe the last call that failed: ",
-                    _ => "",
+                if test["certain"] == false {
+                    "maybe "
+                } else {
+                    ""
                 },
                 test["cause"]["summary"]
                     .as_str()

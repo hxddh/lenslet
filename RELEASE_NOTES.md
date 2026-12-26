@@ -1,3 +1,36 @@
+# Lenslet 26.0.0
+
+Each failure: why, at which line, and whether it is fixed. 25.0.0 explained
+each failed test of pytest and unittest as they usually run. This version does
+so for the other ways tests are run, shows the line of your code, and tells
+what became of each failure when you run again.
+
+## Why
+- **Each failed test has its own reason under Jest, Vitest, Mocha, `node:test`
+  and `go test`**, and under pytest however it is run: side by side (`-n`),
+  with coverage (`--cov`), with pytest-sugar.
+- Where nothing says when a test ran, it is matched to its calls by its own
+  error. A reason that is only likely is shown as a possible cause.
+
+## At which line
+- **The line of your code is beside the reason**, for tests and for a script
+  or program that ends in an error; the SDK's and other packages' lines are
+  passed over.
+- **Press it to read the file there**, beside the run.
+- `lenslet diagnosis` and its JSON name each failed test's file and line.
+
+## Fixed or not
+- **A command run again says which tests are fixed, which are new, and which
+  fail for another reason now.** This used to go by the calls that failed: a
+  command that passed could read "the same failures as last time", and names
+  made up for each run looked like new failures.
+- A single test, run alone after the whole suite, is compared too.
+
+## The window
+- Built on Native Shell 0.11.0. A resource's table keeps its place when you
+  come back to it, and Enter opens the row.
+- A file dialog that cannot be shown says why.
+
 # Lenslet 25.0.0
 
 Each failed test, its own reason. A run of tests is many small programs: some

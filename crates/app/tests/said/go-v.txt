@@ -1,0 +1,11 @@
+=== RUN   TestRefusesUnknownQueue
+--- PASS: TestRefusesUnknownQueue (0.01s)
+=== RUN   TestSavesOrder
+    shop_test.go:6: operation error DynamoDB: PutItem, https response error StatusCode: 400, RequestID: YNDDLJDASVZ35QBBW88URJINJEH1OYL9K28ETVV316QY1M7TQDCY, ResourceNotFoundException: Requested resource not found
+--- FAIL: TestSavesOrder (0.00s)
+=== RUN   TestReceives
+    shop_test.go:7: got 0 messages, want 1
+--- FAIL: TestReceives (0.01s)
+FAIL
+FAIL	x	0.024s
+FAIL

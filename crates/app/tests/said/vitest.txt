@@ -1,0 +1,75 @@
+[1G[0K[?25l
+ RUN  v5.1.2 /home/me/shop
+
+(node:8533) [DEP0066] DeprecationWarning: OutgoingMessage.prototype._headers is deprecated
+(Use `node --trace-deprecation ...` to show where the warning was created)
+ ❯ t/shop.vitest.test.mjs (4 tests | 3 failed) 1114ms
+   ❯ shop (4)
+     × saves an order 16ms
+     × sends a notice 1025ms
+     × reads the key 7ms
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  t/shop.vitest.test.mjs > shop > saves an order
+ResourceNotFoundException: Requested resource not found
+ ❯ AwsJson1_0Protocol.handleError node_modules/@aws-sdk/core/dist-cjs/submodules/protocols/index.js:263:27
+ ❯ AwsJson1_0Protocol.deserializeResponse node_modules/@smithy/core/dist-cjs/submodules/protocols/index.js:833:13
+ ❯ node_modules/@smithy/core/dist-cjs/submodules/schema/index.js:23:24
+ ❯ node_modules/@smithy/core/dist-cjs/index.js:118:20
+ ❯ node_modules/@smithy/core/dist-cjs/submodules/retry/index.js:213:50
+ ❯ node_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js:33:26
+ ❯ t/shop.vitest.test.mjs:4:33
+      2| describe("shop",()=>{
+      3| test("refuses unknown queue",async()=>{await expect(l.missingQueue()).rejects.toThrow()});
+      4| test("saves an order",async()=>{await l.typo()});
+       |                                 ^
+      5| test("sends a notice",async()=>{expect(await l.filtered()).toBe(1)});
+      6| test("reads the key",async()=>{await l.param()});
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯
+
+ FAIL  t/shop.vitest.test.mjs > shop > sends a notice
+AssertionError: expected +0 to be 1 // Object.is equality
+
+- Expected
++ Received
+
+- 1
++ 0
+
+ ❯ t/shop.vitest.test.mjs:5:60
+      3| test("refuses unknown queue",async()=>{await expect(l.missingQueue()).rejects.toThrow()});
+      4| test("saves an order",async()=>{await l.typo()});
+      5| test("sends a notice",async()=>{expect(await l.filtered()).toBe(1)});
+       |                                                            ^
+      6| test("reads the key",async()=>{await l.param()});
+      7| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯
+
+ FAIL  t/shop.vitest.test.mjs > shop > reads the key
+ParameterNotFound: UnknownError
+ ❯ AwsJson1_1Protocol.handleError node_modules/@aws-sdk/core/dist-cjs/submodules/protocols/index.js:263:27
+ ❯ AwsJson1_1Protocol.deserializeResponse node_modules/@smithy/core/dist-cjs/submodules/protocols/index.js:833:13
+ ❯ node_modules/@smithy/core/dist-cjs/submodules/schema/index.js:23:24
+ ❯ node_modules/@smithy/core/dist-cjs/index.js:118:20
+ ❯ node_modules/@smithy/core/dist-cjs/submodules/retry/index.js:213:50
+ ❯ node_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js:33:26
+ ❯ t/shop.vitest.test.mjs:6:32
+      4| test("saves an order",async()=>{await l.typo()});
+      5| test("sends a notice",async()=>{expect(await l.filtered()).toBe(1)});
+      6| test("reads the key",async()=>{await l.param()});
+       |                                ^
+      7| });
+      8|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  3 failed | 1 passed (4)
+   Start at  02:32:22
+   Duration  1.32s (tests 91%, import 8%)
+
+[?25h[1G[0K\[1G[0K

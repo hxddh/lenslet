@@ -283,6 +283,7 @@ impl Engine {
     pub fn on_mark(&self) -> crate::shell::OnMark {
         let session = self.session.clone();
         std::sync::Arc::new(move |mark| match mark {
+            crate::shell::Mark::In(dir) => session.run_in(dir),
             crate::shell::Mark::Start(command) => {
                 session.start_run(command);
             }

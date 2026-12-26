@@ -276,6 +276,8 @@ pub struct Permission {
 pub struct Run {
     pub id: u64,
     pub command: String,
+    /// The folder it ran in, where the shell said.
+    pub dir: Option<std::path::PathBuf>,
     pub started_ms: u64,
     /// When it ended, and with what status; `None` while it runs.
     pub ended_ms: Option<u64>,
@@ -978,6 +980,8 @@ struct Inner {
     output: Vec<u8>,
     /// The tests it runs, as they go by.
     suite: crate::suite::Suite,
+    /// The folder the next command runs in.
+    dir: Option<std::path::PathBuf>,
     /// More was printed than its run was told.
     unread: bool,
     /// The run of each call from outside still being served, decided as it
@@ -1560,6 +1564,11 @@ impl Session {
         inner.unread = true;
     }
 
+    /// The next command runs in `dir`.
+    pub fn run_in(&self, dir: std::path::PathBuf) {
+        self.lock().dir = Some(dir);
+    }
+
     /// A command starts in the terminal.
     pub fn start_run(&self, command: String) -> u64 {
         let mut inner = self.lock();
@@ -1586,9 +1595,11 @@ impl Session {
             .filter(|q| q.dead_letter)
             .map(|q| (q.key("sqs"), q.count.unwrap_or(0)))
             .collect();
+        let dir = inner.dir.take();
         inner.runs.push(Run {
             id,
             command,
+            dir,
             started_ms: now_ms(),
             ended_ms: None,
             exit: None,
@@ -2657,7 +2668,7 @@ mod tests {
             .snapshot()
             .calls
             .iter()
-            .map(|c| tests.partition_point(|t| t.to <= c.after))
+            .map(|c| tests.partition_point(|t| t.to <= Some(c.after)))
             .collect();
         assert_eq!((tests.len(), of), (2, vec![0, 1]));
     }

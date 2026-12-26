@@ -113,8 +113,18 @@ pub struct Missing {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Explained {
     pub why: Option<Diagnosis>,
-    /// Its failed tests, by name; `why` is the first of these that has one.
-    pub tests: Vec<(String, Option<Diagnosis>)>,
+    /// Its failed tests; `why` is the first of these that has one.
+    pub tests: Vec<FailedTest>,
+}
+
+/// A test that failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FailedTest {
+    pub name: String,
+    /// The line of your code it failed at.
+    pub place: Option<crate::failures::Place>,
+    /// The call to blame, where there is one.
+    pub why: Option<Diagnosis>,
 }
 
 /// Why `run` failed: `explain`'s first reason.
@@ -166,6 +176,15 @@ pub fn explain(
             tests: Vec::new(),
         };
     }
+    // Told apart by what each died of alone.
+    if run.tests.iter().any(|t| t.to.is_none()) {
+        let tests = by_text(&scope, &run.tests, calls, runs, resources);
+        let why = tests
+            .iter()
+            .find_map(|t| t.why.clone())
+            .or_else(|| why(&scope, whole));
+        return Explained { why, tests };
+    }
     let (of_test, rest) = by_test(&scope, &run.tests);
     let tests: Vec<_> = run
         .tests
@@ -181,17 +200,106 @@ pub fn explain(
                 let top = tree.named(&test.said, true)?;
                 finish(&scope, tree.down(top), None, calls, runs, resources)
             });
-            (test.name.clone(), d)
+            FailedTest {
+                name: test.name.clone(),
+                place: test.place.clone(),
+                why: d,
+            }
         })
         .collect();
     Explained {
         why: if tests.is_empty() {
             why(&rest, whole)
         } else {
-            tests.iter().find_map(|(_, d)| d.clone())
+            tests.iter().find_map(|t| t.why.clone())
         },
         tests,
     }
+}
+
+/// Why each of the tests failed, from its own error alone: when it ran is
+/// not known. An error names its call; where several calls fit several tests
+/// alike, they go in order, and that is no more than likely. A test that
+/// died of no call, if it is the only one, likely did of what went wrong
+/// inside AWS or was kept from arriving.
+fn by_text(
+    scope: &[&Arc<Call>],
+    tests: &[crate::suite::Test],
+    calls: &[Arc<Call>],
+    runs: &[Run],
+    resources: &[Group],
+) -> Vec<FailedTest> {
+    /// As many tests as are explained, and failures as are looked at.
+    const MOST: usize = 200;
+    let tree = Tree::of(scope, true);
+    let mut refused: Vec<_> = tree.refused().collect();
+    refused.drain(..refused.len().saturating_sub(5 * MOST));
+    // The calls each test's error names, each kind once.
+    let named: Vec<Vec<&Arc<Call>>> = tests
+        .iter()
+        .take(MOST)
+        .map(|test| {
+            let of = |fits: &dyn Fn(&Call) -> bool| {
+                let mut kinds = std::collections::HashSet::new();
+                let mut found: Vec<_> = refused.iter().copied().filter(|c| fits(c)).collect();
+                found.retain(|c| kinds.insert(kind(c)));
+                found
+            };
+            let sure = of(&|c| crate::printed::identified(&test.said, c));
+            if sure.is_empty() {
+                of(&|c| crate::printed::named(&test.said, c).is_some())
+            } else {
+                sure
+            }
+        })
+        .collect();
+    let seqs = |found: &[&Arc<Call>]| found.iter().map(|c| c.seq).collect::<Vec<_>>();
+    let mut alike: HashMap<Vec<usize>, Vec<usize>> = HashMap::new();
+    for (i, found) in named.iter().enumerate() {
+        alike.entry(seqs(found)).or_default().push(i);
+    }
+    let mut explained = std::collections::HashSet::new();
+    let mut whys: Vec<Option<Diagnosis>> = named
+        .iter()
+        .enumerate()
+        .map(|(i, found)| {
+            let (top, told) = match found[..] {
+                [] => return None,
+                [one] => (one, None),
+                _ => {
+                    let tests = &alike[&seqs(found)];
+                    if tests.len() != found.len() {
+                        return None;
+                    }
+                    let at = tests.iter().position(|t| *t == i)?;
+                    (found[at], Some(Told::Unsure))
+                }
+            };
+            let chain = tree.down(top);
+            explained.extend(chain.iter().copied());
+            finish(scope, chain, told, calls, runs, resources)
+        })
+        .collect();
+    whys.resize(tests.len(), None);
+    let mut left = named.iter().enumerate().filter(|(_, f)| f.is_empty());
+    if let (Some((alone, _)), None) = (left.next(), left.next()) {
+        let chain = tree
+            .inside(&explained)
+            .map(|top| tree.down(top))
+            .or_else(|| withheld(scope).map(|call| above(call, scope)))
+            .or_else(|| grumbling(scope).map(|call| above(call, scope)));
+        whys[alone] = chain
+            .and_then(|chain| finish(scope, chain, Some(Told::Unsure), calls, runs, resources));
+    }
+    tests
+        .iter()
+        .zip(whys)
+        .map(|(test, why)| FailedTest {
+            name: test.name.clone(),
+            place: test.place.clone(),
+            why,
+        })
+        .collect()
 }
 
 /// The calls of each test, and those after the last. A call goes where the
@@ -216,7 +324,7 @@ fn by_test<'a>(
             };
             top = parent;
         }
-        let at = tests.partition_point(|t| t.to <= top.after);
+        let at = tests.partition_point(|t| t.to <= Some(top.after));
         of_test.get_mut(at).unwrap_or(&mut rest).push(c);
     }
     (of_test, rest)
@@ -263,7 +371,10 @@ fn reason(
         End::Command { printed, failed } => (printed, false, failed),
         End::Test { said } => (said, true, true),
     };
-    if let Some(top) = tree.named(said, test).or_else(|| tree.inside()) {
+    if let Some(top) = tree
+        .named(said, test)
+        .or_else(|| tree.inside(&Default::default()))
+    {
         return Some((tree.down(top), None));
     }
     if !failed {
@@ -459,9 +570,8 @@ impl<'a> Tree<'a> {
         if printed.is_empty() {
             return None;
         }
-        let refused = |c: &&Arc<Call>| !c.internal && self.fails(c, 0) && c.failed();
         // The last ones: what a command ended with, it did at its end.
-        let mut last: Vec<_> = self.tops().filter(refused).collect();
+        let mut last: Vec<_> = self.refused().collect();
         last.drain(..last.len().saturating_sub(300));
         let (at, call) = last
             .into_iter()
@@ -470,11 +580,18 @@ impl<'a> Tree<'a> {
         (test || !crate::printed::own_error(printed, at)).then_some(call)
     }
 
+    /// The command's own calls that failed, and did not go through later.
+    fn refused(&self) -> impl Iterator<Item = &'a Arc<Call>> + '_ {
+        self.tops()
+            .filter(|c| !c.internal && self.fails(c, 0) && c.failed())
+    }
+
     /// The first of the command's calls that was answered as well, and yet
     /// something failed: a function, what a delivery set off, some entries of
     /// a batch, the integration of an API.
-    fn inside(&self) -> Option<&'a Arc<Call>> {
-        self.tops().find(|c| {
+    /// (Of those not `known` to be of something else.)
+    fn inside(&self, known: &std::collections::HashSet<usize>) -> Option<&'a Arc<Call>> {
+        self.tops().filter(|c| !known.contains(&c.seq)).find(|c| {
             let answered = c.status < 400 || c.service == "execute-api" || c.internal;
             // (What a call that was refused shows it had failed inside, too.)
             (answered || self.next(c, 0).is_some()) && !c.unsupported && self.fails(c, 0)

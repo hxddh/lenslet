@@ -64,11 +64,15 @@ fn said(snap: &Snapshot) -> String {
     if e.tests.is_empty() {
         return of(&e.why);
     }
-    let tests: Vec<_> = e
+    let mut tests: Vec<_> = e
         .tests
         .iter()
-        .map(|(name, d)| format!("{name}: {}", of(d)))
+        .map(|t| format!("{}: {}", t.name, of(&t.why)))
         .collect();
+    // (Those run side by side end in any order.)
+    if snap.runs.last().is_some_and(|r| r.tests[0].to.is_none()) {
+        tests.sort();
+    }
     tests.join(" | ")
 }
 
@@ -211,6 +215,23 @@ fn explains_each_test_by_itself() {
     ]);
 }
 
+/// Where nothing says when each test ran, its own error does.
+#[test]
+#[ignore = "needs LENSLET_PYTHON with boto3, pytest, pytest-xdist, pytest-cov and pytest-sugar"]
+fn explains_tests_however_they_are_run() {
+    let each = |maybe: &str| {
+        format!(
+            "test_a: PutItem: no ordres | test_b: {maybe}Publish > SendMessage: The message to ut did not reach uq | test_c: GetParameter: no /shop/key"
+        )
+    };
+    let (sure, maybe) = (each("").leak(), each("maybe ").leak());
+    explains(&[
+        ("u1_side_by_side", maybe),
+        ("u2_coverage", sure),
+        ("u3_sugar", maybe),
+    ]);
+}
+
 #[test]
 #[ignore = "needs LENSLET_PYTHON with boto3 and pytest"]
 fn names_what_failed_and_not_what_was_handled() {
@@ -286,7 +307,7 @@ fn gives_each_call_to_its_test() {
     assert_eq!(tests.len(), 60, "{}", snap.runs.last().unwrap().printed);
     let mut wrong = Vec::new();
     for call in snap.calls.iter().filter(|c| c.operation == "PutParameter") {
-        let at = tests.partition_point(|t| t.to <= call.after);
+        let at = tests.partition_point(|t| t.to <= Some(call.after));
         let name = call.target.as_deref().unwrap_or_default();
         if !name.ends_with(&format!("/{at}")) {
             wrong.push(format!("{name} in {at}"));
