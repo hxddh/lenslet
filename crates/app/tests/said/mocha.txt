@@ -1,0 +1,51 @@
+[1G[0K
+[0m[0m
+[0m  shop[0m
+  [32m  [32m✔[39m[0m[90m refuses unknown queue[0m
+  [31m  1) saves an order[0m
+  [31m  2) sends a notice[0m
+  [31m  3) reads the key[0m
+
+
+[92m [0m[32m 1 passing[0m[90m (1s)[0m
+[31m  3 failing[0m
+
+[0m  1) shop
+       saves an order:
+[0m[31m     ResourceNotFoundException: Requested resource not found[0m[90m
+      at AwsJson1_0Protocol.handleError (node_modules/@aws-sdk/core/dist-cjs/submodules/protocols/index.js:263:27)
+      at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+      at async AwsJson1_0Protocol.deserializeResponse (node_modules/@smithy/core/dist-cjs/submodules/protocols/index.js:833:13)
+      at async /home/me/shop/node_modules/@smithy/core/dist-cjs/submodules/schema/index.js:23:24
+      at async /home/me/shop/node_modules/@smithy/core/dist-cjs/index.js:118:20
+      at async /home/me/shop/node_modules/@smithy/core/dist-cjs/submodules/retry/index.js:213:50
+      at async /home/me/shop/node_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js:33:26
+      at async Context.<anonymous> (t/shop.mocha.cjs:4:31)
+[0m
+[0m  2) shop
+       sends a notice:
+
+      [31mAssertionError [ERR_ASSERTION]: 0 == 1[0m
+      [32m+ expected[0m [31m- actual[0m
+
+      [31m-0[0m
+      [32m+1[0m
+      [0m[90m
+      at Context.<anonymous> (t/shop.mocha.cjs:5:38)
+      at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+[0m
+[0m  3) shop
+       reads the key:
+[0m[31m     ParameterNotFound: UnknownError[0m[90m
+      at AwsJson1_1Protocol.handleError (node_modules/@aws-sdk/core/dist-cjs/submodules/protocols/index.js:263:27)
+      at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+      at async AwsJson1_1Protocol.deserializeResponse (node_modules/@smithy/core/dist-cjs/submodules/protocols/index.js:833:13)
+      at async /home/me/shop/node_modules/@smithy/core/dist-cjs/submodules/schema/index.js:23:24
+      at async /home/me/shop/node_modules/@smithy/core/dist-cjs/index.js:118:20
+      at async /home/me/shop/node_modules/@smithy/core/dist-cjs/submodules/retry/index.js:213:50
+      at async /home/me/shop/node_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js:33:26
+      at async Context.<anonymous> (t/shop.mocha.cjs:6:30)
+[0m
+
+
+[1G[0K\[1G[0K

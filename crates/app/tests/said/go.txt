@@ -1,0 +1,7 @@
+--- FAIL: TestSavesOrder (0.00s)
+    shop_test.go:6: operation error DynamoDB: PutItem, https response error StatusCode: 400, RequestID: XRD408VA0KGXLFHWVWLL9KKBLL8AA8WRONNPJZSN8RP3IMAVVQDF, ResourceNotFoundException: Requested resource not found
+--- FAIL: TestReceives (0.01s)
+    shop_test.go:7: got 0 messages, want 1
+FAIL
+FAIL	x	0.021s
+FAIL

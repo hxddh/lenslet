@@ -2,9 +2,9 @@
 //! anything happened) and one resource (what it holds, and the calls that
 //! touched it).
 
-use nsh_base::{DataTableColumn, DataTablePress, DataTableRows};
+use nsh_base::{DataTableApi, DataTableColumn, DataTableEvent, DataTablePress, DataTableRows};
 use nsh_core::prelude::*;
-use std::sync::Arc;
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use super::{
     Page, Preview, Ui, calls, engine,
@@ -155,8 +155,15 @@ fn col(key: &str, title: String, width: f32) -> DataTableColumn {
 const HEAD: f32 = 32.0;
 const LINE: f32 = 34.0;
 
-/// A read-only table, as tall as its rows up to a dozen.
+thread_local! {
+    /// How far down each resource's table was, to come back to.
+    static SCROLLED: RefCell<HashMap<ResourceId, Point<Points>>> = RefCell::default();
+}
+
+/// A read-only table, as tall as its rows up to a dozen; `of` is the resource
+/// its rows are of, once they are there.
 fn table_of(
+    of: impl Fn() -> Option<ResourceId> + 'static,
     columns: impl Fn() -> Vec<DataTableColumn> + 'static,
     data: impl Fn() -> DataTableRows + 'static,
     on_open: impl Fn(usize) + 'static,
@@ -168,7 +175,42 @@ fn table_of(
     classes.cell = Some("px-[10px] font-mono text-[12px]".into());
     classes.row_hover = Some("bg-black/[0.045] dark:bg-white/[0.06]".into());
     classes.row_selected = Some("bg-[#4f4bd8]/[0.085] dark:bg-[#8f8cff]/[0.16]".into());
+    let table = component_ref::<nsh_base::DataTable>();
+    // The resource whose rows are on show, and whether its place is still to
+    // be come back to.
+    let back = Rc::new(RefCell::new((None, false)));
+    let scrolled = move |now: Point<Points>, content: Size<Points>| {
+        let Some(id) = untracked(&of).filter(|_| content.height > px(0.0)) else {
+            return;
+        };
+        if back.borrow().0.as_ref() != Some(&id) {
+            let then = SCROLLED.with_borrow(|all| all.get(&id).copied());
+            *back.borrow_mut() = (Some(id.clone()), then.is_some());
+            if let Some(then) = then {
+                // Once the rows are laid out: before, there is nowhere to go.
+                let back = back.clone();
+                set_timeout(Duration::from_millis(50), move || {
+                    back.borrow_mut().1 = false;
+                    if let Some(api) = table.api::<DataTableApi>() {
+                        api.scroll_to_offset(then, None);
+                    }
+                });
+            }
+        }
+        if !back.borrow().1 {
+            SCROLLED.with_borrow_mut(|all| all.insert(id, now));
+        }
+    };
+    let on_open = Rc::new(on_open);
+    let on_enter = on_open.clone();
     nsh_base::data_table()
+        .component_ref(&table)
+        .on_scroll(move |e: &DataTableEvent| {
+            if let DataTableEvent::Scroll(now, content, _) = e {
+                scrolled(*now, *content);
+            }
+        })
+        .on_row_activate(move |row: &u32| on_enter(*row as usize))
         .columns(columns)
         .data(data)
         .row_height(px(LINE))
@@ -200,7 +242,11 @@ pub fn resource(ui: Ui) -> AnyElement {
     let show = move |title: String, body: String| {
         ui.selected.set(None);
         ui.inspector.set(true);
-        ui.preview.set(Some(Preview { title, body }));
+        ui.preview.set(Some(Preview {
+            title,
+            body,
+            line: None,
+        }));
     };
     let fetch_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let preview_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
@@ -490,6 +536,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                         ),
                 )
                 .child(table_of(
+                    move || which.get().filter(|_| contents.with(|c| c.is_some())),
                     move || {
                         contents.with(|c| {
                             c.as_ref()

@@ -24,6 +24,8 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 /// What the shell said about its commands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mark {
+    /// The folder the next command runs in.
+    In(PathBuf),
     /// A command line starts.
     Start(String),
     /// It printed this.
@@ -543,9 +545,10 @@ if [ -z "$(trap -p EXIT)" ]; then trap '__lenslet_take || :; __lenslet_forget' E
 __lenslet_end() {{ local s=$?; __lenslet_armed=; __lenslet_take || :; __lenslet_forget || :; printf '{mark}E;%s\007' "$s"; return $s; }}
 # The line just entered, as history keeps it (none with history off).
 __lenslet_start() {{ shopt -oq history || return 0; HISTTIMEFORMAT= builtin history 1 | sed '1s/^ *[0-9]*[* ] //' | {HEX}; }}
+__lenslet_dir() {{ printf '%s' "$PWD" | {HEX}; }}
 if [ -z "${{__LENSLET_DEBUG_TRAP-}}" ] && {{ [ "${{BASH_VERSINFO[0]}}" -gt 4 ] || {{ [ "${{BASH_VERSINFO[0]}}" -eq 4 ] && [ "${{BASH_VERSINFO[1]}}" -ge 4 ]; }}; }}; then
   PROMPT_COMMAND="__lenslet_end && :${{PROMPT_COMMAND:+$__lenslet_nl$PROMPT_COMMAND}}"
-  PS0='{mark}S;$(__lenslet_start)\007'"${{PS0-}}"
+  PS0='{mark}D;$(__lenslet_dir)\007{mark}S;$(__lenslet_start)\007'"${{PS0-}}"
 else
   # Bash before 4.4 (macOS's /bin/bash) has no PS0: mark the start from the
   # DEBUG trap, armed as the prompt shows (after the user's own prompt
@@ -563,7 +566,7 @@ else
     local n; n=$(__lenslet_last)
     if [ -n "$n" ] && [ "$n" = "${{__lenslet_marked-}}" ]; then return 0; fi
     __lenslet_armed=
-    printf '{mark}S;%s\007' "$(__lenslet_start)"
+    printf '{mark}D;%s\007{mark}S;%s\007' "$(__lenslet_dir)" "$(__lenslet_start)"
   }}
   PROMPT_COMMAND="__lenslet_end && :${{PROMPT_COMMAND:+$__lenslet_nl$PROMPT_COMMAND}}${{__lenslet_nl}}__lenslet_arm"
   trap '__lenslet_debug' DEBUG
@@ -616,7 +619,7 @@ __lenslet_env() {{
 unset -m 'AWS_ENDPOINT_URL_*'
 }}
 __lenslet_env
-__lenslet_preexec() {{ builtin printf '{mark}S;%s\007' "$(builtin printf '%s' "$1" | {HEX})"; }}
+__lenslet_preexec() {{ builtin printf '{mark}D;%s\007{mark}S;%s\007' "$(builtin printf '%s' "$PWD" | {HEX})" "$(builtin printf '%s' "$1" | {HEX})"; }}
 __lenslet_precmd() {{ local s=$?; builtin printf '{mark}E;%s\007' "$s"; return $s; }}
 # The user's .zlogin runs after this file: Lenslet's variables again, once.
 __lenslet_first() {{ __lenslet_env; add-zsh-hook -d precmd __lenslet_first; unset -f __lenslet_first __lenslet_env; }}
@@ -688,7 +691,7 @@ function __lenslet_preexec --on-event fish_preexec
     if test -n "$fish_private_mode"; and not string match -qr '^[[:space:]]' -- $line
         set line " $line"
     end
-    printf '{mark}S;%s\a' (printf '%s' $line | {HEX})
+    printf '{mark}D;%s\a{mark}S;%s\a' (printf '%s' $PWD | {HEX}) (printf '%s' $line | {HEX})
 end
 function __lenslet_postexec --on-event fish_postexec
     set -l s $status
@@ -829,19 +832,19 @@ fn parse(mark: &[u8]) -> Option<Mark> {
     let at = mark.iter().position(|&b| b == b';')?;
     let (kind, value) = (&mark[..at], &mark[at + 1..]);
     let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let text = || {
+        let bytes: Option<Vec<u8>> = value
+            .chunks(2)
+            .filter(|pair| pair.len() == 2)
+            .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+            .collect();
+        Some(String::from_utf8_lossy(&bytes?).into_owned())
+    };
     match kind {
-        b"S" => {
-            let bytes: Option<Vec<u8>> = value
-                .chunks(2)
-                .filter(|pair| pair.len() == 2)
-                .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
-                .collect();
-            Some(Mark::Start(
-                // A space first is kept: the shell keeps such a line out of
-                // history, and so does running it again.
-                String::from_utf8_lossy(&bytes?).trim_end().to_string(),
-            ))
-        }
+        b"D" => Some(Mark::In(text()?.into())),
+        // A space first is kept: the shell keeps such a line out of history,
+        // and so does running it again.
+        b"S" => Some(Mark::Start(text()?.trim_end().to_string())),
         b"E" => Some(Mark::End(
             std::str::from_utf8(value).ok()?.trim().parse().unwrap_or(0),
         )),
@@ -1096,7 +1099,19 @@ mod tests {
         let _ = child.kill();
         let _ = std::fs::remove_dir_all(&rc);
         let _ = std::fs::remove_dir_all(&home);
-        let marks = seen.lock().unwrap().clone();
+        let mut marks = seen.lock().unwrap().clone();
+        // Before each command, the folder it runs in.
+        for (i, _) in marks
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| matches!(m, Mark::Start(_)))
+        {
+            let Some(Mark::In(dir)) = i.checked_sub(1).map(|before| &marks[before]) else {
+                panic!("no folder: {marks:?}");
+            };
+            assert_eq!(dir.file_name(), home.file_name());
+        }
+        marks.retain(|m| !matches!(m, Mark::In(_)));
         let from = marks
             .iter()
             .position(|m| matches!(m, Mark::Start(_)))

@@ -10,8 +10,9 @@ use std::sync::Arc;
 use lenslet_core::access::Access;
 
 use super::sidebar::service_title;
-use crate::diagnosis::{Cause, Diagnosis};
+use crate::diagnosis::{Cause, Diagnosis, Explained};
 use crate::{
+    failures::Place,
     server::changes_resources,
     session::{Call, ResourceId, Run},
 };
@@ -44,16 +45,25 @@ pub struct Summary {
     /// reason its tests failed for.
     pub reasons: Vec<Reason>,
     /// Its failed tests no AWS call explains.
-    pub unexplained: Vec<String>,
+    pub unexplained: Vec<Failed>,
     /// Every failure is on that chain: they are one.
     pub one_cause: bool,
+}
+
+/// A test that failed, and the line of your code it failed at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failed {
+    pub name: String,
+    pub place: Option<Place>,
 }
 
 /// A diagnosis as the window shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reason {
     /// The tests that failed for it, where the run's can be told apart.
-    pub tests: Vec<String>,
+    pub tests: Vec<Failed>,
+    /// Else the line of your code the command's own error came from.
+    pub place: Option<Place>,
     pub diagnosis: Diagnosis,
     /// Its chain, from what the run did to what failed first.
     pub chain: Vec<Step>,
@@ -66,6 +76,7 @@ impl Reason {
         let call = |seq: usize| scope.iter().find(|c| c.seq == seq);
         Reason {
             tests: Vec::new(),
+            place: None,
             chain: diagnosis
                 .chain
                 .iter()
@@ -400,76 +411,165 @@ fn timing(scope: &[&Arc<Call>]) -> Timing {
     }
 }
 
-/// The failures a run no longer has, and the ones it has anew, since the
-/// last run of the same command: whether the fix worked.
+/// A run against the last one of the same command: whether the fix worked.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Compared {
-    /// Each with the call that failed so: in the run before, in this one.
-    pub fixed: Vec<(String, usize)>,
-    pub new: Vec<(String, usize)>,
-    /// How many failures both have.
+    /// The tests that failed then and no longer do, those that fail now and
+    /// did not, and those that fail for another reason.
+    pub fixed: Vec<String>,
+    pub new: Vec<String>,
+    pub other: Vec<String>,
+    /// How many failed both times.
     pub still: usize,
+    /// The command itself, where its tests are not known.
+    pub whole: Option<Whole>,
 }
 
-/// The failures of the run `id`, each once: what failed, and how, and the
-/// first call that failed so.
-fn failures(calls: &[Arc<Call>], id: u64) -> std::collections::BTreeMap<String, usize> {
-    let mut failures = std::collections::BTreeMap::new();
-    for (what, seq) in calls
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Whole {
+    /// It failed then, and went well now.
+    Fixed,
+    /// It went well then, and failed now.
+    Broke,
+    /// It failed both times: for the same reason, or for another.
+    Same,
+    Other,
+}
+
+/// What a reason comes to, to know it again in another run: names a run makes
+/// up (`orders-7f3a`) differ each time.
+fn known_by(why: &Diagnosis, calls: &[Arc<Call>]) -> String {
+    let mut said = String::new();
+    for c in why
+        .chain
         .iter()
-        .filter(|c| c.run == Some(id) && c.failed() && !c.unsupported)
-        .map(|c| {
-            let code = c
-                .failure
-                .as_ref()
-                .map_or_else(|| c.status.to_string(), |f| f.code.clone());
-            let target = c
-                .target
-                .as_deref()
-                .map(|t| format!(" {t}"))
-                .unwrap_or_default();
-            (
-                format!(
-                    "{} {}{target} · {code}",
-                    service_title(&c.service),
-                    c.operation
-                ),
-                c.seq,
-            )
-        })
+        .filter_map(|seq| calls.iter().find(|c| c.seq == *seq))
     {
-        failures.entry(what).or_insert(seq);
+        let target = c.target.as_deref().unwrap_or_default();
+        said.push_str(&format!("{} {} ", c.service, c.operation));
+        for word in target.split(|c: char| !c.is_alphanumeric()) {
+            let made_up = word.contains(|c: char| c.is_ascii_digit());
+            said.push_str(if made_up { "#" } else { word });
+            said.push(' ');
+        }
+        said.push_str(c.failure.as_ref().map_or("", |f| &f.code));
+        if let Some(what) = &c.undelivered {
+            said.push_str(&crate::delivery::title(what, false).replace(char::is_numeric, "#"));
+        }
+        said.push('\n');
     }
-    failures
+    if let Cause::Quiet(quiet) = &why.cause {
+        said.push_str(&quiet.title(false).replace(char::is_numeric, "#"));
+    }
+    said
 }
 
-/// `run` against the last run before it of the same command, both over.
-fn compared(calls: &[Arc<Call>], runs: &[Run], run: &Run) -> Option<Compared> {
-    run.ended_ms?;
-    let before = runs
-        .iter()
-        .filter(|r| {
-            r.id < run.id
-                && r.command.trim_start() == run.command.trim_start()
-                && r.ended_ms.is_some()
-        })
-        .last()?;
-    // A run whose calls are not all kept would show failures as fixed.
-    if run.cut || before.cut {
+/// The test's own name, without where it is: what is typed to run it alone.
+fn own_name(test: &str) -> &str {
+    let name = test.split('[').next().unwrap_or(test);
+    let name = name.rsplit(" › ").next().unwrap_or(name);
+    let name = name.rsplit(" > ").next().unwrap_or(name);
+    // (A sentence may hold a dot or a slash; a function's name does not.)
+    match name.contains(' ') {
+        true => name,
+        false => name.rsplit(['.', '/']).next().unwrap_or(name),
+    }
+}
+
+/// `run`, which `now` explains, against the last run before it of the same
+/// command. One of only some of the tests is held against the last run that
+/// had them fail. A command that was interrupted says nothing.
+fn compared(
+    calls: &[Arc<Call>],
+    runs: &[Run],
+    resources: &[crate::session::Group],
+    run: &Run,
+    now: &Explained,
+) -> Option<Compared> {
+    let over = |r: &Run| r.exit.is_some_and(|e| !matches!(e, -1 | 130));
+    let command = run.command.trim_start();
+    if !over(run) {
         return None;
     }
-    let (then, now) = (failures(calls, before.id), failures(calls, run.id));
-    let only = |a: &std::collections::BTreeMap<String, usize>,
-                b: &std::collections::BTreeMap<String, usize>| {
-        a.iter()
-            .filter(|(what, _)| !b.contains_key(*what))
-            .map(|(what, seq)| (what.clone(), *seq))
-            .collect()
+    let earlier = || runs.iter().rev().filter(|r| r.id < run.id && over(r));
+    let explained = |r: &Run| crate::diagnosis::explain(calls, Some(r), runs, resources);
+    let names = |e: &Explained| e.tests.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let failing = names(now);
+    let Some(before) = earlier().find(|r| r.command.trim_start() == command) else {
+        // A few tests of a longer run, run alone.
+        let then = earlier()
+            .filter(|r| r.exit != Some(0) && !r.tests.is_empty())
+            .find_map(|r| {
+                let failed = r.tests.iter().filter(|t| t.failed()).map(|t| &t.name);
+                let typed = |name: &&String| {
+                    let own = own_name(name);
+                    own.len() > 3 && command.contains(own)
+                };
+                let mut asked: Vec<String> = failed.filter(typed).cloned().collect();
+                asked.dedup();
+                (!asked.is_empty()).then_some(asked)
+            })?;
+        let (still, gone): (Vec<_>, Vec<_>) = then.into_iter().partition(|n| failing.contains(n));
+        return Some(Compared {
+            still: still.len(),
+            // (Else it may not have run.)
+            fixed: if run.exit == Some(0) {
+                gone
+            } else {
+                Vec::new()
+            },
+            ..Compared::default()
+        });
     };
+    let then = explained(before);
+    // Reasons are of calls: they are compared while both runs' are kept.
+    let same = |a: &Option<Diagnosis>, b: &Option<Diagnosis>| match (a, b) {
+        (Some(a), Some(b)) if !run.cut && !before.cut => {
+            Some(known_by(a, calls) == known_by(b, calls))
+        }
+        _ => None,
+    };
+    let failed = names(&then);
+    let (was, is) = (before.exit != Some(0), run.exit != Some(0));
+    if failed.is_empty() && failing.is_empty() {
+        let whole = match (was, is) {
+            (false, false) => return None,
+            (true, false) => Whole::Fixed,
+            (false, true) => Whole::Broke,
+            (true, true) => match same(&then.why, &now.why)? {
+                true => Whole::Same,
+                false => Whole::Other,
+            },
+        };
+        return Some(Compared {
+            whole: Some(whole),
+            ..Compared::default()
+        });
+    }
+    // One of them failed before it came to its tests.
+    if was && failed.is_empty() || is && failing.is_empty() {
+        return None;
+    }
+    let only = |a: &[String], b: &[String]| -> Vec<String> {
+        a.iter().filter(|n| !b.contains(n)).cloned().collect()
+    };
+    let other = now
+        .tests
+        .iter()
+        .filter(|t| {
+            then.tests
+                .iter()
+                .find(|b| b.name == t.name)
+                .is_some_and(|b| same(&b.why, &t.why) == Some(false))
+        })
+        .map(|t| t.name.clone())
+        .collect();
     Some(Compared {
-        fixed: only(&then, &now),
-        new: only(&now, &then),
-        still: then.keys().filter(|what| now.contains_key(*what)).count(),
+        fixed: only(&failed, &failing),
+        new: only(&failing, &failed),
+        other,
+        still: failing.iter().filter(|n| failed.contains(n)).count(),
+        whole: None,
     })
 }
 
@@ -486,10 +586,18 @@ impl Summary {
             .filter(|c| id.is_none() || c.run == id)
             .collect();
         let explained = crate::diagnosis::explain(calls, run.as_ref(), runs, resources);
+        let compared = run
+            .as_ref()
+            .and_then(|r| compared(calls, runs, resources, r, &explained));
         let diagnosis = explained.why;
         let mut reasons: Vec<Reason> = Vec::new();
         let mut unexplained = Vec::new();
-        for (test, why) in explained.tests {
+        for test in explained.tests {
+            let why = test.why;
+            let test = Failed {
+                name: test.name,
+                place: test.place,
+            };
             let Some(why) = why else {
                 unexplained.push(test);
                 continue;
@@ -504,7 +612,14 @@ impl Summary {
             }
         }
         if reasons.is_empty() {
-            reasons.extend(diagnosis.clone().map(|d| Reason::of(d, &scope)));
+            let place = run
+                .as_ref()
+                .filter(|r| r.tests.is_empty())
+                .and_then(|r| crate::failures::last_place(&r.printed));
+            reasons.extend(diagnosis.clone().map(|d| Reason {
+                place,
+                ..Reason::of(d, &scope)
+            }));
         }
         // What did not arrive is no call: only the diagnosis speaks of it.
         let scope: Vec<&Arc<Call>> = scope
@@ -541,7 +656,7 @@ impl Summary {
             unsupported: scope.iter().filter(|c| c.unsupported).count(),
             changed,
             permissions,
-            compared: run.as_ref().and_then(|r| compared(calls, runs, r)),
+            compared,
             functions: functions(&scope),
             retries: retries(&scope),
             timing: timing(&scope),
@@ -577,6 +692,7 @@ mod tests {
             cut: false,
             dead_letters: Vec::new(),
             own_keys: Vec::new(),
+            dir: None,
             printed: "".into(),
             tests: Default::default(),
         }
@@ -584,6 +700,7 @@ mod tests {
 
     fn failed(run: u64, code: &str) -> Arc<Call> {
         let mut c = Call {
+            seq: run as usize,
             service: "lambda".into(),
             ..Default::default()
         };
@@ -598,31 +715,86 @@ mod tests {
         Arc::new(c)
     }
 
+    /// What is said of the last of `runs` against the ones before it.
+    fn since(calls: &[Arc<Call>], runs: &[Run]) -> Option<Compared> {
+        let run = runs.last().unwrap();
+        let now = crate::diagnosis::explain(calls, Some(run), runs, &[]);
+        compared(calls, runs, &[], run, &now)
+    }
+
+    fn ended(id: u64, command: &str, exit: i32, printed: &str) -> Run {
+        Run {
+            exit: Some(exit),
+            printed: printed.into(),
+            ..run(id, command)
+        }
+    }
+
     #[test]
     fn says_whether_the_fix_worked_since_the_command_last_ran() {
-        let runs = vec![run(1, "pytest"), run(2, "ls"), run(3, "pytest")];
+        let whole = |c: Option<Compared>| c.and_then(|c| c.whole);
         let calls = vec![
             failed(1, "AccessDeniedException"),
-            failed(1, "ValueError"),
-            failed(3, "ValueError"),
+            failed(3, "AccessDeniedException"),
+            failed(4, "ValueError"),
         ];
-        let c = compared(&calls, &runs, &runs[2]).expect("an earlier run of pytest");
-        assert_eq!(
-            c.fixed,
-            vec![(
-                "Lambda Invoke fn/resize · AccessDeniedException".to_string(),
-                0
-            )]
-        );
-        assert!(c.new.is_empty());
-        assert_eq!(c.still, 1);
-        // No earlier run of `ls`; the first `pytest` has none before it.
-        assert!(compared(&calls, &runs, &runs[1]).is_none());
-        assert!(compared(&calls, &runs, &runs[0]).is_none());
+        let mut runs = vec![ended(1, "make", 1, ""), ended(2, "ls", 0, "")];
+        // No earlier run of `ls`.
+        assert!(since(&calls, &runs).is_none());
+        // What fails inside is expected where the command goes well.
+        runs.push(ended(3, "make", 0, ""));
+        assert_eq!(whole(since(&calls, &runs)), Some(Whole::Fixed));
+        runs[2].exit = Some(1);
+        assert_eq!(whole(since(&calls, &runs)), Some(Whole::Same));
+        runs.push(ended(4, " make", 1, ""));
+        assert_eq!(whole(since(&calls, &runs)), Some(Whole::Other));
         // Calls of the earlier run are no longer all kept: no comparison.
-        let mut cut = runs.clone();
-        cut[0].cut = true;
-        assert!(compared(&calls, &cut, &cut[2]).is_none());
+        runs[2].cut = true;
+        assert!(since(&calls, &runs).is_none());
+        runs[2].exit = Some(0);
+        assert_eq!(whole(since(&calls, &runs)), Some(Whole::Broke));
+        // One that was interrupted tells nothing.
+        runs[3].exit = Some(130);
+        assert!(since(&calls, &runs).is_none());
+    }
+
+    #[test]
+    fn holds_each_test_against_itself() {
+        let tests = |names: &[&str]| {
+            Arc::new(
+                names
+                    .iter()
+                    .map(|name| crate::suite::Test {
+                        mark: 'F',
+                        name: name.to_string(),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let of = |id, command, exit, names: &[&str]| Run {
+            tests: tests(names),
+            ..ended(id, command, exit, "")
+        };
+        let mut runs = vec![
+            of(1, "pytest", 1, &["T.test_a", "test_b"]),
+            of(2, "pytest", 1, &["test_b", "test_c"]),
+        ];
+        let c = since(&[], &runs).unwrap();
+        assert_eq!(c.fixed, ["T.test_a"]);
+        assert_eq!(c.new, ["test_c"]);
+        assert_eq!((c.still, c.whole), (1, None));
+        // One of them, run alone: only it is spoken of.
+        runs.push(of(3, "pytest x.py::test_b", 0, &[]));
+        assert_eq!(since(&[], &runs).unwrap().fixed, ["test_b"]);
+        runs[2] = of(3, "pytest x.py::test_b", 1, &["test_b"]);
+        let c = since(&[], &runs).unwrap();
+        assert_eq!((c.fixed.len(), c.still), (0, 1));
+        // It did not come to its tests: nothing is known of them.
+        runs[2] = of(3, "pytest", 2, &[]);
+        assert!(since(&[], &runs).is_none());
+        runs[2] = of(3, "pytest", 0, &[]);
+        assert_eq!(since(&[], &runs).unwrap().fixed, ["test_b", "test_c"]);
     }
 
     fn call(seq: usize, at_ms: u64, ms: u64) -> Call {

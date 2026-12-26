@@ -23,7 +23,7 @@ def pyt(body, runner="pytest", *more):
     """Run `body` as a file of tests."""
     with tempfile.TemporaryDirectory() as d:
         (pathlib.Path(d) / "test_shop.py").write_text(PRE + body)
-        a = ["pytest", "-p", "no:cacheprovider"] if runner == "pytest" else ["unittest", "test_shop"]
+        a = ["pytest", *"-p no:cacheprovider -p no:sugar -p no:randomly".split()] if runner == "pytest" else ["unittest", "test_shop"]
         sys.exit(subprocess.run([sys.executable, "-m", *a, *more], cwd=d).returncode)
 
 
@@ -199,6 +199,29 @@ def t11_verbose():
 
 def t12_no_tracebacks():
     pyt(THREE, "pytest", "-q", "--tb=no")
+
+
+SHOP = """
+def test_a(): typo()
+def test_b():
+    q, t = queue("uq"), topic("ut"); subscribe(t, "sqs", ARN % ("sqs", "uq"), FilterPolicy='{"kind":["order"]}')
+    c("sns").publish(TopicArn=t, Message="x"); got(q)
+def test_c(): c("ssm").get_parameter(Name="/shop/key")
+def test_d():
+    with pytest.raises(ClientError): c("sqs").get_queue_url(QueueName="nope")
+"""
+
+
+def u1_side_by_side():
+    pyt(SHOP, "pytest", "-n", "2")
+
+
+def u2_coverage():
+    pyt(SHOP, "pytest", "--cov=.")
+
+
+def u3_sugar():
+    pyt(SHOP, "pytest", "-p", "pytest_sugar", "--force-sugar")
 
 
 def t13_unittest_verbose():

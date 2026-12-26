@@ -1,0 +1,59 @@
+▶ shop
+  [32m✔ refuses unknown queue [90m(32.345018ms)[39m[39m
+  [31m✖ saves an order [90m(11.564341ms)[39m[39m
+  [31m✖ sends a notice [90m(1033.323434ms)[39m[39m
+  [31m✖ reads the key [90m(8.948201ms)[39m[39m
+[31m✖ shop [90m(1087.438747ms)[39m[39m
+[34mℹ tests 4[39m
+[34mℹ suites 1[39m
+[34mℹ pass 1[39m
+[34mℹ fail 3[39m
+[34mℹ cancelled 0[39m
+[34mℹ skipped 0[39m
+[34mℹ todo 0[39m
+[34mℹ duration_ms 1216.868257[39m
+
+[31m✖ failing tests:[39m
+
+test at t/shop.node.mjs:4:1
+[31m✖ saves an order [90m(11.564341ms)[39m[39m
+  ResourceNotFoundException: Requested resource not found
+      at AwsJson1_0Protocol.handleError [90m(/home/me/shop/[39mnode_modules/[4m@aws-sdk/core[24m/dist-cjs/submodules/protocols/index.js:263:27[90m)[39m
+  [90m    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)[39m
+      at async AwsJson1_0Protocol.deserializeResponse [90m(/home/me/shop/[39mnode_modules/[4m@smithy/core[24m/dist-cjs/submodules/protocols/index.js:833:13[90m)[39m
+      at async [90m/home/me/shop/[39mnode_modules/[4m@smithy/core[24m/dist-cjs/submodules/schema/index.js:23:24
+      at async [90m/home/me/shop/[39mnode_modules/[4m@smithy/core[24m/dist-cjs/index.js:118:20
+      at async [90m/home/me/shop/[39mnode_modules/[4m@smithy/core[24m/dist-cjs/submodules/retry/index.js:213:50
+      at async [90m/home/me/shop/[39mnode_modules/[4m@aws-sdk/core[24m/dist-cjs/submodules/client/index.js:33:26
+      at async TestContext.<anonymous> [90m(file:///home/me/shop/[39mt/shop.node.mjs:4:33[90m)[39m
+  [90m    at async Test.run (node:internal/test_runner/test:1054:7)[39m
+  [90m    at async Suite.processPendingSubtests (node:internal/test_runner/test:744:7)[39m
+
+test at t/shop.node.mjs:5:1
+[31m✖ sends a notice [90m(1033.323434ms)[39m[39m
+  AssertionError [ERR_ASSERTION]: 0 == 1
+      at TestContext.<anonymous> [90m(file:///home/me/shop/[39mt/shop.node.mjs:5:40[90m)[39m
+  [90m    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)[39m
+  [90m    at async Test.run (node:internal/test_runner/test:1054:7)[39m
+  [90m    at async Suite.processPendingSubtests (node:internal/test_runner/test:744:7)[39m {
+    generatedMessage: [33mtrue[39m,
+    code: [32m'ERR_ASSERTION'[39m,
+    actual: [33m0[39m,
+    expected: [33m1[39m,
+    operator: [32m'=='[39m,
+    diff: [32m'simple'[39m
+  }
+
+test at t/shop.node.mjs:6:1
+[31m✖ reads the key [90m(8.948201ms)[39m[39m
+  ParameterNotFound: UnknownError
+      at AwsJson1_1Protocol.handleError [90m(/home/me/shop/[39mnode_modules/[4m@aws-sdk/core[24m/dist-cjs/submodules/protocols/index.js:263:27[90m)[39m
+  [90m    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)[39m
+      at async AwsJson1_1Protocol.deserializeResponse [90m(/home/me/shop/[39mnode_modules/[4m@smithy/core[24m/dist-cjs/submodules/protocols/index.js:833:13[90m)[39m
+      at async [90m/home/me/shop/[39mnode_modules/[4m@smithy/core[24m/dist-cjs/submodules/schema/index.js:23:24
+      at async [90m/home/me/shop/[39mnode_modules/[4m@smithy/core[24m/dist-cjs/index.js:118:20
+      at async [90m/home/me/shop/[39mnode_modules/[4m@smithy/core[24m/dist-cjs/submodules/retry/index.js:213:50
+      at async [90m/home/me/shop/[39mnode_modules/[4m@aws-sdk/core[24m/dist-cjs/submodules/client/index.js:33:26
+      at async TestContext.<anonymous> [90m(file:///home/me/shop/[39mt/shop.node.mjs:6:32[90m)[39m
+  [90m    at async Test.run (node:internal/test_runner/test:1054:7)[39m
+  [90m    at async Suite.processPendingSubtests (node:internal/test_runner/test:744:7)[39m

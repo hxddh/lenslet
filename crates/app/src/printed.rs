@@ -32,13 +32,22 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Where `text` last names the failed call `c`, if it does.
-pub fn named(text: &str, c: &Call) -> Option<usize> {
-    let by_id = c
-        .request_id
+/// Where `text` last has the request ID of `c`: it is that call and no other.
+fn by_id(text: &str, c: &Call) -> Option<usize> {
+    c.request_id
         .as_deref()
         .filter(|id| id.len() >= 8 && id.chars().any(|c| c.is_ascii_alphanumeric() && c != '0'))
-        .and_then(|id| text.rfind(id));
+        .and_then(|id| text.rfind(id))
+}
+
+/// Whether `text` tells `c` from every other call.
+pub fn identified(text: &str, c: &Call) -> bool {
+    by_id(text, c).is_some()
+}
+
+/// Where `text` last names the failed call `c`, if it does.
+pub fn named(text: &str, c: &Call) -> Option<usize> {
+    let by_id = by_id(text, c);
     let (code, message) = match &c.failure {
         Some(f) => (f.code.as_str(), f.message.as_deref().unwrap_or_default()),
         None => ("", ""),
@@ -74,9 +83,13 @@ pub fn named(text: &str, c: &Call) -> Option<usize> {
         }
     }
     // JavaScript's, Go's, Java's: `Code: message`.
-    let by_code = (!code.is_empty() && start.len() >= 8)
-        .then(|| text.rfind(&format!("{code}: {start}")))
-        .flatten();
+    // (JavaScript has words of its own for an answer without a message.)
+    let by_code = match () {
+        () if code.is_empty() => None,
+        () if start.len() >= 8 => text.rfind(&format!("{code}: {start}")),
+        () if start.is_empty() => text.rfind(&format!("{code}: UnknownError")),
+        () => None,
+    };
     // A service the emulator does not have answers in no SDK's terms: the
     // SDK shows the answer itself.
     // (Up to a quote, which it may show escaped.)

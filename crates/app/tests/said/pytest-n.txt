@@ -1,0 +1,252 @@
+[1m======================================= test session starts ========================================[0m
+platform linux -- Python 3.13.18, pytest-9.1.1, pluggy-1.6.0
+rootdir: /home/me/shop
+plugins: asyncio-1.5.0, xdist-3.9.0, anyio-4.15.1, cov-7.1.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+[1m
+created: 3/3 workers[0m[1m
+initialized: 1/3 workers[0m[1m
+initialized: 2/3 workers[0m[1m
+initialized: 3/3 workers[0m[1m
+ready: 1/3 workers      [0m[1m
+ready: 2/3 workers[0m[1m
+ready: 3/3 workers[0m[1m
+collecting: 1/3 workers[0m[1m
+collecting: 2/3 workers[0m[1m
+3 workers [4 items]    [0m
+[32m.[0m[31mF[0m[31mF[0m[31mF[0m[31m                                                                                         [100%][0m
+============================================= FAILURES =============================================
+[31m[1m_______________________________________ test_saves_an_order ________________________________________[0m
+[gw1] linux -- Python 3.13.18 /usr/local/bin/python3
+
+>   [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_saves_an_order[39;49;00m(): c([33m"[39;49;00m[33mdynamodb[39;49;00m[33m"[39;49;00m).put_item(TableName=[33m"[39;49;00m[33mordres[39;49;00m[33m"[39;49;00m,Item={[33m"[39;49;00m[33mid[39;49;00m[33m"[39;49;00m:{[33m"[39;49;00m[33mS[39;49;00m[33m"[39;49;00m:[33m"[39;49;00m[33m1[39;49;00m[33m"[39;49;00m}})[90m[39;49;00m
+                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[90m[39;49;00m
+
+[1m[31mtest_shop.py[0m:6: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+[1m[31m/usr/local/lib/python3.13/site-packages/botocore/client.py[0m:602: in _api_call
+    [0m[94mreturn[39;49;00m [96mself[39;49;00m._make_api_call(operation_name, kwargs)[90m[39;49;00m
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[90m[39;49;00m
+[1m[31m/usr/local/lib/python3.13/site-packages/botocore/context.py[0m:123: in wrapper
+    [0m[94mreturn[39;49;00m func(*args, **kwargs)[90m[39;49;00m
+           ^^^^^^^^^^^^^^^^^^^^^[90m[39;49;00m
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <botocore.client.DynamoDB object at 0x7fad6ddb0980>, operation_name = 'PutItem'
+api_params = {'TableName': 'ordres', 'Item': {'id': {'S': '1'}}}
+
+    [0m[37m@with_current_context[39;49;00m()[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92m_make_api_call[39;49;00m([96mself[39;49;00m, operation_name, api_params):[90m[39;49;00m
+        operation_model = [96mself[39;49;00m._service_model.operation_model(operation_name)[90m[39;49;00m
+        service_name = [96mself[39;49;00m._service_model.service_name[90m[39;49;00m
+        history_recorder.record([90m[39;49;00m
+            [33m'[39;49;00m[33mAPI_CALL[39;49;00m[33m'[39;49;00m,[90m[39;49;00m
+            {[90m[39;49;00m
+                [33m'[39;49;00m[33mservice[39;49;00m[33m'[39;49;00m: service_name,[90m[39;49;00m
+                [33m'[39;49;00m[33moperation[39;49;00m[33m'[39;49;00m: operation_name,[90m[39;49;00m
+                [33m'[39;49;00m[33mparams[39;49;00m[33m'[39;49;00m: api_params,[90m[39;49;00m
+            },[90m[39;49;00m
+        )[90m[39;49;00m
+        [94mif[39;49;00m operation_model.deprecated:[90m[39;49;00m
+            logger.debug([90m[39;49;00m
+                [33m'[39;49;00m[33mWarning: [39;49;00m[33m%s[39;49;00m[33m.[39;49;00m[33m%s[39;49;00m[33m() is deprecated[39;49;00m[33m'[39;49;00m, service_name, operation_name[90m[39;49;00m
+            )[90m[39;49;00m
+        request_context = {[90m[39;49;00m
+            [33m'[39;49;00m[33mclient_region[39;49;00m[33m'[39;49;00m: [96mself[39;49;00m.meta.region_name,[90m[39;49;00m
+            [33m'[39;49;00m[33mclient_config[39;49;00m[33m'[39;49;00m: [96mself[39;49;00m.meta.config,[90m[39;49;00m
+            [33m'[39;49;00m[33mhas_streaming_input[39;49;00m[33m'[39;49;00m: operation_model.has_streaming_input,[90m[39;49;00m
+            [33m'[39;49;00m[33mauth_type[39;49;00m[33m'[39;49;00m: operation_model.resolved_auth_type,[90m[39;49;00m
+            [33m'[39;49;00m[33munsigned_payload[39;49;00m[33m'[39;49;00m: operation_model.unsigned_payload,[90m[39;49;00m
+            [33m'[39;49;00m[33mauth_options[39;49;00m[33m'[39;49;00m: [96mself[39;49;00m._service_model.metadata.get([33m'[39;49;00m[33mauth[39;49;00m[33m'[39;49;00m),[90m[39;49;00m
+        }[90m[39;49;00m
+    [90m[39;49;00m
+        api_params = [96mself[39;49;00m._emit_api_params([90m[39;49;00m
+            api_params=api_params,[90m[39;49;00m
+            operation_model=operation_model,[90m[39;49;00m
+            context=request_context,[90m[39;49;00m
+        )[90m[39;49;00m
+        ([90m[39;49;00m
+            endpoint_url,[90m[39;49;00m
+            additional_headers,[90m[39;49;00m
+            properties,[90m[39;49;00m
+        ) = [96mself[39;49;00m._resolve_endpoint_ruleset([90m[39;49;00m
+            operation_model, api_params, request_context[90m[39;49;00m
+        )[90m[39;49;00m
+        [94mif[39;49;00m properties:[90m[39;49;00m
+            [90m# Pass arbitrary endpoint info with the Request[39;49;00m[90m[39;49;00m
+            [90m# for use during construction.[39;49;00m[90m[39;49;00m
+            request_context[[33m'[39;49;00m[33mendpoint_properties[39;49;00m[33m'[39;49;00m] = properties[90m[39;49;00m
+        request_dict = [96mself[39;49;00m._convert_to_request_dict([90m[39;49;00m
+            api_params=api_params,[90m[39;49;00m
+            operation_model=operation_model,[90m[39;49;00m
+            endpoint_url=endpoint_url,[90m[39;49;00m
+            context=request_context,[90m[39;49;00m
+            headers=additional_headers,[90m[39;49;00m
+        )[90m[39;49;00m
+        resolve_checksum_context(request_dict, operation_model, api_params)[90m[39;49;00m
+    [90m[39;49;00m
+        service_id = [96mself[39;49;00m._service_model.service_id.hyphenize()[90m[39;49;00m
+        handler, event_response = [96mself[39;49;00m.meta.events.emit_until_response([90m[39;49;00m
+            [33mf[39;49;00m[33m'[39;49;00m[33mbefore-call.[39;49;00m[33m{[39;49;00mservice_id[33m}[39;49;00m[33m.[39;49;00m[33m{[39;49;00moperation_name[33m}[39;49;00m[33m'[39;49;00m,[90m[39;49;00m
+            model=operation_model,[90m[39;49;00m
+            params=request_dict,[90m[39;49;00m
+            request_signer=[96mself[39;49;00m._request_signer,[90m[39;49;00m
+            context=request_context,[90m[39;49;00m
+        )[90m[39;49;00m
+    [90m[39;49;00m
+        [94mif[39;49;00m event_response [95mis[39;49;00m [95mnot[39;49;00m [94mNone[39;49;00m:[90m[39;49;00m
+            http, parsed_response = event_response[90m[39;49;00m
+        [94melse[39;49;00m:[90m[39;49;00m
+            maybe_compress_request([90m[39;49;00m
+                [96mself[39;49;00m.meta.config, request_dict, operation_model[90m[39;49;00m
+            )[90m[39;49;00m
+            apply_request_checksum(request_dict)[90m[39;49;00m
+            http, parsed_response = [96mself[39;49;00m._make_request([90m[39;49;00m
+                operation_model, request_dict, request_context[90m[39;49;00m
+            )[90m[39;49;00m
+    [90m[39;49;00m
+        [96mself[39;49;00m.meta.events.emit([90m[39;49;00m
+            [33mf[39;49;00m[33m'[39;49;00m[33mafter-call.[39;49;00m[33m{[39;49;00mservice_id[33m}[39;49;00m[33m.[39;49;00m[33m{[39;49;00moperation_name[33m}[39;49;00m[33m'[39;49;00m,[90m[39;49;00m
+            http_response=http,[90m[39;49;00m
+            parsed=parsed_response,[90m[39;49;00m
+            model=operation_model,[90m[39;49;00m
+            context=request_context,[90m[39;49;00m
+        )[90m[39;49;00m
+    [90m[39;49;00m
+        [94mif[39;49;00m http.status_code >= [94m300[39;49;00m:[90m[39;49;00m
+            error_info = parsed_response.get([33m"[39;49;00m[33mError[39;49;00m[33m"[39;49;00m, {})[90m[39;49;00m
+            error_code = request_context.get([90m[39;49;00m
+                [33m'[39;49;00m[33merror_code_override[39;49;00m[33m'[39;49;00m[90m[39;49;00m
+            ) [95mor[39;49;00m error_info.get([33m"[39;49;00m[33mCode[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+            error_class = [96mself[39;49;00m.exceptions.from_code(error_code)[90m[39;49;00m
+>           [94mraise[39;49;00m error_class(parsed_response, operation_name)[90m[39;49;00m
+[1m[31mE           botocore.errorfactory.ResourceNotFoundException: An error occurred (ResourceNotFoundException) when calling the PutItem operation: Requested resource not found[0m
+
+[1m[31m/usr/local/lib/python3.13/site-packages/botocore/client.py[0m:1078: ResourceNotFoundException
+[31m[1m________________________________________ test_reads_the_key ________________________________________[0m
+[gw0] linux -- Python 3.13.18 /usr/local/bin/python3
+
+>   [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_reads_the_key[39;49;00m(): c([33m"[39;49;00m[33mssm[39;49;00m[33m"[39;49;00m).get_parameter(Name=[33m"[39;49;00m[33m/shop/key[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[90m[39;49;00m
+
+[1m[31mtest_shop.py[0m:11: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+[1m[31m/usr/local/lib/python3.13/site-packages/botocore/client.py[0m:602: in _api_call
+    [0m[94mreturn[39;49;00m [96mself[39;49;00m._make_api_call(operation_name, kwargs)[90m[39;49;00m
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[90m[39;49;00m
+[1m[31m/usr/local/lib/python3.13/site-packages/botocore/context.py[0m:123: in wrapper
+    [0m[94mreturn[39;49;00m func(*args, **kwargs)[90m[39;49;00m
+           ^^^^^^^^^^^^^^^^^^^^^[90m[39;49;00m
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <botocore.client.SSM object at 0x7f2f515b23c0>, operation_name = 'GetParameter'
+api_params = {'Name': '/shop/key'}
+
+    [0m[37m@with_current_context[39;49;00m()[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92m_make_api_call[39;49;00m([96mself[39;49;00m, operation_name, api_params):[90m[39;49;00m
+        operation_model = [96mself[39;49;00m._service_model.operation_model(operation_name)[90m[39;49;00m
+        service_name = [96mself[39;49;00m._service_model.service_name[90m[39;49;00m
+        history_recorder.record([90m[39;49;00m
+            [33m'[39;49;00m[33mAPI_CALL[39;49;00m[33m'[39;49;00m,[90m[39;49;00m
+            {[90m[39;49;00m
+                [33m'[39;49;00m[33mservice[39;49;00m[33m'[39;49;00m: service_name,[90m[39;49;00m
+                [33m'[39;49;00m[33moperation[39;49;00m[33m'[39;49;00m: operation_name,[90m[39;49;00m
+                [33m'[39;49;00m[33mparams[39;49;00m[33m'[39;49;00m: api_params,[90m[39;49;00m
+            },[90m[39;49;00m
+        )[90m[39;49;00m
+        [94mif[39;49;00m operation_model.deprecated:[90m[39;49;00m
+            logger.debug([90m[39;49;00m
+                [33m'[39;49;00m[33mWarning: [39;49;00m[33m%s[39;49;00m[33m.[39;49;00m[33m%s[39;49;00m[33m() is deprecated[39;49;00m[33m'[39;49;00m, service_name, operation_name[90m[39;49;00m
+            )[90m[39;49;00m
+        request_context = {[90m[39;49;00m
+            [33m'[39;49;00m[33mclient_region[39;49;00m[33m'[39;49;00m: [96mself[39;49;00m.meta.region_name,[90m[39;49;00m
+            [33m'[39;49;00m[33mclient_config[39;49;00m[33m'[39;49;00m: [96mself[39;49;00m.meta.config,[90m[39;49;00m
+            [33m'[39;49;00m[33mhas_streaming_input[39;49;00m[33m'[39;49;00m: operation_model.has_streaming_input,[90m[39;49;00m
+            [33m'[39;49;00m[33mauth_type[39;49;00m[33m'[39;49;00m: operation_model.resolved_auth_type,[90m[39;49;00m
+            [33m'[39;49;00m[33munsigned_payload[39;49;00m[33m'[39;49;00m: operation_model.unsigned_payload,[90m[39;49;00m
+            [33m'[39;49;00m[33mauth_options[39;49;00m[33m'[39;49;00m: [96mself[39;49;00m._service_model.metadata.get([33m'[39;49;00m[33mauth[39;49;00m[33m'[39;49;00m),[90m[39;49;00m
+        }[90m[39;49;00m
+    [90m[39;49;00m
+        api_params = [96mself[39;49;00m._emit_api_params([90m[39;49;00m
+            api_params=api_params,[90m[39;49;00m
+            operation_model=operation_model,[90m[39;49;00m
+            context=request_context,[90m[39;49;00m
+        )[90m[39;49;00m
+        ([90m[39;49;00m
+            endpoint_url,[90m[39;49;00m
+            additional_headers,[90m[39;49;00m
+            properties,[90m[39;49;00m
+        ) = [96mself[39;49;00m._resolve_endpoint_ruleset([90m[39;49;00m
+            operation_model, api_params, request_context[90m[39;49;00m
+        )[90m[39;49;00m
+        [94mif[39;49;00m properties:[90m[39;49;00m
+            [90m# Pass arbitrary endpoint info with the Request[39;49;00m[90m[39;49;00m
+            [90m# for use during construction.[39;49;00m[90m[39;49;00m
+            request_context[[33m'[39;49;00m[33mendpoint_properties[39;49;00m[33m'[39;49;00m] = properties[90m[39;49;00m
+        request_dict = [96mself[39;49;00m._convert_to_request_dict([90m[39;49;00m
+            api_params=api_params,[90m[39;49;00m
+            operation_model=operation_model,[90m[39;49;00m
+            endpoint_url=endpoint_url,[90m[39;49;00m
+            context=request_context,[90m[39;49;00m
+            headers=additional_headers,[90m[39;49;00m
+        )[90m[39;49;00m
+        resolve_checksum_context(request_dict, operation_model, api_params)[90m[39;49;00m
+    [90m[39;49;00m
+        service_id = [96mself[39;49;00m._service_model.service_id.hyphenize()[90m[39;49;00m
+        handler, event_response = [96mself[39;49;00m.meta.events.emit_until_response([90m[39;49;00m
+            [33mf[39;49;00m[33m'[39;49;00m[33mbefore-call.[39;49;00m[33m{[39;49;00mservice_id[33m}[39;49;00m[33m.[39;49;00m[33m{[39;49;00moperation_name[33m}[39;49;00m[33m'[39;49;00m,[90m[39;49;00m
+            model=operation_model,[90m[39;49;00m
+            params=request_dict,[90m[39;49;00m
+            request_signer=[96mself[39;49;00m._request_signer,[90m[39;49;00m
+            context=request_context,[90m[39;49;00m
+        )[90m[39;49;00m
+    [90m[39;49;00m
+        [94mif[39;49;00m event_response [95mis[39;49;00m [95mnot[39;49;00m [94mNone[39;49;00m:[90m[39;49;00m
+            http, parsed_response = event_response[90m[39;49;00m
+        [94melse[39;49;00m:[90m[39;49;00m
+            maybe_compress_request([90m[39;49;00m
+                [96mself[39;49;00m.meta.config, request_dict, operation_model[90m[39;49;00m
+            )[90m[39;49;00m
+            apply_request_checksum(request_dict)[90m[39;49;00m
+            http, parsed_response = [96mself[39;49;00m._make_request([90m[39;49;00m
+                operation_model, request_dict, request_context[90m[39;49;00m
+            )[90m[39;49;00m
+    [90m[39;49;00m
+        [96mself[39;49;00m.meta.events.emit([90m[39;49;00m
+            [33mf[39;49;00m[33m'[39;49;00m[33mafter-call.[39;49;00m[33m{[39;49;00mservice_id[33m}[39;49;00m[33m.[39;49;00m[33m{[39;49;00moperation_name[33m}[39;49;00m[33m'[39;49;00m,[90m[39;49;00m
+            http_response=http,[90m[39;49;00m
+            parsed=parsed_response,[90m[39;49;00m
+            model=operation_model,[90m[39;49;00m
+            context=request_context,[90m[39;49;00m
+        )[90m[39;49;00m
+    [90m[39;49;00m
+        [94mif[39;49;00m http.status_code >= [94m300[39;49;00m:[90m[39;49;00m
+            error_info = parsed_response.get([33m"[39;49;00m[33mError[39;49;00m[33m"[39;49;00m, {})[90m[39;49;00m
+            error_code = request_context.get([90m[39;49;00m
+                [33m'[39;49;00m[33merror_code_override[39;49;00m[33m'[39;49;00m[90m[39;49;00m
+            ) [95mor[39;49;00m error_info.get([33m"[39;49;00m[33mCode[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+            error_class = [96mself[39;49;00m.exceptions.from_code(error_code)[90m[39;49;00m
+>           [94mraise[39;49;00m error_class(parsed_response, operation_name)[90m[39;49;00m
+[1m[31mE           botocore.errorfactory.ParameterNotFound: An error occurred (ParameterNotFound) when calling the GetParameter operation:[0m
+
+[1m[31m/usr/local/lib/python3.13/site-packages/botocore/client.py[0m:1078: ParameterNotFound
+[31m[1m_______________________________________ test_sends_a_notice ________________________________________[0m
+[gw2] linux -- Python 3.13.18 /usr/local/bin/python3
+
+    [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_sends_a_notice[39;49;00m():[90m[39;49;00m
+        s=c([33m"[39;49;00m[33msqs[39;49;00m[33m"[39;49;00m);n=c([33m"[39;49;00m[33msns[39;49;00m[33m"[39;49;00m);q=s.create_queue(QueueName=[33m"[39;49;00m[33mfq[39;49;00m[33m"[39;49;00m)[[33m"[39;49;00m[33mQueueUrl[39;49;00m[33m"[39;49;00m];t=n.create_topic(Name=[33m"[39;49;00m[33mft[39;49;00m[33m"[39;49;00m)[[33m"[39;49;00m[33mTopicArn[39;49;00m[33m"[39;49;00m][90m[39;49;00m
+        n.subscribe(TopicArn=t,Protocol=[33m"[39;49;00m[33msqs[39;49;00m[33m"[39;49;00m,Endpoint=[33m"[39;49;00m[33marn:aws:sqs:us-east-1:000000000000:fq[39;49;00m[33m"[39;49;00m,Attributes={[33m"[39;49;00m[33mFilterPolicy[39;49;00m[33m"[39;49;00m:[33m'[39;49;00m[33m{[39;49;00m[33m"[39;49;00m[33mkind[39;49;00m[33m"[39;49;00m[33m:[[39;49;00m[33m"[39;49;00m[33morder[39;49;00m[33m"[39;49;00m[33m]}[39;49;00m[33m'[39;49;00m});n.publish(TopicArn=t,Message=[33m"[39;49;00m[33mx[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+>       [94massert[39;49;00m [96mlen[39;49;00m(s.receive_message(QueueUrl=q,WaitTimeSeconds=[94m1[39;49;00m).get([33m"[39;49;00m[33mMessages[39;49;00m[33m"[39;49;00m,[]))==[94m1[39;49;00m[90m[39;49;00m
+[1m[31mE       AssertionError: assert 0 == 1[0m
+[1m[31mE        +  where 0 = len([])[0m
+[1m[31mE        +    where [] = <built-in method get of dict object at 0x7f486092e440>('Messages', [])[0m
+[1m[31mE        +      where <built-in method get of dict object at 0x7f486092e440> = {'ResponseMetadata': {'RequestId': '9908762d-639b-46a3-8f5b-75881ab8b7d8', 'HTTPStatusCode': 200, 'HTTPHeaders': {'con...62d-639b-46a3-8f5b-75881ab8b7d8', 'content-length': '2', 'date': 'Sat, 26 Dec 2026 02:32:33 GMT'}, 'RetryAttempts': 0}}.get[0m
+[1m[31mE        +        where {'ResponseMetadata': {'RequestId': '9908762d-639b-46a3-8f5b-75881ab8b7d8', 'HTTPStatusCode': 200, 'HTTPHeaders': {'con...62d-639b-46a3-8f5b-75881ab8b7d8', 'content-length': '2', 'date': 'Sat, 26 Dec 2026 02:32:33 GMT'}, 'RetryAttempts': 0}} = receive_message(QueueUrl='http://127.0.0.1:37641/000000000000/fq', WaitTimeSeconds=1)[0m
+[1m[31mE        +          where receive_message = <botocore.client.SQS object at 0x7f4860a94830>.receive_message[0m
+
+[1m[31mtest_shop.py[0m:10: AssertionError
+[36m[1m===================================== short test summary info ======================================[0m
+[31mFAILED[0m test_shop.py::[1mtest_saves_an_order[0m - botocore.errorfactory.ResourceNotFoundException: An error occurred (ResourceNotFoundException) ...
+[31mFAILED[0m test_shop.py::[1mtest_reads_the_key[0m - botocore.errorfactory.ParameterNotFound: An error occurred (ParameterNotFound) when calling the...
+[31mFAILED[0m test_shop.py::[1mtest_sends_a_notice[0m - AssertionError: assert 0 == 1
+[31m=================================== [31m[1m3 failed[0m, [32m1 passed[0m[31m in 1.95s[0m[31m ====================================[0m

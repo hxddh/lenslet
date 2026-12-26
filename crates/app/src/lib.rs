@@ -9,6 +9,7 @@ pub mod diagnosis;
 pub mod emulator;
 pub mod engine;
 pub mod executions;
+pub mod failures;
 pub mod fixes;
 pub mod functions;
 pub mod gaps;

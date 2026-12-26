@@ -1,0 +1,63 @@
+[1G[0K[1m[2mDetermining test suites to run...[22m[22m[999D[K[999D[K[0m[7m[1m[31m FAIL [39m[22m[27m[0m [2mt/[22m[1mshop.jest.test.js[22m
+[1m[31m  [1m● [22m[1mshop › saves an order[39m[22m
+
+    ResourceNotFoundException: Requested resource not found
+
+[2m    [0m [90m 2 |[39m describe([32m"shop"[39m[33m,[39m()[33m=>[39m{[22m
+[2m     [90m 3 |[39m test([32m"refuses unknown queue"[39m[33m,[39m[36masync[39m()[33m=>[39m{[36mawait[39m expect(l[33m.[39mmissingQueue())[33m.[39mrejects[33m.[39mtoThrow()})[33m;[39m[22m
+[2m    [31m[1m>[22m[2m[39m[90m 4 |[39m test([32m"saves an order"[39m[33m,[39m[36masync[39m()[33m=>[39m{[36mawait[39m l[33m.[39mtypo()})[33m;[39m[22m
+[2m     [90m   |[39m                                 [31m[1m^[22m[2m[39m[22m
+[2m     [90m 5 |[39m test([32m"sends a notice"[39m[33m,[39m[36masync[39m()[33m=>[39m{expect([36mawait[39m l[33m.[39mfiltered())[33m.[39mtoBe([35m1[39m)})[33m;[39m[22m
+[2m     [90m 6 |[39m test([32m"reads the key"[39m[33m,[39m[36masync[39m()[33m=>[39m{[36mawait[39m l[33m.[39mparam()})[33m;[39m[22m
+[2m     [90m 7 |[39m })[33m;[39m[0m[22m
+
+[2m      [2mat AwsJson1_0Protocol.handleError ([22m[2mnode_modules/@aws-sdk/core/dist-cjs/submodules/protocols/index.js[2m:263:27)[22m[2m[22m
+[2m      [2mat AwsJson1_0Protocol.deserializeResponse ([22m[2mnode_modules/@smithy/core/dist-cjs/submodules/protocols/index.js[2m:833:13)[22m[2m[22m
+[2m      [2mat [22m[2mnode_modules/@smithy/core/dist-cjs/submodules/schema/index.js[2m:23:24[22m[2m[22m
+[2m      [2mat [22m[2mnode_modules/@smithy/core/dist-cjs/index.js[2m:118:20[22m[2m[22m
+[2m      [2mat [22m[2mnode_modules/@smithy/core/dist-cjs/submodules/retry/index.js[2m:213:50[22m[2m[22m
+[2m      [2mat [22m[2mnode_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js[2m:33:26[22m[2m[22m
+[2m      [2mat Object.<anonymous> ([22m[2m[0m[36mt/shop.jest.test.js[39m[0m[2m:4:33)[22m[2m[22m
+
+[1m[31m  [1m● [22m[1mshop › sends a notice[39m[22m
+
+    [2mexpect([22m[31mreceived[39m[2m).[22mtoBe[2m([22m[32mexpected[39m[2m) // Object.is equality[22m
+
+    Expected: [32m1[39m
+    Received: [31m0[39m
+
+[2m    [0m [90m 3 |[39m test([32m"refuses unknown queue"[39m[33m,[39m[36masync[39m()[33m=>[39m{[36mawait[39m expect(l[33m.[39mmissingQueue())[33m.[39mrejects[33m.[39mtoThrow()})[33m;[39m[22m
+[2m     [90m 4 |[39m test([32m"saves an order"[39m[33m,[39m[36masync[39m()[33m=>[39m{[36mawait[39m l[33m.[39mtypo()})[33m;[39m[22m
+[2m    [31m[1m>[22m[2m[39m[90m 5 |[39m test([32m"sends a notice"[39m[33m,[39m[36masync[39m()[33m=>[39m{expect([36mawait[39m l[33m.[39mfiltered())[33m.[39mtoBe([35m1[39m)})[33m;[39m[22m
+[2m     [90m   |[39m                                                            [31m[1m^[22m[2m[39m[22m
+[2m     [90m 6 |[39m test([32m"reads the key"[39m[33m,[39m[36masync[39m()[33m=>[39m{[36mawait[39m l[33m.[39mparam()})[33m;[39m[22m
+[2m     [90m 7 |[39m })[33m;[39m[22m
+[2m     [90m 8 |[39m[0m[22m
+
+[2m      [2mat Object.toBe ([22m[2m[0m[36mt/shop.jest.test.js[39m[0m[2m:5:60)[22m[2m[22m
+
+[1m[31m  [1m● [22m[1mshop › reads the key[39m[22m
+
+    ParameterNotFound: UnknownError
+
+[2m    [0m [90m 4 |[39m test([32m"saves an order"[39m[33m,[39m[36masync[39m()[33m=>[39m{[36mawait[39m l[33m.[39mtypo()})[33m;[39m[22m
+[2m     [90m 5 |[39m test([32m"sends a notice"[39m[33m,[39m[36masync[39m()[33m=>[39m{expect([36mawait[39m l[33m.[39mfiltered())[33m.[39mtoBe([35m1[39m)})[33m;[39m[22m
+[2m    [31m[1m>[22m[2m[39m[90m 6 |[39m test([32m"reads the key"[39m[33m,[39m[36masync[39m()[33m=>[39m{[36mawait[39m l[33m.[39mparam()})[33m;[39m[22m
+[2m     [90m   |[39m                                [31m[1m^[22m[2m[39m[22m
+[2m     [90m 7 |[39m })[33m;[39m[22m
+[2m     [90m 8 |[39m[0m[22m
+
+[2m      [2mat AwsJson1_1Protocol.handleError ([22m[2mnode_modules/@aws-sdk/core/dist-cjs/submodules/protocols/index.js[2m:263:27)[22m[2m[22m
+[2m      [2mat AwsJson1_1Protocol.deserializeResponse ([22m[2mnode_modules/@smithy/core/dist-cjs/submodules/protocols/index.js[2m:833:13)[22m[2m[22m
+[2m      [2mat [22m[2mnode_modules/@smithy/core/dist-cjs/submodules/schema/index.js[2m:23:24[22m[2m[22m
+[2m      [2mat [22m[2mnode_modules/@smithy/core/dist-cjs/index.js[2m:118:20[22m[2m[22m
+[2m      [2mat [22m[2mnode_modules/@smithy/core/dist-cjs/submodules/retry/index.js[2m:213:50[22m[2m[22m
+[2m      [2mat [22m[2mnode_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js[2m:33:26[22m[2m[22m
+[2m      [2mat Object.<anonymous> ([22m[2m[0m[36mt/shop.jest.test.js[39m[0m[2m:6:32)[22m[2m[22m
+
+[?2026h[?2026l[999D[K[1mTest Suites: [22m[1m[31m1 failed[39m[22m, 1 total
+[1mTests:       [22m[1m[31m3 failed[39m[22m, [1m[32m1 passed[39m[22m, 4 total
+[1mSnapshots:   [22m0 total
+[1mTime:[22m        1.348 s, estimated 2 s
+[2mRan all test suites[22m[2m matching [22mt/shop.jest.test.js[2m.[22m
+[?2026h[?2026l[1G[0K\[1G[0K

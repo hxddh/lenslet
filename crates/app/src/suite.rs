@@ -1,10 +1,16 @@
 //! The tests a command ran, read from what pytest and unittest print as they
-//! go: a mark as each test ends, then what each failed test died of, then
-//! how many passed and failed. A call belongs to the test whose mark came
-//! next after it. Where the marks do not add up to the count at the end, or
-//! tests ran side by side, nothing is said of any test.
+//! go (the others are read in [`crate::failures`]): a mark as each test ends,
+//! then what each failed test died of, then how many passed and failed. A
+//! call belongs to the test whose mark came next after it. Where the marks do
+//! not add up to the count at the end, or tests ran side by side, only what
+//! each failed test died of is known.
 
-use crate::session::plain;
+use std::time::Instant;
+
+use crate::{
+    failures::{Failures, Place, placed},
+    session::plain,
+};
 
 /// One test that ran, or the setup or teardown of one that failed.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,9 +21,12 @@ pub struct Test {
     pub name: String,
     /// The error it died of, or the end of its traceback.
     pub said: String,
+    /// The line of your code it came from.
+    pub place: Option<Place>,
     /// How much the command had printed when its mark was heard: the calls
-    /// that arrived before, and after the test before it, are its.
-    pub to: u64,
+    /// that arrived before, and after the test before it, are its. `None`
+    /// where the tests cannot be told apart by when they ran.
+    pub to: Option<u64>,
 }
 
 impl Test {
@@ -48,6 +57,7 @@ struct Section {
     mark: char,
     name: String,
     said: String,
+    place: Option<Place>,
 }
 
 /// Reads a command's output as it comes.
@@ -75,12 +85,17 @@ pub struct Suite {
     sure: Vec<Test>,
     /// They cannot be told apart.
     unclear: bool,
+    /// What failed in those that did not add up.
+    untimed: Vec<Test>,
+    /// What the other runners say.
+    others: Failures,
 }
 
 impl Suite {
     /// The command printed `text`: whether a test ended in it.
     pub fn read(&mut self, text: &[u8]) -> bool {
-        let before = self.ended;
+        let now = Instant::now();
+        let before = self.ended + self.others.ended();
         self.total += text.len() as u64;
         let mut lines = text.split(|b| *b == b'\n').peekable();
         while let Some(part) = lines.next() {
@@ -90,22 +105,35 @@ impl Suite {
             if whole || (!part.is_empty() && self.part == Part::Running) {
                 let line = plain(&self.line);
                 self.heard(line.trim(), whole);
+                if whole {
+                    self.others.line(line.trim(), self.total, now);
+                }
             }
             if whole {
                 self.line.clear();
                 self.counted = 0;
             }
         }
-        self.ended > before
+        self.ended + self.others.ended() > before
     }
 
-    /// The tests, where they can be told apart.
+    /// The tests, in the order they ran; or, where they cannot be told
+    /// apart, those that failed.
     pub fn tests(&self) -> Vec<Test> {
         // (Marks no count came after: cut short.)
-        if self.unclear || self.tests.iter().any(Test::failed) {
-            return Vec::new();
+        let short = self.tests.iter().any(Test::failed);
+        if !self.unclear && !short && !self.sure.is_empty() {
+            return self.sure.clone();
         }
-        self.sure.clone()
+        let sure = self.sure.iter().filter(|t| t.failed()).cloned();
+        let failed: Vec<Test> = sure
+            .map(|t| Test { to: None, ..t })
+            .chain(self.untimed.iter().cloned())
+            .collect();
+        if failed.is_empty() {
+            return self.others.tests();
+        }
+        failed
     }
 
     fn heard(&mut self, line: &str, whole: bool) {
@@ -122,7 +150,7 @@ impl Suite {
                 self.ended += 1;
                 self.tests.push(Test {
                     mark,
-                    to: self.total,
+                    to: Some(self.total),
                     ..Test::default()
                 });
             }
@@ -148,8 +176,19 @@ impl Suite {
                     self.mark = ' ';
                     return;
                 }
+                // What else is told there (the coverage, the slowest tests)
+                // has rules of its own.
+                title if !title.is_empty() && self.part == Part::Pytest => self.mark = '-',
                 _ => {}
             }
+        }
+        // pytest-sugar tells each failure as it comes, under a rule.
+        if ruled(line, '―').is_some_and(|title| !title.is_empty()) {
+            self.part = Part::Pytest;
+            self.mark = 'F';
+            self.unclear = true;
+        } else if self.unclear && self.part == Part::Pytest && line.starts_with("Results (") {
+            return self.over(Counts::default());
         }
         if let Some(counts) = counts(ruled(line, '=').unwrap_or(line)) {
             return self.over(counts);
@@ -243,6 +282,9 @@ impl Suite {
 
     /// A line of what pytest's failed tests died of.
     fn pytest(&mut self, line: &str) {
+        if self.mark == '-' {
+            return;
+        }
         if self.mark == ' ' {
             // `FAILED test_shop.py::T::test_a - KeyError: 'id'`
             let Some((what, rest)) = line.split_once(' ') else {
@@ -259,8 +301,12 @@ impl Suite {
                 mark,
                 name: name.replace("::", "."),
                 said: died_of(said),
+                place: None,
             });
-        } else if let Some(name) = ruled(line, '_').filter(|n| !n.is_empty()) {
+        } else if let Some(name) = ruled(line, '_')
+            .or_else(|| ruled(line, '―'))
+            .filter(|n| !n.is_empty())
+        {
             let name = name
                 .strip_prefix("ERROR at setup of ")
                 .or_else(|| name.strip_prefix("ERROR at teardown of "))
@@ -268,12 +314,13 @@ impl Suite {
             self.sections.push(Section {
                 mark: self.mark,
                 name: name.into(),
-                said: String::new(),
+                ..Section::default()
             });
-        } else if let Some(said) = line.strip_prefix("E ")
-            && let Some(section) = self.sections.last_mut()
-        {
-            keep(&mut section.said, &died_of(said));
+        } else if let Some(section) = self.sections.last_mut() {
+            match line.strip_prefix("E ") {
+                Some(said) => keep(&mut section.said, &died_of(said)),
+                None => placed(&mut section.place, line),
+            }
         }
     }
 
@@ -288,7 +335,7 @@ impl Suite {
                 self.sections.push(Section {
                     mark,
                     name: name.split(' ').next().unwrap_or(name).into(),
-                    said: String::new(),
+                    ..Section::default()
                 });
                 return;
             }
@@ -297,6 +344,7 @@ impl Suite {
             && let Some(section) = self.sections.last_mut()
         {
             keep(&mut section.said, line);
+            placed(&mut section.place, line);
         }
     }
 
@@ -308,7 +356,11 @@ impl Suite {
         self.part = Part::Running;
         self.ran = None;
         self.pending = false;
-        if tests.is_empty() && counts == Counts::default() {
+        if tests.is_empty()
+            && sections.is_empty()
+            && listed.is_empty()
+            && counts == Counts::default()
+        {
             return;
         }
         let of = |mark| tests.iter().filter(|t| t.mark == mark).count();
@@ -316,8 +368,20 @@ impl Suite {
             of('F') == counts.failed && of('E') == counts.errors && of('.') == counts.passed;
         // Heard all at once: what came before each is not known.
         let at_once = tests.len() > 1 && tests.iter().all(|t| t.to == tests[0].to);
-        if !add_up || at_once {
+        if !add_up || at_once || self.unclear {
             self.unclear = true;
+            let told = if sections.is_empty() {
+                listed
+            } else {
+                sections
+            };
+            self.untimed.extend(told.into_iter().map(|s| Test {
+                mark: s.mark,
+                name: s.name,
+                said: s.said,
+                place: s.place,
+                to: None,
+            }));
             return;
         }
         for mark in ['F', 'E'] {
@@ -332,6 +396,7 @@ impl Suite {
                     Some(section) => {
                         test.name = section.name.clone();
                         test.said = section.said.clone();
+                        test.place = section.place.clone();
                     }
                     None => test.name = format!("#{}", i + 1),
                 }
@@ -356,7 +421,7 @@ fn died_of(said: &str) -> String {
 }
 
 /// Add a line to what a test said, and keep the end of it.
-fn keep(said: &mut String, line: &str) {
+pub(crate) fn keep(said: &mut String, line: &str) {
     said.push_str(line);
     said.push('\n');
     if said.len() > 2 * SAID {
@@ -443,7 +508,7 @@ fn verdict(line: &str) -> Option<Vec<(String, usize)>> {
 mod tests {
     use super::*;
 
-    fn read(parts: &[&str]) -> Vec<(char, String, String, u64)> {
+    fn read(parts: &[&str]) -> Vec<(char, String, String, Option<u64>)> {
         let mut suite = Suite::default();
         for part in parts {
             suite.read(part.as_bytes());
@@ -459,7 +524,7 @@ mod tests {
 
     #[test]
     fn tells_pytests_tests_apart() {
-        let right = |tests: Vec<(char, String, String, u64)>| {
+        let right = |tests: Vec<(char, String, String, Option<u64>)>| {
             assert_eq!(tests.len(), 3, "{tests:?}");
             assert_eq!(tests[0].0, 'F');
             assert_eq!(
@@ -537,7 +602,8 @@ mod tests {
         assert!(read(&["saved 3 orders in 2s\n"]).is_empty());
         // Two suites: both have to add up.
         assert_eq!(read(&["F", ".", end, "F", ".", end]).len(), 4);
-        assert!(read(&["F", ".", end, "F", "F", end]).is_empty());
+        let failed = read(&["F", ".", end, "F", "F", end]);
+        assert_eq!((failed.len(), failed[0].3), (1, None));
         // Without sections, the list at the end names them.
         let listed = "\n==== short test summary info ====\nFAILED x.py::test_a - KeyError: 'x'\n";
         let tests = read(&["F", ".", listed, "1 failed, 1 passed in 0.10s\n"]);

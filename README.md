@@ -42,8 +42,11 @@ inside AWS:
   and the command did, it says what was kept from arriving and why, shows
   the error a function printed and went on from, or says what is known of the
   last read (another key, a delayed message, only one page). In a run of
-  pytest or unittest, each failed test is explained by its own calls. Where Lenslet can make the
-  fix (allow the role, let a topic into a queue or a bucket into a function,
+  tests (pytest, unittest, Jest, Vitest, Mocha, `node:test`, `go test`) each
+  failed test has its own reason. Beside it is the line of your code it came
+  from: press it to read it there. Run again, and it says which are fixed,
+  which are new, and which fail for another reason now. Where Lenslet can
+  make the fix (allow the role, let a topic into a queue or a bucket into a function,
   raise the timeout, bill the table per request, lengthen a queue's
   visibility timeout), it is one click, and it stays through Rewind and Run
   Again.
