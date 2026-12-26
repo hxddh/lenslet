@@ -21,6 +21,7 @@ pub mod quiet;
 pub mod replay;
 pub mod resource_id;
 pub mod resources;
+pub mod rounds;
 pub mod server;
 pub mod session;
 pub mod shell;

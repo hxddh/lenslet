@@ -157,6 +157,10 @@ pub async fn handle(
                     "certain": !diag.unsure,
                     "functionLogs": function_logs,
                     "tests": tests,
+                    "others": explained.others.iter().map(|d| json!({
+                        "root": d.root,
+                        "cause": cause_json(d),
+                    })).collect::<Vec<_>>(),
                 }),
             )
         }
@@ -1044,6 +1048,17 @@ fn print_diagnosis(v: &Value) {
                 } else {
                     format!(" -> {code}: {msg}")
                 }
+            );
+        }
+    }
+    let others = v["others"].as_array().map_or(&[][..], |o| o);
+    if !others.is_empty() {
+        println!("Before that:");
+        for other in others {
+            println!(
+                "  #{} {}",
+                other["root"].as_u64().unwrap_or(0),
+                other["cause"]["summary"].as_str().unwrap_or("Call failed")
             );
         }
     }

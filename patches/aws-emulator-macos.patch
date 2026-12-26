@@ -1,8 +1,8 @@
 diff --git a/services/python-guest-substrate/src/lib.rs b/services/python-guest-substrate/src/lib.rs
-index 466f1f104..134ce0d0c 100644
+index 830d58ba6..1caab1804 100644
 --- a/services/python-guest-substrate/src/lib.rs
 +++ b/services/python-guest-substrate/src/lib.rs
-@@ -282,11 +282,23 @@ const PAGE_BYTES: u64 = 4_096;
+@@ -336,11 +336,23 @@ pub fn process_held_bytes() -> u64 {
  /// The interpreter exposes no allocation seam, so the memory a run holds is sampled from
  /// outside it, on the thread the run happens on. The count never falls, so the reading is an
  /// UPPER bound on what the run holds — the side to err on for a figure a bound is judged on.

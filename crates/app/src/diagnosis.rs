@@ -115,6 +115,9 @@ pub struct Explained {
     pub why: Option<Diagnosis>,
     /// Its failed tests; `why` is the first of these that has one.
     pub tests: Vec<FailedTest>,
+    /// Of a command that goes on (a server): what else went wrong in it
+    /// before `why`, the latest first.
+    pub others: Vec<Diagnosis>,
 }
 
 /// A test that failed.
@@ -158,7 +161,7 @@ pub fn explain(
     let Some(run) = run else {
         return Explained {
             why: why(&scope, End::Unknown),
-            tests: Vec::new(),
+            ..Explained::default()
         };
     };
     if run.exit == Some(0) {
@@ -170,10 +173,20 @@ pub fn explain(
         printed: &run.printed,
         failed,
     };
-    if run.tests.is_empty() || !failed {
+    if !failed {
+        let mut each = meanwhile(&scope, &run.printed)
+            .into_iter()
+            .filter_map(|chain| finish(&scope, chain, None, calls, runs, resources));
+        return Explained {
+            why: each.next(),
+            others: each.collect(),
+            ..Explained::default()
+        };
+    }
+    if run.tests.is_empty() {
         return Explained {
             why: why(&scope, whole),
-            tests: Vec::new(),
+            ..Explained::default()
         };
     }
     // Told apart by what each died of alone.
@@ -183,7 +196,11 @@ pub fn explain(
             .iter()
             .find_map(|t| t.why.clone())
             .or_else(|| why(&scope, whole));
-        return Explained { why, tests };
+        return Explained {
+            why,
+            tests,
+            ..Explained::default()
+        };
     }
     let (of_test, rest) = by_test(&scope, &run.tests);
     let tests: Vec<_> = run
@@ -214,7 +231,49 @@ pub fn explain(
             tests.iter().find_map(|t| t.why.clone())
         },
         tests,
+        ..Explained::default()
     }
+}
+
+/// The chains of what went wrong so far in a command that has not failed: it
+/// still runs, or was stopped. A server answers one request after another,
+/// each of which may fail for a reason of its own: every call whose error it
+/// printed, and what failed inside AWS, each kind once, the latest first. A
+/// call that went through since is no longer one.
+fn meanwhile(scope: &[&Arc<Call>], printed: &str) -> Vec<Vec<usize>> {
+    /// As many as are told, and as many calls as are looked at.
+    const MOST: usize = 20;
+    let tree = Tree::of(scope, true);
+    let mut refused: Vec<_> = tree.refused().collect();
+    refused.drain(..refused.len().saturating_sub(300));
+    let (sure, maybe): (Vec<_>, Vec<_>) = refused
+        .into_iter()
+        .partition(|c| crate::printed::identified(printed, c));
+    let words = |c: &Call| {
+        c.failure
+            .as_ref()
+            .map(|f| (f.code.clone(), f.message.clone()))
+    };
+    // Told by words alone: the last of those the same words fit, unless they
+    // are known to be another's.
+    let mut by_words: HashMap<usize, &Arc<Call>> = HashMap::new();
+    for c in maybe {
+        if let Some(at) = crate::printed::named(printed, c)
+            && !sure.iter().any(|s| words(s) == words(c))
+        {
+            by_words.insert(at, c);
+        }
+    }
+    let mut tops: Vec<_> = sure
+        .into_iter()
+        .chain(by_words.into_values())
+        .chain(tree.tops().filter(|c| tree.inner(c)))
+        .collect();
+    tops.sort_by_key(|c| std::cmp::Reverse(c.seq));
+    let mut kinds = std::collections::HashSet::new();
+    tops.retain(|c| kinds.insert(kind(c)));
+    tops.truncate(MOST);
+    tops.into_iter().map(|top| tree.down(top)).collect()
 }
 
 /// Why each of the tests failed, from its own error alone: when it ran is
@@ -591,11 +650,16 @@ impl<'a> Tree<'a> {
     /// a batch, the integration of an API.
     /// (Of those not `known` to be of something else.)
     fn inside(&self, known: &std::collections::HashSet<usize>) -> Option<&'a Arc<Call>> {
-        self.tops().filter(|c| !known.contains(&c.seq)).find(|c| {
-            let answered = c.status < 400 || c.service == "execute-api" || c.internal;
-            // (What a call that was refused shows it had failed inside, too.)
-            (answered || self.next(c, 0).is_some()) && !c.unsupported && self.fails(c, 0)
-        })
+        self.tops()
+            .filter(|c| !known.contains(&c.seq))
+            .find(|c| self.inner(c))
+    }
+
+    /// Whether `c` was answered as well, and yet something in it failed.
+    fn inner(&self, c: &Call) -> bool {
+        let answered = c.status < 400 || c.service == "execute-api" || c.internal;
+        // (What a call that was refused shows it had failed inside, too.)
+        (answered || self.next(c, 0).is_some()) && !c.unsupported && self.fails(c, 0)
     }
 }
 
@@ -1194,6 +1258,48 @@ mod tests {
         // Nothing failed: nothing to say.
         let fine: Vec<Arc<Call>> = vec![Arc::new(call(0, 1, None, "s3", "ListBuckets"))];
         assert!(diagnose(&fine, None, &[], &[]).is_none());
+    }
+
+    #[test]
+    fn a_server_that_goes_on_fails_for_each_of_its_reasons() {
+        let of = |c: Call, target: &str| {
+            Arc::new(Call {
+                run: Some(1),
+                target: Some(target.into()),
+                ..c
+            })
+        };
+        let refused = |seq: usize, operation: &str, code: &str| {
+            let c = call(seq, seq as u64 + 1, None, "x", operation);
+            failed(c, code, "is not there at all")
+        };
+        let mut calls = vec![
+            of(refused(0, "PutItem", "NoTable"), "table/a"),
+            of(refused(1, "GetParameter", "NoParameter"), "param/b"),
+            of(refused(2, "GetParameter", "NoParameter"), "param/b"),
+            // It was handled: the server said nothing of it.
+            of(refused(3, "SendMessage", "NoQueue"), "queue/c"),
+        ];
+        let run = Run {
+            id: 1,
+            printed: "NoTable: is not there at all\n at save\nNoParameter: is not there at all\n"
+                .into(),
+            ..Run::default()
+        };
+        let roots = |calls: &[Arc<Call>], run: &Run| {
+            let e = explain(calls, Some(run), std::slice::from_ref(run), &[]);
+            let all = e.why.iter().chain(&e.others);
+            all.map(|d| d.root).collect::<Vec<_>>()
+        };
+        assert_eq!(roots(&calls, &run), [2, 0]);
+        let stopped = Run {
+            exit: Some(130),
+            ..run.clone()
+        };
+        assert_eq!(roots(&calls, &stopped), [2, 0]);
+        // It went through since: the code was fixed.
+        calls.push(of(call(4, 5, None, "x", "PutItem"), "table/a"));
+        assert_eq!(roots(&calls, &run), [2]);
     }
 
     #[test]

@@ -45,7 +45,9 @@ inside AWS:
   tests (pytest, unittest, Jest, Vitest, Mocha, `node:test`, `go test`) each
   failed test has its own reason. Beside it is the line of your code it came
   from: press it to read it there. Run again, and it says which are fixed,
-  which are new, and which fail for another reason now. Where Lenslet can
+  which are new, and which fail for another reason now; `vitest` and
+  `jest --watch` run again by themselves, each round a run of its own. Where
+  Lenslet can
   make the fix (allow the role, let a topic into a queue or a bucket into a function,
   raise the timeout, bill the table per request, lengthen a queue's
   visibility timeout), it is one click, and it stays through Rewind and Run

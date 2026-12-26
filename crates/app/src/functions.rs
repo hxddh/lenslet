@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::{
     emulator::Emulator,
+    failures::Place,
     resources::Ask,
     session::{Call, Failure, Session},
 };
@@ -419,6 +420,87 @@ fn report_failure(event: &str) -> Option<Failure> {
 const FAILED_RUN: &str =
     "The function's own run failed after it was invoked: what it printed is with the call.";
 
+/// The error a function's own code died of.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thrown {
+    /// `KeyError: 'price'`.
+    pub said: String,
+    /// The line of its code, as the function names it.
+    pub place: Option<Place>,
+    /// What that line says.
+    pub code: Option<String>,
+}
+
+/// Where a function's own code is as it runs.
+const TASK: &str = "/var/task/";
+
+/// What the function `call` ran died of, where that is an error its code
+/// raised: `None` when it is the platform that ended it.
+pub fn thrown(call: &Call) -> Option<Thrown> {
+    let f = call.failure.as_ref().filter(|_| call.failed())?;
+    invoked(call)?;
+    let message = f.message.as_deref()?;
+    // What the runtime logged: Python's with its traceback, Node's as JSON.
+    let logged: Value = message
+        .split_once('{')
+        .and_then(|(_, json)| serde_json::from_str(&format!("{{{json}")).ok())
+        .unwrap_or_default();
+    let text = |name: &str| logged[name].as_str().filter(|s| !s.is_empty());
+    let (kind, said, stack) = match (text("errorType"), text("errorMessage")) {
+        (Some(kind), said) => {
+            let stack = logged["stack"].as_array().into_iter().flatten();
+            let stack = stack.filter_map(Value::as_str).collect::<Vec<_>>();
+            (kind, said.unwrap_or_default().to_string(), stack.join("\n"))
+        }
+        _ => {
+            let logged = message.strip_prefix("[ERROR] ");
+            let own = logged.map_or(message, |m| {
+                m.strip_prefix(f.code.as_str())
+                    .map_or(m, |m| m.trim_start_matches(':').trim_start())
+            });
+            let framed = |l: &str| {
+                let l = l.trim_start();
+                l.starts_with("File \"") || l.starts_with("at ") || l.starts_with("Traceback (")
+            };
+            let said: Vec<&str> = own.lines().take_while(|l| !framed(l)).collect();
+            (f.code.as_str(), said.join("\n"), own.to_string())
+        }
+    };
+    // (`Sandbox.Timedout`, `Runtime.ExitError`: no line of code's.)
+    if kind.contains('.') || kind == "Unhandled" {
+        return None;
+    }
+    let (mut place, mut code) = (None, None);
+    let mut lines = stack.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if !line.contains(TASK) {
+            continue;
+        }
+        let before = place.clone();
+        crate::failures::placed(&mut place, line);
+        if place != before {
+            code = lines
+                .peek()
+                .filter(|_| line.starts_with("File \""))
+                .filter(|next| !next.starts_with("File \"") && !next.is_empty())
+                .map(|next| next.to_string());
+        }
+    }
+    let place = place.map(|p| Place {
+        file: p.file.strip_prefix(TASK).unwrap_or(&p.file).to_string(),
+        line: p.line,
+    });
+    Some(Thrown {
+        said: if said.trim().is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind}: {}", said.trim())
+        },
+        place,
+        code,
+    })
+}
+
 /// How long a run is watched for: Lambda's longest timeout, and its retries.
 const WATCH_FOR: Duration = Duration::from_secs(20 * 60);
 
@@ -509,6 +591,51 @@ mod tests {
                 message: l.to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn says_what_a_functions_code_died_of_and_where() {
+        let call = |code: &str, message: &str| Call {
+            service: "lambda".into(),
+            operation: "Invoke".into(),
+            status: 200,
+            request_id: Some("r-1".into()),
+            target: Some("fn/total".into()),
+            failure: Some(Failure {
+                code: code.into(),
+                message: Some(message.into()),
+                hint: None,
+            }),
+            ..Default::default()
+        };
+        const PYTHON: &str = "  File \"/var/task/src/app.py\", line 9, in handler\n    return total(event)\n  File \"/var/task/src/app.py\", line 4, in total\n    return order[\"price\"]\n  File \"/var/task/site-packages/x.py\", line 1, in x\n    x()";
+        let line = Thrown {
+            said: "KeyError: 'price'".into(),
+            place: Some(Place {
+                file: "src/app.py".into(),
+                line: 4,
+            }),
+            code: Some("return order[\"price\"]".into()),
+        };
+        // As the call was answered, and as its log has it.
+        assert_eq!(
+            thrown(&call("KeyError", &format!("'price'\n{PYTHON}"))),
+            Some(line.clone())
+        );
+        let logged =
+            format!("[ERROR] KeyError: 'price'\nTraceback (most recent call last):\n{PYTHON}");
+        assert_eq!(thrown(&call("KeyError", &logged)), Some(line));
+        let node = r#"2026-12-26T00:00:00.000Z	r-1	ERROR	Invoke Error 	{"errorType":"TypeError","errorMessage":"no price","stack":["TypeError: no price","    at total (/var/task/index.mjs:3:9)","    at Runtime.handler (/var/task/index.mjs:7:2)"]}"#;
+        let answered = "no price\n    at total (file:///var/task/index.mjs:3:9)\n    at Runtime.handler (file:///var/task/index.mjs:7:2)";
+        for said in [node, answered] {
+            let thrown = thrown(&call("TypeError", said)).expect("told");
+            assert!(thrown.said.starts_with("TypeError: no price"), "{thrown:?}");
+            let place = thrown.place.expect("placed");
+            assert_eq!((&*place.file, place.line), ("index.mjs", 3));
+            assert_eq!(thrown.code, None);
+        }
+        // The platform's doing is not the code's.
+        assert_eq!(thrown(&call("Sandbox.Timedout", "timed out")), None);
     }
 
     #[test]

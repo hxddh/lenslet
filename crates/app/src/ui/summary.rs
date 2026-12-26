@@ -13,6 +13,7 @@ use super::sidebar::service_title;
 use crate::diagnosis::{Cause, Diagnosis, Explained};
 use crate::{
     failures::Place,
+    functions::Thrown,
     server::changes_resources,
     session::{Call, ResourceId, Run},
 };
@@ -65,6 +66,8 @@ pub struct Reason {
     /// Else the line of your code the command's own error came from.
     pub place: Option<Place>,
     pub diagnosis: Diagnosis,
+    /// What a function's code died of, where that is what failed.
+    pub thrown: Option<Thrown>,
     /// Its chain, from what the run did to what failed first.
     pub chain: Vec<Step>,
     /// The failure at the bottom of the chain, in its own words.
@@ -77,6 +80,9 @@ impl Reason {
         Reason {
             tests: Vec::new(),
             place: None,
+            thrown: call(diagnosis.root)
+                .filter(|_| matches!(diagnosis.cause, Cause::Other))
+                .and_then(|c| crate::functions::thrown(c)),
             chain: diagnosis
                 .chain
                 .iter()
@@ -616,10 +622,16 @@ impl Summary {
                 .as_ref()
                 .filter(|r| r.tests.is_empty())
                 .and_then(|r| crate::failures::last_place(&r.printed));
-            reasons.extend(diagnosis.clone().map(|d| Reason {
-                place,
-                ..Reason::of(d, &scope)
-            }));
+            for d in diagnosis.iter().chain(&explained.others) {
+                let reason = Reason::of(d.clone(), &scope);
+                if !reasons.iter().any(|r| r.same(&reason)) {
+                    reasons.push(reason);
+                }
+            }
+            // (Whose line it is, of several, is not known.)
+            if let [only] = &mut reasons[..] {
+                only.place = place;
+            }
         }
         // What did not arrive is no call: only the diagnosis speaks of it.
         let scope: Vec<&Arc<Call>> = scope
