@@ -315,3 +315,51 @@ fn gives_each_call_to_its_test() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+
+/// What a function died of, though AWS looked for its role in vain and went
+/// on: its error and the line of its code.
+#[test]
+#[ignore = "needs LENSLET_PYTHON with boto3"]
+fn a_functions_own_error_and_its_line() {
+    let engine = Engine::start(0).expect("start the engine");
+    assert_eq!(run(&engine, "crash_later"), 1);
+    // (How one that nobody waited for ended is read from its log.)
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (snap, why) = loop {
+        let snap = engine.snapshot();
+        let e = explain(&snap.calls, snap.runs.last(), &snap.runs, &snap.resources);
+        if let Some(why) = e.why {
+            break (snap, why);
+        }
+        assert!(Instant::now() < deadline, "no reason: {:?}", snap.calls);
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let blamed = call(&snap, why.root);
+    assert_eq!(blamed.operation, "Invoke", "{blamed:?}");
+    let thrown = lenslet::functions::thrown(blamed).expect("its own error");
+    assert_eq!(thrown.said, "KeyError: 'price'");
+    let place = thrown.place.expect("its line");
+    assert_eq!((place.file.as_str(), place.line), ("index.py", 2));
+    assert_eq!(thrown.code.as_deref(), Some("return event['price']"));
+}
+
+/// Each round of a runner that watches is a run, with its own calls.
+#[test]
+#[ignore = "needs LENSLET_PYTHON with boto3"]
+fn each_round_is_a_run() {
+    let engine = Engine::start(0).expect("start the engine");
+    run(&engine, "rounds");
+    let snap = engine.snapshot();
+    let made: Vec<Vec<&str>> = snap
+        .runs
+        .iter()
+        .map(|r| {
+            let own = snap.calls.iter().filter(|c| c.run == Some(r.id));
+            own.map(|c| c.operation.as_str()).collect()
+        })
+        .collect();
+    let ended: Vec<_> = snap.runs.iter().map(|r| r.exit).collect();
+    assert_eq!(ended, [Some(1), Some(0)], "{:?}", snap.runs);
+    assert!(made[0].contains(&"PutItem") && !made[0].contains(&"CreateQueue"));
+    assert!(made[1].contains(&"CreateQueue") && !made[1].contains(&"PutItem"));
+}

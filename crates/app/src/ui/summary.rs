@@ -699,14 +699,7 @@ mod tests {
             started_ms: id,
             ended_ms: Some(id + 1),
             exit: Some(0),
-            generation: 0,
-            undone: false,
-            cut: false,
-            dead_letters: Vec::new(),
-            own_keys: Vec::new(),
-            dir: None,
-            printed: "".into(),
-            tests: Default::default(),
+            ..Run::default()
         }
     }
 

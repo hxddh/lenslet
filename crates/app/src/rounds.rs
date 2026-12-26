@@ -29,8 +29,10 @@ pub struct Rounds {
 
 /// As much of a line as is looked at.
 const LINE: usize = 4 * 1024;
-/// Jest rewrites the line this is in: it never ends by itself.
-const DETERMINING: &[u8] = b"Determining test suites to run...";
+/// Jest goes on in the line either is in, whatever comes next: it may not
+/// end before the next round does.
+const DETERMINING: &str = "Determining test suites to run...";
+const USAGE: &str = "Watch Usage";
 
 impl Rounds {
     /// The turns in `text`, each with how much of it comes before.
@@ -40,12 +42,16 @@ impl Rounds {
         for part in text.split_inclusive(|b| *b == b'\n') {
             let room = LINE.saturating_sub(self.line.len());
             self.line.extend_from_slice(&part[..part.len().min(room)]);
-            if !self.started
-                && self
-                    .line
-                    .windows(DETERMINING.len())
-                    .any(|w| w == DETERMINING)
-            {
+            let says = |what: &str| {
+                let mut at = self.line.windows(what.len());
+                at.any(|w| w == what.as_bytes())
+            };
+            let (usage, started) = (says(USAGE), says(DETERMINING));
+            if usage && let Some(well) = self.counted.take() {
+                self.waits = true;
+                turns.push((at, Turn::Over(well)));
+            }
+            if started && !self.started {
                 self.started = true;
                 self.counted = None;
                 if std::mem::take(&mut self.waits) {
@@ -66,7 +72,7 @@ impl Rounds {
 
     fn whole(&mut self) -> Option<Turn> {
         let line = plain(&self.line);
-        let line = line.trim();
+        let line = line.rsplit(DETERMINING).next().unwrap_or(&line).trim();
         // Vitest: `RERUN shop.test.ts x1`, `PASS Waiting for file changes...`,
         // `FAIL Tests failed. Watching for file changes...`.
         if line.starts_with("RERUN ") {
@@ -79,15 +85,10 @@ impl Rounds {
                 _ => None,
             };
         }
-        // Jest: `Test Suites: 1 failed, 1 total`, then `Watch Usage`.
+        // Jest: `Test Suites: 1 failed, 1 total`.
         if line.starts_with("Test Suites: ") || line.starts_with("Tests: ") {
             let well = !line.contains(" failed");
             self.counted = Some(self.counted.unwrap_or(true) && well);
-        } else if line.starts_with("Watch Usage")
-            && let Some(well) = self.counted.take()
-        {
-            self.waits = true;
-            return Some(Turn::Over(well));
         }
         None
     }
@@ -133,7 +134,28 @@ mod tests {
                 "\x1b[2J\x1b[H\x1b[1mDetermining test suites to run...\x1b[22m\x1b[999D\x1b[K\x1b[7m DONE \x1b[27m shop.test.js\n\n\x1b[1mTest Suites: \x1b[22m{failed}1 total\nTests:       {failed}4 total\nRan all test suites.\n\nWatch Usage\n › Press f to run only failed tests.\n"
             )
         };
-        let said = format!("{}Watch Usage\n{}", round("1 failed, "), round(""));
+        // From the second on, what comes next is in the same line.
+        let short = |round: String| {
+            let (all, _) = round.split_once("Watch Usage\n").expect("the usage");
+            format!("{all}Watch Usage: Press w to show more.")
+                .replace(" DONE \x1b[27m shop.test.js\n\n", "")
+        };
+        let (red, green) = (round("1 failed, "), round(""));
+        assert_eq!(
+            turns(&format!(
+                "{red}{}{}",
+                short(red.clone()),
+                short(green.clone())
+            )),
+            [
+                Turn::Over(false),
+                Turn::Again,
+                Turn::Over(false),
+                Turn::Again,
+                Turn::Over(true)
+            ]
+        );
+        let said = format!("{red}Watch Usage\n{green}");
         assert_eq!(
             turns(&said),
             [Turn::Over(false), Turn::Again, Turn::Over(true)]

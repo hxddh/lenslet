@@ -542,10 +542,27 @@ impl<'a> Tree<'a> {
         self.fine.get(&kind(c)).is_some_and(|&seq| seq > c.seq)
     }
 
+    /// Whether AWS itself looked for something, did not find it, and went on:
+    /// the role of a function being created. (What code of yours looks for is
+    /// weighed where it runs.)
+    fn looked(&self, c: &Call) -> bool {
+        c.internal
+            && (c.operation.starts_with("Get") || c.operation.starts_with("Describe"))
+            && c.failure
+                .as_ref()
+                .is_some_and(|f| MISSING.contains(&f.code.as_str()))
+            && self.scope.iter().any(|p| {
+                Some(p.id) == c.parent
+                    && !p.failed()
+                    && p.service != "states"
+                    && crate::functions::invoked(p).is_none()
+            })
+    }
+
     /// Whether a call, or anything it caused, failed.
     fn fails(&self, c: &Call, depth: usize) -> bool {
         if c.failed() || c.unsupported {
-            return !(self.strict && self.recovered(c));
+            return !(self.strict && (self.recovered(c) || self.looked(c)));
         }
         depth < 32 && self.next(c, depth + 1).is_some()
     }
@@ -1300,6 +1317,38 @@ mod tests {
         // It went through since: the code was fixed.
         calls.push(of(call(4, 5, None, "x", "PutItem"), "table/a"));
         assert_eq!(roots(&calls, &run), [2]);
+    }
+
+    #[test]
+    fn what_aws_looked_for_and_went_on_without_is_no_reason() {
+        let inside = |c: Call| Call {
+            internal: true,
+            ..failed(c, "NoSuchEntity", "The role cannot be found.")
+        };
+        let of = |c: Call| Arc::new(Call { run: Some(1), ..c });
+        let run = Run {
+            id: 1,
+            exit: Some(1),
+            ..Run::default()
+        };
+        let root = |calls: &[Arc<Call>]| {
+            let runs = std::slice::from_ref(&run);
+            diagnose(calls, Some(&run), runs, &[]).map(|d| d.root)
+        };
+        let mut calls = vec![
+            of(call(0, 1, None, "lambda", "CreateFunction")),
+            of(inside(call(1, 2, Some(1), "iam", "GetRole"))),
+        ];
+        assert_eq!(root(&calls), None);
+        let invoke = failed(call(2, 3, None, "lambda", "Invoke"), "KeyError", "'price'");
+        calls.push(of(invoke));
+        assert_eq!(root(&calls), Some(2));
+        // A workflow's step that looks for it is the workflow's.
+        let calls = [
+            of(call(0, 1, None, "states", "StartExecution")),
+            of(inside(call(1, 2, Some(1), "iam", "GetRole"))),
+        ];
+        assert_eq!(root(&calls), Some(1));
     }
 
     #[test]
