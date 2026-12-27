@@ -64,14 +64,20 @@ pub fn function_error(headers: &[HeaderTrace], body: &str) -> Option<Problem> {
     };
     let mut message = text("errorMessage");
     // The innermost frames, where the code failed.
-    let frames: Vec<String> = error["stackTrace"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|f| f.as_str().map(|f| f.trim_end().to_string()))
-        .collect();
+    // (Python's come last. Node's first, after the error told again.)
+    let frames = |name: &str| -> Vec<String> {
+        let all = error[name].as_array().into_iter().flatten();
+        all.filter_map(|f| f.as_str().map(|f| f.trim_end().to_string()))
+            .collect()
+    };
+    let mut frames = [frames("stackTrace"), frames("trace")];
+    let past = frames[0].len().saturating_sub(3);
+    frames[0].drain(..past);
+    frames[1].retain(|f| f.trim_start().starts_with("at "));
+    frames[1].truncate(3);
+    let frames = frames.concat();
     if !frames.is_empty() {
-        let last = frames[frames.len().saturating_sub(3)..].join("\n");
+        let last = frames.join("\n");
         message = Some(match message {
             Some(m) => format!("{m}\n{last}"),
             None => last,

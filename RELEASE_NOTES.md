@@ -1,3 +1,32 @@
+# Lenslet 27.0.0
+
+What Lenslet says is of the code as it is now. While you edit and run, an old
+failure no longer stands beside a green terminal.
+
+## While you edit
+- **`vitest` and `jest --watch` run the tests again as you save: each round is
+  now a run of its own.** Lenslet says how the last one went, and what it fixed
+  or broke since the one before. It used to go on showing the first round's
+  failures, and to mix the calls of all of them.
+- **A server that stays up shows each reason its requests failed for**, not
+  only the last. One that went through since is left out.
+
+## A function's own error
+- **What a Lambda function died of is named in full** (`KeyError: 'price'`,
+  not `'price'`), for functions in Python and Node.js, with the line of its
+  code.
+- **Press the line to read the file of your project** the function was made
+  from. Where that file is not found for sure, the line is only shown.
+- After `cd api; pytest`, the lines of your code open: they are looked for in
+  the folder the command went to.
+
+## Underneath
+- **AWS Emulator v1.0.1399** (it was v1.0.823), with about 2,000 fixes in the
+  services Lenslet serves: fewer failures that are the emulator's and not your
+  code's. Its list of known gaps is up to date too.
+- Native Shell 0.11.1.
+- Four libraries with published security advisories are updated.
+
 # Lenslet 26.0.0
 
 Each failure: why, at which line, and whether it is fixed. 25.0.0 explained

@@ -22,7 +22,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Make room (the emulator's build is large)
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -42,7 +42,10 @@ jobs:
           python-version: '3.14'
       - run: python -m pip install boto3 pytest pytest-xdist pytest-cov pytest-sugar
       - run: cargo fmt -p lenslet -p lenslet-core -- --check
-      - run: cargo test --workspace --locked
+      # Each test is a program of 1 GB with the emulator in it: linked two at
+      # a time, or the machine runs out of memory.
+      - run: cargo test --workspace --locked --lib --no-run
+      - run: cargo test --workspace --locked --jobs 2
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
@@ -77,7 +80,10 @@ jobs:
         with:
           python-version: '3.14'
       - run: python -m pip install boto3 pytest pytest-xdist pytest-cov pytest-sugar
-      - run: cargo test --workspace --locked
+      # Each test is a program of 1 GB with the emulator in it: linked two at
+      # a time, or the machine runs out of memory.
+      - run: cargo test --workspace --locked --lib --no-run
+      - run: cargo test --workspace --locked --jobs 2
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python

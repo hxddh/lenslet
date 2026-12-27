@@ -135,7 +135,7 @@ fn records_calls_finds_resources_explains_failures_and_starts_fresh() {
     wait_for("the table to become active", || {
         ddb(port, "DescribeTable", r#"{"TableName":"carts"}"#)
             .1
-            .contains("ACTIVE")
+            .contains(r#""TableStatus":"ACTIVE""#)
     });
     let item = r#"{"TableName":"carts","Item":{"id":{"S":"a"}},"ConditionExpression":"attribute_not_exists(id)"}"#;
     assert_eq!(ddb(port, "PutItem", item).0, 200);

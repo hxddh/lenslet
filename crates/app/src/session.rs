@@ -12,6 +12,8 @@ use std::{
 
 use lenslet_core::access::Access;
 
+use crate::rounds::{Rounds, Turn};
+
 pub use crate::resource_id::ResourceId;
 
 /// One AWS call, as the window shows it.
@@ -282,6 +284,11 @@ pub struct Run {
     /// When it ended, and with what status; `None` while it runs.
     pub ended_ms: Option<u64>,
     pub exit: Option<i32>,
+    /// One round of a command that stays and runs its tests again
+    /// ([`crate::rounds`]): the status is the round's.
+    pub round: bool,
+    /// It is over, and its command waits to run the next.
+    pub waits: bool,
     /// Which fresh start it ran in.
     pub generation: u64,
     /// What it did is no longer in the account (a rewind or a new account
@@ -980,6 +987,8 @@ struct Inner {
     output: Vec<u8>,
     /// The tests it runs, as they go by.
     suite: crate::suite::Suite,
+    /// Where it runs them again, if it does.
+    rounds: Rounds,
     /// The folder the next command runs in.
     dir: Option<std::path::PathBuf>,
     /// More was printed than its run was told.
@@ -1169,6 +1178,86 @@ impl Inner {
         }
     }
 
+    /// The command running now printed `text`.
+    fn heard(&mut self, text: &[u8]) {
+        /// As much as is kept: an error is at the end, after its traceback.
+        const MOST: usize = 64 * 1024;
+        if self.suite.read(text) {
+            // A test ended, and with it its own calls: one not answered yet
+            // is the next test's, that came before the mark was heard.
+            let (now, current) = (self.suite.total, self.current);
+            for (run, after) in self.arriving.values_mut() {
+                if *run == current {
+                    *after = now;
+                }
+            }
+        }
+        self.output.extend_from_slice(text);
+        if self.output.len() > 2 * MOST {
+            let gone = self.output.len() - MOST;
+            self.output.drain(..gone);
+        }
+        self.unread = true;
+    }
+
+    /// The run going on is over, with `exit` (unless it said so before).
+    fn leave(&mut self, exit: i32) {
+        self.read_output();
+        self.output.clear();
+        self.suite = Default::default();
+        self.run_keys.clear();
+        if let Some(open) = self.current.take()
+            && let Some(run) = self.runs.iter_mut().find(|r| r.id == open)
+        {
+            run.waits = false;
+            if run.exit.is_none() {
+                run.ended_ms = Some(now_ms());
+                run.exit = Some(exit);
+            }
+        }
+    }
+
+    /// The command running now runs its tests again: a run of the same.
+    fn next_round(&mut self) {
+        let current = self.current;
+        let Some(run) = self.runs.iter().find(|r| Some(r.id) == current) else {
+            return;
+        };
+        let (command, dir) = (run.command.clone(), run.dir.clone());
+        // (Cut short, where it had not said how it went.)
+        self.leave(130);
+        self.begin(command, dir);
+    }
+
+    /// A run of `command` starts.
+    fn begin(&mut self, command: String, dir: Option<std::path::PathBuf>) -> u64 {
+        // A run the shell never said the end of is over now.
+        self.leave(-1);
+        self.next_run += 1;
+        self.retired.clear();
+        let id = self.next_run;
+        let dead_letters = self
+            .resources
+            .iter()
+            .filter(|g| g.service == "sqs")
+            .flat_map(|g| g.items.iter())
+            .filter(|q| q.dead_letter)
+            .map(|q| (q.key("sqs"), q.count.unwrap_or(0)))
+            .collect();
+        self.runs.push(Run {
+            id,
+            command,
+            dir,
+            started_ms: now_ms(),
+            generation: self.generation,
+            dead_letters,
+            ..Run::default()
+        });
+        self.current = Some(id);
+        self.version += 1;
+        id
+    }
+
     /// When the run `id` started, if the account can go back to then.
     fn rewind_start(&self, id: u64) -> Result<u64, String> {
         if self.log_broken {
@@ -1181,7 +1270,7 @@ impl Inner {
         if run.undone {
             return Err("what this command did is no longer in the account".into());
         }
-        if run.ended_ms.is_none() {
+        if run.ended_ms.is_none() || self.runs.iter().any(|r| r.waits) {
             return Err("this command is still running".into());
         }
         Ok(run.started_ms)
@@ -1355,9 +1444,17 @@ impl Snapshot {
     /// Whether the account can go back to before the run `id` (as far as
     /// the window can tell: the engine has the last word).
     pub fn can_rewind(&self, id: u64) -> bool {
-        self.runs
-            .iter()
-            .any(|r| r.id == id && !r.undone && r.ended_ms.is_some())
+        !self.waits()
+            && self
+                .runs
+                .iter()
+                .any(|r| r.id == id && !r.undone && r.ended_ms.is_some())
+    }
+
+    /// Whether the terminal's command waits to run its tests again: what is
+    /// typed now goes to it.
+    pub fn waits(&self) -> bool {
+        self.runs.iter().any(|r| r.waits)
     }
 }
 
@@ -1538,30 +1635,33 @@ impl Session {
         inner.version += 1;
     }
 
-    /// The command running now printed `text`.
+    /// The command running now printed `text`. Where that says it runs its
+    /// tests again, what follows is another run's.
     pub fn printed(&self, text: &[u8]) {
-        /// As much as is kept: an error is at the end, after its traceback.
-        const MOST: usize = 64 * 1024;
         let mut inner = self.lock();
         if inner.current.is_none() {
             return;
         }
-        if inner.suite.read(text) {
-            // A test ended, and with it its own calls: one not answered yet
-            // is the next test's, that came before the mark was heard.
-            let (now, current) = (inner.suite.total, inner.current);
-            for (run, after) in inner.arriving.values_mut() {
-                if *run == current {
-                    *after = now;
+        let mut from = 0;
+        for (at, turn) in inner.rounds.read(text) {
+            inner.heard(&text[from..at]);
+            from = at;
+            match turn {
+                Turn::Over(well) => {
+                    let current = inner.current;
+                    if let Some(run) = inner.runs.iter_mut().find(|r| Some(r.id) == current)
+                        && run.exit.is_none()
+                    {
+                        run.ended_ms = Some(now_ms());
+                        run.exit = Some(i32::from(!well));
+                        (run.round, run.waits) = (true, true);
+                        inner.version += 1;
+                    }
                 }
+                Turn::Again => inner.next_round(),
             }
         }
-        inner.output.extend_from_slice(text);
-        if inner.output.len() > 2 * MOST {
-            let gone = inner.output.len() - MOST;
-            inner.output.drain(..gone);
-        }
-        inner.unread = true;
+        inner.heard(&text[from..]);
     }
 
     /// The next command runs in `dir`.
@@ -1572,64 +1672,16 @@ impl Session {
     /// A command starts in the terminal.
     pub fn start_run(&self, command: String) -> u64 {
         let mut inner = self.lock();
-        inner.read_output();
-        inner.output.clear();
-        inner.suite = Default::default();
-        inner.run_keys.clear();
-        // A run the shell never said the end of is over now.
-        if let Some(open) = inner.current.take()
-            && let Some(run) = inner.runs.iter_mut().find(|r| r.id == open)
-        {
-            run.ended_ms = Some(now_ms());
-            run.exit = Some(-1);
-        }
-        inner.next_run += 1;
-        inner.retired.clear();
-        let id = inner.next_run;
-        let generation = inner.generation;
-        let dead_letters = inner
-            .resources
-            .iter()
-            .filter(|g| g.service == "sqs")
-            .flat_map(|g| g.items.iter())
-            .filter(|q| q.dead_letter)
-            .map(|q| (q.key("sqs"), q.count.unwrap_or(0)))
-            .collect();
+        inner.rounds = Default::default();
         let dir = inner.dir.take();
-        inner.runs.push(Run {
-            id,
-            command,
-            dir,
-            started_ms: now_ms(),
-            ended_ms: None,
-            exit: None,
-            generation,
-            undone: false,
-            cut: false,
-            dead_letters,
-            own_keys: Vec::new(),
-            printed: "".into(),
-            tests: Default::default(),
-        });
-        inner.current = Some(id);
-        inner.version += 1;
-        id
+        let dir = dir.map(|dir| crate::project::folder(dir, &command));
+        inner.begin(command, dir)
     }
 
     /// The command running now ended with `exit`.
     pub fn end_run(&self, exit: i32) {
         let mut inner = self.lock();
-        inner.read_output();
-        inner.output.clear();
-        inner.suite = Default::default();
-        inner.run_keys.clear();
-        let Some(id) = inner.current.take() else {
-            return;
-        };
-        if let Some(run) = inner.runs.iter_mut().find(|r| r.id == id) {
-            run.ended_ms = Some(now_ms());
-            run.exit = Some(exit);
-        }
+        inner.leave(exit);
         inner.version += 1;
     }
 
@@ -1837,6 +1889,7 @@ impl Session {
     pub fn can_rewind(&self, id: u64) -> bool {
         let inner = self.lock();
         !inner.log_broken
+            && !inner.runs.iter().any(|r| r.waits)
             && inner
                 .runs
                 .iter()
@@ -2794,6 +2847,43 @@ mod tests {
                 .fixes_for(&ResourceId::new("lambda", Some("eu-west-1"), "resize"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn each_round_of_a_watching_runner_is_a_run() {
+        const RED: &[u8] =
+            b"Tests  1 failed (1)\n FAIL  Tests failed. Watching for file changes...\n";
+        const GREEN: &[u8] =
+            b" RERUN  a.test.ts x1\nTests  1 passed (1)\n PASS  Waiting for file changes...\n";
+        let session = Session::default();
+        let made = |id: u64| {
+            session.arrive(id, Some(TERMINAL_KEY), None);
+            session.record(Call {
+                id,
+                ..call("sqs", None)
+            });
+        };
+        let one = session.start_run("vitest".into());
+        made(1);
+        session.printed(RED);
+        let snap = session.snapshot();
+        assert_eq!((snap.runs[0].exit, snap.runs[0].round), (Some(1), true));
+        // What is typed now goes to the runner.
+        assert!(snap.waits() && !snap.can_rewind(one) && !session.can_rewind(one));
+        session.printed(GREEN);
+        made(2);
+        session.end_run(130);
+        let snap = session.snapshot();
+        let told: Vec<_> = snap.runs.iter().map(|r| (&*r.command, r.exit)).collect();
+        assert_eq!(told, [("vitest", Some(1)), ("vitest", Some(0))]);
+        assert_eq!(snap.calls[0].run, Some(one));
+        assert_eq!(snap.calls[1].run, Some(snap.runs[1].id));
+        assert!(!snap.runs[1].printed.contains("failed"));
+        assert!(!snap.waits() && snap.can_rewind(one));
+        // Changed again before it was through: that round says nothing.
+        session.start_run("vitest".into());
+        session.printed(b"RERUN  a.test.ts x1\n");
+        assert_eq!(session.snapshot().runs[2].exit, Some(130));
     }
 
     #[test]

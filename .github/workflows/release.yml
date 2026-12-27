@@ -8,7 +8,7 @@ on:
       tag:
         description: 'lenslet-v* tag to publish (created at the dispatched commit if it does not exist)'
         required: true
-        default: 'lenslet-v26.0.0'
+        default: 'lenslet-v27.0.0'
 
 permissions:
   contents: write
@@ -53,7 +53,7 @@ jobs:
         # 24.04: GTK 4.14, which Native Shell needs.
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Make room (the emulator's build is large)
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL

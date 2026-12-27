@@ -331,6 +331,7 @@ fn verdict(s: &Summary) -> (String, String) {
         130 => ts("Interrupted", "已中断"),
         // The shell ended (exit, restart) before it said.
         -1 => ts("Ended with the shell", "随终端结束"),
+        _ if run.round => ts("Failed", "未通过"),
         n if zh => format!("退出码 {n}"),
         n => format!("Exit code {n}"),
     };
@@ -512,14 +513,17 @@ fn asides(ui: Ui) -> impl IntoElement {
 
 /// What to do with a run: here, and on it in the sidebar.
 pub fn run_menu(ui: Ui, id: u64) -> Vec<MenuItem> {
-    let run = ui
-        .snap
-        .with_untracked(|s| s.runs.iter().find(|r| r.id == id).cloned());
+    let (run, waits) = ui.snap.with_untracked(|s| {
+        let run = s.runs.iter().find(|r| r.id == id).cloned();
+        (run, s.waits())
+    });
     let Some(run) = run else { return Vec::new() };
-    let finished = run.ended_ms.is_some() && !run.undone;
+    let finished = run.ended_ms.is_some() && !run.undone && !waits;
     let (command, copied) = (run.command.clone(), run.command);
     vec![
-        MenuItem::new(t("Run Again", "再运行一次")).on_select(move || ui.type_command(&command)),
+        MenuItem::new(t("Run Again", "再运行一次"))
+            .disabled(waits)
+            .on_select(move || ui.type_command(&command)),
         MenuItem::new(t("Rewind and Run Again", "回到运行之前并再运行"))
             .disabled(!finished)
             .on_select(move || ui.rewind(id, true)),
@@ -774,45 +778,85 @@ fn lines<'a>(ui: Ui, places: impl Iterator<Item = &'a Place>) -> Option<View> {
     if each.is_empty() {
         return None;
     }
+    let (dir, ended) = ran(ui);
+    let mut all = view().pt(px(8.0)).gap(px(2.0));
+    for place in each {
+        let label = place.label(dir.as_deref());
+        let path = place.path(dir.as_deref());
+        let code = path.as_ref().and_then(|p| line_of(p, place.line, ended));
+        all = all.child(line_row(ui, label, path, place.line, code));
+    }
+    Some(all)
+}
+
+/// The line of its own code a function died at: opens the file of the
+/// project it was made from, where that is known.
+fn in_function(ui: Ui, place: Place, code: Option<String>) -> View {
+    let (dir, ended) = ran(ui);
+    let path = dir
+        .as_deref()
+        .and_then(|dir| crate::project::source(dir, &place.file, place.line, code.as_deref()));
+    let label = match (&path, &dir) {
+        (Some(path), Some(dir)) => Place {
+            file: path.to_string_lossy().into_owned(),
+            line: place.line,
+        }
+        .label(Some(dir)),
+        _ => place.label(None),
+    };
+    let code = code.or_else(|| line_of(path.as_ref()?, place.line, ended));
+    view()
+        .pt(px(8.0))
+        .child(line_row(ui, label, path, place.line, code))
+}
+
+/// The folder the run on show ran in, and when it ended.
+fn ran(ui: Ui) -> (Option<std::path::PathBuf>, Option<u64>) {
     let run = ui.run();
-    let (dir, ended) = ui.snap.with_untracked(|s| {
+    ui.snap.with_untracked(|s| {
         let run = s.runs.iter().find(|r| Some(r.id) == run);
         (
             run.and_then(|r| r.dir.clone()),
             run.and_then(|r| r.ended_ms),
         )
-    });
-    let mut all = view().pt(px(8.0)).gap(px(2.0));
-    for place in each {
-        let label = place.label(dir.as_deref());
-        let Some(path) = place.path(dir.as_deref()) else {
-            all = all.child(mono(label).text_color(ink2()).selectable(true));
-            continue;
-        };
-        let (title, line) = (label.clone(), place.line);
-        let mut row = pressable({
-            let path = path.clone();
-            move || ui.show_code(title.clone(), &path, line)
-        })
+    })
+}
+
+/// A line of code by its place, and what it says: opens the file, where
+/// there is one.
+fn line_row(
+    ui: Ui,
+    label: String,
+    path: Option<std::path::PathBuf>,
+    line: u32,
+    code: Option<String>,
+) -> View {
+    let opens = path.is_some();
+    let name = mono(label.clone())
+        .text_color(if opens { accent() } else { ink2() })
+        .number_of_lines(1);
+    let row = match path {
+        Some(path) => pressable(move || ui.show_code(label.clone(), &path, line)),
+        None => view().flex_row().items_center(),
+    };
+    let row = row
         .self_start()
         .max_w(relative(1.0))
         .gap(px(12.0))
         .px(px(6.0))
         .mx(px(-6.0))
         .py(px(2.0))
-        .child(mono(label).text_color(accent()).number_of_lines(1));
-        if let Some(code) = line_of(&path, line, ended) {
-            row = row.child(
-                mono(code)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_color(ink2())
-                    .number_of_lines(1),
-            );
-        }
-        all = all.child(row);
+        .child(name);
+    match code {
+        Some(code) => row.child(
+            mono(code)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_color(ink2())
+                .number_of_lines(1),
+        ),
+        None => row,
     }
-    Some(all)
 }
 
 /// Line `line` of the file at `path`, as it was when the run ended.
@@ -838,10 +882,12 @@ fn reason_card(
     let super::summary::Reason {
         tests,
         place,
+        thrown,
         diagnosis,
         chain,
         message,
     } = reason;
+    let message = thrown.as_ref().map_or(message, |t| t.said.clone());
     let mut steps = view()
         .flex_row()
         .flex_wrap()
@@ -919,6 +965,9 @@ fn reason_card(
     let places = tests.iter().filter_map(|t| t.place.as_ref()).chain(&place);
     if let Some(lines) = lines(ui, places) {
         card = card.child(lines);
+    }
+    if let Some(line) = thrown.and_then(|t| Some(in_function(ui, t.place?, t.code))) {
+        card = card.child(line);
     }
     if let Some(acts) = acts(ui, &diagnosis, rerun) {
         card = card.child(view().pt(px(13.0)).child(acts));

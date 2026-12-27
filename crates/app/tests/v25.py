@@ -238,5 +238,32 @@ def test_one(n):
 """, "pytest", "--tb=short")
 
 
+def crash_later():
+    """A function of a role that is not there dies on its own, after it was asked to run."""
+    import io, zipfile
+    with (files := zipfile.ZipFile(packed := io.BytesIO(), "w")):
+        files.writestr("index.py", "def handler(event, context):\n    return event['price']\n")
+    lam = c("lambda")
+    lam.create_function(FunctionName="late", Runtime="python3.12", Handler="index.handler", Role="arn:aws:iam::000000000000:role/nobody", Code={"ZipFile": packed.getvalue()})
+    lam.get_waiter("function_active_v2").wait(FunctionName="late")
+    lam.invoke(FunctionName="late", InvocationType="Event", Payload=b"{}")
+    time.sleep(5)
+    sys.exit("no total was written")
+
+
+def rounds():
+    """A runner that watches: the first round fails, and the second passes."""
+    say = lambda s: print(s, flush=True)
+    say("\n RUN  v5.1.2 /shop\n")
+    try: typo()
+    except ClientError as e: say(f" FAIL  shop.test.ts > saves an order\n{type(e).__name__}: {e}\n")
+    say(" Test Files  1 failed (1)\n      Tests  1 failed (1)\n\n FAIL  Tests failed. Watching for file changes...")
+    time.sleep(1)
+    say("\n RERUN  shop.test.ts x1\n"); queue("rounds")
+    say(" Test Files  1 passed (1)\n      Tests  1 passed (1)\n\n PASS  Waiting for file changes...")
+    time.sleep(1)
+    sys.exit(130)
+
+
 if __name__ == "__main__":
     globals()[sys.argv[1]]()
