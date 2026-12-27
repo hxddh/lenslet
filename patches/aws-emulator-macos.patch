@@ -1,5 +1,18 @@
+diff --git a/services/python-guest-substrate/Cargo.toml b/services/python-guest-substrate/Cargo.toml
+index 51dc2a8a4..c53aedcce 100644
+--- a/services/python-guest-substrate/Cargo.toml
++++ b/services/python-guest-substrate/Cargo.toml
+@@ -45,7 +45,7 @@ rustpython-ruff_python_parser = "=0.16.5"
+ rustpython-ruff_python_trivia = "=0.16.5"
+ rustpython-ruff_source_file = "=0.16.5"
+ rustpython-ruff_text_size = "=0.16.5"
+-nix = { version = "0.31", default-features = false, features = ["resource"] }
++nix = { version = "0.31", default-features = false, features = ["resource", "time"] }
+ # The guest's arbitrary-precision integer arithmetic, PINNED here for the same reason the
+ # parser crates above are: `pymath` — the math module `rustpython-vm` builds on — accepts any
+ # `malachite-bigint` 0.x and resolves the newest on its own, which declares a `rust-version`
 diff --git a/services/python-guest-substrate/src/lib.rs b/services/python-guest-substrate/src/lib.rs
-index 830d58ba6..1caab1804 100644
+index 830d58ba6..b9a176621 100644
 --- a/services/python-guest-substrate/src/lib.rs
 +++ b/services/python-guest-substrate/src/lib.rs
 @@ -336,11 +336,23 @@ pub fn process_held_bytes() -> u64 {
@@ -26,3 +39,41 @@ index 830d58ba6..1caab1804 100644
  /// How many bytes of memory THIS PROCESS has faulted in, as the host reports it.
  ///
  /// It is what a watch outside the run reads a growing run against: the faulted pages of a
+@@ -362,12 +374,25 @@ pub fn process_faulted_bytes() -> u64 {
+ ///
+ /// A reading of the CALLING thread, so it is taken on the thread the guest's code runs on; a
+ /// thread that is waiting, blocked or simply not scheduled accrues none of it.
++#[cfg(target_os = "linux")]
+ #[must_use]
+ pub fn thread_processor_nanos() -> u64 {
+     processor_nanos(::nix::sys::resource::UsageWho::RUSAGE_THREAD)
+ }
+ 
++/// Hosts other than Linux account no usage to one thread, but keep a clock of its processor
++/// time, user and system together: the same reading.
++#[cfg(not(target_os = "linux"))]
++#[must_use]
++pub fn thread_processor_nanos() -> u64 {
++    match ::nix::time::clock_gettime(::nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID) {
++        Ok(time) => u64::try_from(::std::time::Duration::from(time).as_nanos()).unwrap_or(0),
++        Err(_) => 0,
++    }
++}
++
+ /// The processor time `who` reports — user and system together — in nanoseconds.
++#[cfg(target_os = "linux")]
+ fn processor_nanos(who: ::nix::sys::resource::UsageWho) -> u64 {
+     match ::nix::sys::resource::getrusage(who) {
+         Ok(usage) => microseconds(&usage.user_time())
+@@ -378,9 +403,11 @@ fn processor_nanos(who: ::nix::sys::resource::UsageWho) -> u64 {
+ }
+ 
+ /// How many nanoseconds one microsecond is, which the reading above is reported in.
++#[cfg(target_os = "linux")]
+ const NANOS_PER_MICROSECOND: u64 = 1_000;
+ 
+ /// `time` in whole microseconds, and zero for a figure the host reports as negative.
++#[cfg(target_os = "linux")]
+ fn microseconds(time: &::nix::sys::time::TimeVal) -> u64 {
+     use ::nix::sys::time::TimeValLike as _;
+     u64::try_from(time.num_microseconds()).unwrap_or(0)
