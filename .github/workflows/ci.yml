@@ -45,7 +45,7 @@ jobs:
       # Each test is a program of 1 GB with the emulator in it: linked two at
       # a time, or the machine runs out of memory.
       - run: cargo test --workspace --locked --lib --no-run
-      - run: cargo test --workspace --locked --jobs 2
+      - run: cargo test --workspace --locked --jobs 2 --no-fail-fast
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
@@ -83,7 +83,7 @@ jobs:
       # Each test is a program of 1 GB with the emulator in it: linked two at
       # a time, or the machine runs out of memory.
       - run: cargo test --workspace --locked --lib --no-run
-      - run: cargo test --workspace --locked --jobs 2
+      - run: cargo test --workspace --locked --jobs 2 --no-fail-fast
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
