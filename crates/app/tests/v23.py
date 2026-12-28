@@ -31,6 +31,8 @@ def fn(name, code, *actions, handler="app.handler", **k):
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w") as z:
         z.writestr("app.py", code)
+    # Long enough to import boto3 on a busy machine: AWS's own default is 3 s.
+    k.setdefault("Timeout", 30)
     c("lambda").create_function(FunctionName=name, Runtime="python3.12", Handler=handler,
                                 Role=role(name + "-role", *actions), Code={"ZipFile": b.getvalue()}, **k)
     c("lambda").get_waiter("function_active_v2").wait(FunctionName=name, WaiterConfig={"Delay": 1})
@@ -169,7 +171,7 @@ def s3_not_allowed():
 def queue_function_denied():
     q = queue("q20", VisibilityTimeout="3")
     table("table20")
-    fn("f20", writes("table20"), "sqs:*")
+    fn("f20", writes("table20"), "sqs:*", Timeout=3)
     c("lambda").create_event_source_mapping(EventSourceArn=ARN % ("sqs", "q20"), FunctionName="f20")
     c("sqs").send_message(QueueUrl=q, MessageBody="{}")
     items("table20")
@@ -225,7 +227,7 @@ def swallowed():
     q = queue("q14", VisibilityTimeout="3")
     table("table14")
     fn("f14", 'import json\ndef handler(e, c):\n try: json.loads(e["Records"][0]["body"])["id"]\n'
-              ' except Exception as x: print("error", x)', "dynamodb:*", "sqs:*")
+              ' except Exception as x: print("error", x)', "dynamodb:*", "sqs:*", Timeout=3)
     c("lambda").create_event_source_mapping(EventSourceArn=ARN % ("sqs", "q14"), FunctionName="f14")
     c("sqs").send_message(QueueUrl=q, MessageBody="not json")
     items("table14")
