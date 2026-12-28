@@ -669,15 +669,29 @@ impl Ui {
     /// its command again: the loop after a fix. What later commands did goes
     /// too, and only then is it asked about.
     pub fn rewind(&self, id: u64, again: bool) {
+        self.rewind_to(id, again.then_some(id));
+    }
+
+    /// Put the account back as it was before the run `from`, which left what
+    /// the run `run` met, and run that one's command again.
+    pub fn rewind_past(&self, from: u64, run: u64) {
+        self.rewind_to(from, Some(run));
+    }
+
+    fn rewind_to(&self, id: u64, again: Option<u64>) {
         let ui = *self;
-        let (command, later) = self.snap.with_untracked(|s| {
-            let command = s
+        let (command, next, later) = self.snap.with_untracked(|s| {
+            let command = |id| {
+                let run = s.runs.iter().find(|r| r.id == id);
+                run.map(|r| r.command.trim().to_string())
+            };
+            // (What the one to run again did is no loss.)
+            let later = s
                 .runs
                 .iter()
-                .find(|r| r.id == id)
-                .map(|r| r.command.trim().to_string());
-            let later = s.runs.iter().filter(|r| r.id > id && !r.undone).count();
-            (command, later)
+                .filter(|r| r.id > id && !r.undone && again != Some(r.id))
+                .count();
+            (command(id), again.and_then(command), later)
         });
         let Some(command) = command else { return };
         let ask = (later > 0).then(|| {
@@ -698,7 +712,7 @@ impl Ui {
                 .cancel("cancel", t("Cancel", "取消"))
                 .destructive(
                     "rewind",
-                    if again {
+                    if next.is_some() {
                         t("Rewind and Run", "回到之前并运行")
                     } else {
                         t("Rewind", "回到之前")
@@ -715,8 +729,8 @@ impl Ui {
             }
             ui.hold(ts("Rewinding…", "正在回到之前…"));
             let rewound = engine().rewind(id).await;
-            if again && rewound.is_ok() {
-                ui.type_command(&command);
+            if let Some(next) = next.filter(|_| rewound.is_ok()) {
+                ui.type_command(&next);
             }
             match rewound {
                 Ok(r) => ui.say(replayed(t("Rewound", "已回到之前"), &r)),

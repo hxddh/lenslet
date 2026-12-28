@@ -13,6 +13,7 @@ use lenslet_core::{access::Access, problem::Denial};
 use crate::{
     delivery::{self, Undelivered, Withheld},
     fixes::Fix,
+    left::Left,
     quiet::Quiet,
     session::{Call, Group, ResourceId, Run},
 };
@@ -31,6 +32,21 @@ pub struct Diagnosis {
     /// Nothing says this is why: it is only the last call that failed, or
     /// what is known of the last read.
     pub unsure: bool,
+    /// What an earlier run left in the account that this one met: the reason
+    /// itself where `cause` has none, else said beside it.
+    pub left: Option<Left>,
+}
+
+impl Diagnosis {
+    /// What an earlier run left, where that is the reason.
+    pub fn left_over(&self) -> Option<&Left> {
+        self.left.as_ref().filter(|left| !left.beside())
+    }
+
+    /// Whether it is what is known of the last read, and no call failed.
+    pub fn quiet(&self) -> bool {
+        matches!(self.cause, Cause::Quiet(_)) || self.left.as_ref().is_some_and(Left::quiet)
+    }
 }
 
 /// What the failure at the bottom of a chain says.
@@ -155,7 +171,7 @@ pub fn explain(
         .filter(|c| id.is_none() || c.run == id)
         .collect();
     let why = |scope: &[&Arc<Call>], end: End| {
-        let (chain, cause_of) = reason(scope, calls, end)?;
+        let (chain, cause_of) = reason(scope, calls, runs, end)?;
         finish(scope, chain, cause_of, calls, runs, resources)
     };
     let Some(run) = run else {
@@ -405,6 +421,7 @@ enum Told {
     /// Nothing says it is: it is only the last call that failed.
     Unsure,
     Quiet(Quiet),
+    Left(Left),
 }
 
 /// The chain of calls that explains `scope`. A call that failed is not yet a
@@ -414,11 +431,12 @@ enum Told {
 /// of the command's could see it, then what AWS kept from arriving. Else the
 /// last call the command made, if that failed, and only as that; else what
 /// its functions printed of an error; else why the last thing it read was not
-/// there. `None` when there is nothing to say. Of every call (no command),
+/// there, or whose what it read was. `None` when there is nothing to say. Of every call (no command),
 /// the first failure.
 fn reason(
     scope: &[&Arc<Call>],
     calls: &[Arc<Call>],
+    runs: &[Run],
     end: End,
 ) -> Option<(Vec<usize>, Option<Told>)> {
     let tree = Tree::of(scope, !matches!(end, End::Unknown));
@@ -454,8 +472,11 @@ fn reason(
     if let Some(call) = grumbling(scope) {
         return Some((above(call, scope), None));
     }
-    let (seq, quiet) = crate::quiet::found(scope, calls)?;
-    Some((vec![seq], Some(Told::Quiet(quiet))))
+    if let Some((seq, quiet)) = crate::quiet::found(scope, calls, runs) {
+        return Some((vec![seq], Some(Told::Quiet(quiet))));
+    }
+    let (seq, left) = crate::left::found(scope, calls, runs)?;
+    Some((vec![seq], Some(Told::Left(left))))
 }
 
 fn finish(
@@ -476,15 +497,30 @@ fn finish(
     }
     let root = *chain.last()?;
     let call = scope.iter().find(|c| c.seq == root)?;
+    let unsure = told.is_some();
+    let (cause, left) = match told {
+        Some(Told::Quiet(quiet)) => (Cause::Quiet(quiet), None),
+        Some(Told::Left(left)) => (Cause::Other, Some(left)),
+        _ => match crate::left::met(call, calls, runs) {
+            Some(left) => (Cause::Other, Some(left)),
+            None => {
+                let cause = cause(call, calls, runs, resources);
+                let steps: Vec<_> = chain
+                    .iter()
+                    .filter_map(|seq| scope.iter().copied().find(|c| c.seq == *seq))
+                    .collect();
+                let left = crate::left::stale(&steps, &cause, calls, runs);
+                (cause, left)
+            }
+        },
+    };
     Some(Diagnosis {
         region: call.region.clone(),
         chain,
         root,
-        unsure: told.is_some(),
-        cause: match told {
-            Some(Told::Quiet(quiet)) => Cause::Quiet(quiet),
-            _ => cause(call, calls, runs, resources),
-        },
+        unsure,
+        cause,
+        left,
     })
 }
 
@@ -955,7 +991,7 @@ pub fn name_of(call: &Call) -> Option<String> {
 }
 
 /// The bucket and key of the object a call named.
-fn object_of(call: &Call) -> Option<(String, String)> {
+pub(crate) fn object_of(call: &Call) -> Option<(String, String)> {
     let (bucket, key) = call
         .target
         .as_deref()

@@ -1,17 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <linearGradient id="tile" x1=".2" y1="0" x2=".8" y2="1">
-      <stop offset="0" stop-color="#6F6BF5"/><stop offset="1" stop-color="#332FA6"/>
-    </linearGradient>
-    <linearGradient id="glass" x1="0" y1="0" x2="1" y2=".25">
-      <stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#CFCDFF"/>
-    </linearGradient>
-    <linearGradient id="light" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".1"/><stop offset="1" stop-color="#FFFFFF" stop-opacity=".55"/>
-    </linearGradient>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#ECECF3"/></linearGradient>
   </defs>
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
-  <path d="M416 236L708 512L416 788Z" fill="url(#light)"/>
-  <path d="M416 236A382 382 0 0 1 416 788A382 382 0 0 1 416 236Z" fill="url(#glass)" stroke="url(#glass)" stroke-width="22" stroke-linejoin="round"/>
-  <circle cx="708" cy="512" r="52" fill="#7DF0FF"/>
+  <path d="M672.1 100.0C744.6 100.0 780.9 100.0 819.9 112.3C862.6 127.9 896.1 161.4 911.7 204.1C924.0 243.1 924.0 279.4 924.0 351.9L924.0 672.1C924.0 744.6 924.0 780.9 911.7 819.9C896.1 862.6 862.6 896.1 819.9 911.7C780.9 924.0 744.6 924.0 672.1 924.0L351.9 924.0C279.4 924.0 243.1 924.0 204.1 911.7C161.4 896.1 127.9 862.6 112.3 819.9C100.0 780.9 100.0 744.6 100.0 672.1L100.0 351.9C100.0 279.4 100.0 243.1 112.3 204.1C127.9 161.4 161.4 127.9 204.1 112.3C243.1 100.0 279.4 100.0 351.9 100.0Z" fill="url(#tile)" stroke="#17171C" stroke-opacity=".1" stroke-width="4"/>
+  <circle cx="416" cy="416" r="196" fill="#4F4BD8"/>
+  <circle cx="608" cy="608" r="196" fill="#C3C1F6"/>
+  <path d="M512 370.6A196 196 0 0 1 512 653.4A196 196 0 0 1 512 370.6Z" transform="rotate(45 512 512)" fill="#17171C"/>
 </svg>

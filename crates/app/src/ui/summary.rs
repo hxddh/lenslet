@@ -81,8 +81,13 @@ impl Reason {
             tests: Vec::new(),
             place: None,
             thrown: call(diagnosis.root)
-                .filter(|_| matches!(diagnosis.cause, Cause::Other))
-                .and_then(|c| crate::functions::thrown(c)),
+                .filter(|_| matches!(diagnosis.cause, Cause::Other) && !diagnosis.quiet())
+                .and_then(|c| crate::functions::thrown(c))
+                .map(|thrown| Thrown {
+                    // (The file at hand may not be the code that ran.)
+                    place: thrown.place.filter(|_| diagnosis.left.is_none()),
+                    ..thrown
+                }),
             chain: diagnosis
                 .chain
                 .iter()
@@ -105,7 +110,7 @@ impl Reason {
         let steps = |r: &Reason| r.chain.iter().map(|s| s.what.clone()).collect::<Vec<_>>();
         let (a, b) = (&self.diagnosis, &other.diagnosis);
         self.message == other.message
-            && (a.unsure, &a.region) == (b.unsure, &b.region)
+            && (a.unsure, &a.region, &a.left) == (b.unsure, &b.region, &b.left)
             && match (&a.cause, &b.cause) {
                 // (What it is like, and where it went, changes as calls go by.)
                 (Cause::Missing(a), Cause::Missing(b)) => {
@@ -466,6 +471,9 @@ fn known_by(why: &Diagnosis, calls: &[Arc<Call>]) -> String {
     }
     if let Cause::Quiet(quiet) = &why.cause {
         said.push_str(&quiet.title(false).replace(char::is_numeric, "#"));
+    }
+    if let Some(left) = why.left_over() {
+        said.push_str(&left.title(false).replace(char::is_numeric, "#"));
     }
     said
 }

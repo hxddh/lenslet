@@ -479,7 +479,41 @@ fn call_detail_json(c: &Call, function_logs: Option<Vec<String>>) -> Value {
     v
 }
 
+/// What an earlier run left, for a person at the command line.
+fn left_json(left: &crate::left::Left) -> Value {
+    use chrono::{Local, TimeZone};
+    let at = Local
+        .timestamp_millis_opt(left.at_ms as i64)
+        .single()
+        .map(|at| at.format("%m-%d %H:%M").to_string())
+        .unwrap_or_default();
+    json!({
+        "summary": left.title(false),
+        "reason": left.reason(false, &at),
+        "seq": left.seq,
+        "atMs": left.at_ms,
+        "run": left.run,
+        "command": left.command,
+    })
+}
+
 fn cause_json(diag: &Diagnosis) -> Value {
+    let mut said = cause_of_json(diag);
+    if let Some(left) = &diag.left {
+        let of = left_json(left);
+        if !left.beside() {
+            said = json!({
+                "kind": if diag.quiet() { "left_over_read" } else { "left_over" },
+                "summary": of["summary"],
+                "reason": of["reason"],
+            });
+        }
+        said["left"] = of;
+    }
+    said
+}
+
+fn cause_of_json(diag: &Diagnosis) -> Value {
     match &diag.cause {
         Cause::NotAllowed { role, accesses } => {
             let actions: Vec<&str> = accesses.iter().map(|a| a.action.as_str()).collect();
@@ -1007,7 +1041,7 @@ fn print_diagnosis(v: &Value) {
     }
     println!(
         "{}: {}",
-        if v["cause"]["kind"] == "nothing_there" {
+        if v["cause"]["kind"] == "nothing_there" || v["cause"]["kind"] == "left_over_read" {
             "Possible cause"
         } else if v["certain"].as_bool() == Some(false) {
             "Last call that failed (nothing says it is the cause)"
@@ -1018,6 +1052,15 @@ fn print_diagnosis(v: &Value) {
     );
     if let Some(reason) = v["cause"]["reason"].as_str() {
         println!("  {reason}");
+    }
+    // Said beside the cause: the code or the permissions of then.
+    let left = &v["cause"]["left"];
+    if let (true, Some(summary), Some(reason)) = (
+        v["cause"]["summary"] != left["summary"],
+        left["summary"].as_str(),
+        left["reason"].as_str(),
+    ) {
+        println!("  {summary}: {reason}");
     }
     if let Some(chain) = v["chain"].as_array() {
         println!("Chain:");

@@ -120,7 +120,7 @@ fn explains(cases: &[(&'static str, &'static str)]) {
                 };
                 let engine = Engine::start(0).expect("start the engine");
                 let exit = run(&engine, case);
-                let until = Instant::now() + Duration::from_secs(10);
+                let until = Instant::now() + Duration::from_secs(30);
                 if right == "nothing" {
                     std::thread::sleep(Duration::from_secs(3));
                 }

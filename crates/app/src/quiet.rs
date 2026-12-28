@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::{
     delivery,
     diagnosis::name_of,
-    session::{Call, ResourceId},
+    session::{Call, ResourceId, Run},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,94 +104,108 @@ fn pick(zh: bool, en: &str, said: &str) -> String {
 
 /// What the last thing `scope` read says of why it found nothing, else that a
 /// trigger it relied on is off: the call that shows it, and what it is.
-pub fn found(scope: &[&Arc<Call>], calls: &[Arc<Call>]) -> Option<(usize, Quiet)> {
+pub fn found(scope: &[&Arc<Call>], calls: &[Arc<Call>], runs: &[Run]) -> Option<(usize, Quiet)> {
     // (Tests clean up after themselves.)
     let last = scope
         .iter()
         .rfind(|c| !c.internal && c.undelivered.is_none() && !c.operation.starts_with("Delete"));
     last.filter(|c| !c.failed())
-        .and_then(|c| Some((c.seq, read(c, calls)?)))
+        .and_then(|c| Some((c.seq, read(c, calls, runs)?)))
         .or_else(|| off(scope, calls))
 }
 
-fn json(text: &str) -> Value {
+pub(crate) fn json(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_default()
 }
 
-fn read(call: &Call, calls: &[Arc<Call>]) -> Option<Quiet> {
+fn read(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Quiet> {
     let request = json(&call.request.body);
     let what = name_of(call)?;
     match (call.service.as_str(), call.operation.as_str()) {
-        ("dynamodb", "GetItem") => no_item(call, &what, &request, calls),
+        ("dynamodb", "GetItem") => no_item(call, &what, &request, calls, runs),
         ("dynamodb", "Scan" | "Query") => {
             (call.more && request["Limit"].is_null()).then_some(Quiet::OnePage { what })
         }
         ("s3", "ListObjectsV2" | "ListObjects") => {
             (call.more && !call.path.contains("max-keys=")).then_some(Quiet::OnePage { what })
         }
-        ("sqs", "ReceiveMessage") if !received(call) => no_message(call, what, calls),
+        ("sqs", "ReceiveMessage") if !received(call) => no_message(call, what, calls, runs),
         _ => None,
     }
 }
 
-/// The calls before `call` that went to the same thing, the latest first.
+/// The calls before `call` that went to the same thing and were not undone
+/// before it, the latest first.
 fn before<'a>(
     call: &'a Call,
     calls: &'a [Arc<Call>],
+    runs: &'a [Run],
 ) -> impl Iterator<Item = &'a Arc<Call>> + use<'a> {
     let id = name_of(call).map(|name| ResourceId::of_call(call, &name));
     calls.iter().rev().filter(move |c| {
         c.seq < call.seq
-            && c.generation == call.generation
+            && (c.generation == call.generation
+                || runs.iter().any(|r| Some(r.id) == c.run && !r.undone))
             && !c.failed()
             && c.undelivered.is_none()
             && id.as_ref().is_some_and(|id| c.touches(id))
     })
 }
 
-fn no_item(call: &Call, table: &str, request: &Value, calls: &[Arc<Call>]) -> Option<Quiet> {
+/// An item's key as a call's target says it: `id="o-1"`.
+pub(crate) fn key_of(item: &Value, names: &[String]) -> Option<String> {
+    let parts: Option<Vec<String>> = names
+        .iter()
+        .map(|name| {
+            let value = item.get(name.as_str())?.as_object()?;
+            let (kind, value) = value.iter().next()?;
+            Some(match (kind.as_str(), value.as_str()) {
+                ("S", Some(s)) => format!("{name}={s:?}"),
+                (_, Some(s)) => format!("{name}={s}"),
+                _ => return None,
+            })
+        })
+        .collect();
+    parts.map(|p| p.join(", "))
+}
+
+/// The items of `table` a call wrote or deleted: the key of each, and whether
+/// it is there since.
+pub(crate) fn changes(c: &Call, table: &str, names: &[String]) -> Vec<(String, bool)> {
+    let body = json(&c.request.body);
+    let one = match c.operation.as_str() {
+        "PutItem" => key_of(&body["Item"], names).map(|k| (k, true)),
+        "UpdateItem" => key_of(&body["Key"], names).map(|k| (k, true)),
+        "DeleteItem" => key_of(&body["Key"], names).map(|k| (k, false)),
+        _ => None,
+    };
+    let batch = body["RequestItems"][table].as_array();
+    one.into_iter()
+        .chain(batch.into_iter().flatten().filter_map(|r| {
+            key_of(&r["PutRequest"]["Item"], names)
+                .map(|k| (k, true))
+                .or_else(|| key_of(&r["DeleteRequest"]["Key"], names).map(|k| (k, false)))
+        }))
+        .collect()
+}
+
+fn no_item(
+    call: &Call,
+    table: &str,
+    request: &Value,
+    calls: &[Arc<Call>],
+    runs: &[Run],
+) -> Option<Quiet> {
     let answer = json(&call.response.body);
     if !answer.is_object() || !answer["Item"].is_null() {
         return None;
     }
-    let key = request["Key"].as_object()?;
-    let names: Vec<&String> = key.keys().collect();
-    // `id="o-1"`, as a call's target says it.
-    let say = |item: &Value| {
-        let parts: Option<Vec<String>> = names
-            .iter()
-            .map(|name| {
-                let value = item.get(name.as_str())?.as_object()?;
-                let (kind, value) = value.iter().next()?;
-                Some(match (kind.as_str(), value.as_str()) {
-                    ("S", Some(s)) => format!("{name}={s:?}"),
-                    (_, Some(s)) => format!("{name}={s}"),
-                    _ => return None,
-                })
-            })
-            .collect();
-        parts.map(|p| p.join(", "))
-    };
-    let wanted = say(&request["Key"])?;
+    let names: Vec<String> = request["Key"].as_object()?.keys().cloned().collect();
+    let wanted = key_of(&request["Key"], &names)?;
     let mut gone: Vec<String> = Vec::new();
     let mut written: Vec<String> = Vec::new();
-    for c in before(call, calls).take(500) {
-        let body = json(&c.request.body);
-        let one = |entry: &Value| match c.operation.as_str() {
-            "PutItem" => say(&entry["Item"]).map(|k| (k, true)),
-            "UpdateItem" => say(&entry["Key"]).map(|k| (k, true)),
-            "DeleteItem" => say(&entry["Key"]).map(|k| (k, false)),
-            _ => None,
-        };
-        let batch = body["RequestItems"][table].as_array();
-        let changes = one(&body)
-            .into_iter()
-            .chain(batch.into_iter().flatten().filter_map(|r| {
-                say(&r["PutRequest"]["Item"])
-                    .map(|k| (k, true))
-                    .or_else(|| say(&r["DeleteRequest"]["Key"]).map(|k| (k, false)))
-            }));
-        for (key, put) in changes {
+    for c in before(call, calls, runs).take(500) {
+        for (key, put) in changes(c, table, &names) {
             // (The latest first: what was deleted since is not there.)
             if gone.contains(&key) || written.contains(&key) {
                 continue;
@@ -217,8 +231,8 @@ fn received(call: &Call) -> bool {
     call.response.body.contains("ReceiptHandle")
 }
 
-fn no_message(call: &Call, queue: String, calls: &[Arc<Call>]) -> Option<Quiet> {
-    let earlier: Vec<_> = before(call, calls).take(500).collect();
+fn no_message(call: &Call, queue: String, calls: &[Arc<Call>], runs: &[Run]) -> Option<Quiet> {
+    let earlier: Vec<_> = before(call, calls, runs).take(500).collect();
     let at = earlier
         .iter()
         .position(|c| c.operation.starts_with("SendMessage"))?;

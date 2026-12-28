@@ -64,6 +64,10 @@ inside AWS:
   the statement a resource's policy needs). Rewind and Run Again puts the
   account back as it was before the run, in seconds, and runs the command
   again; the run says what changed since it last ran.
+- **What the last try left.** The code is right now, and still fails: the
+  table is there already, the message is an old one, the function still runs
+  the code from before. Lenslet says which command left it and when, and one
+  click goes back to before that command and runs yours again.
 - **Keep the account.** Lenslet offers the account you had when it starts
   again. Save the account to a file and open it again later,
   or on a teammate's machine: Lenslet builds it again from the calls that
@@ -177,6 +181,8 @@ credentials work.
 Download the build for your system from the
 [latest release](https://github.com/hxddh/lenslet/releases/latest): a DMG
 for macOS (Apple silicon), a tar.gz for Linux (GTK 4.14 or newer).
+The macOS app is not notarized by Apple: the first time, macOS refuses to open
+it. Go to System Settings → Privacy & Security and choose Open Anyway.
 On macOS, **Lenslet → Install the “lenslet” Command** puts `lenslet` on your PATH
 (or run `sh /Applications/Lenslet.app/Contents/Resources/install-cli.sh`).
 

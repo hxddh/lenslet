@@ -899,7 +899,7 @@ fn reason_card(
         let seq = step.seq;
         // (What a function printed is not said to be the failure.)
         let failed =
-            i == last && !matches!(diagnosis.cause, Cause::Printed { .. } | Cause::Quiet(_));
+            i == last && !diagnosis.quiet() && !matches!(diagnosis.cause, Cause::Printed { .. });
         let color = move || if failed { red() } else { ink2() };
         if i > 0 {
             steps = steps.child(icon_in(Icon::Next, 14.0, ink3));
@@ -920,13 +920,25 @@ fn reason_card(
     }
     let mut title = said(&diagnosis.cause, chain.last());
     let mut told = told(&diagnosis.cause, &message);
-    let guessed = diagnosis.unsure && !matches!(diagnosis.cause, Cause::Quiet(_));
+    if let Some(left) = &diagnosis.left {
+        let reason = left.reason(zh(), &super::time_label(left.at_ms));
+        if left.beside() {
+            // The failure's own words first, then why they may be old news.
+            let beside = left.title(zh());
+            let beside = format!("{beside}{}{reason}", t(". ", "："));
+            told = format!("{told}\n{beside}").trim().to_string();
+        } else {
+            title = left.title(zh());
+            told = reason;
+        }
+    }
+    let guessed = diagnosis.unsure && !diagnosis.quiet();
     if guessed && !tests.is_empty() {
         // Likely this test's: its error does not say.
         title = format!("{}{title}", t("Possible cause: ", "可能的原因："));
     } else if guessed {
         // Only the last call that failed: what is said of it is no verdict.
-        let known = !matches!(diagnosis.cause, Cause::Other);
+        let known = diagnosis.left_over().is_some() || !matches!(diagnosis.cause, Cause::Other);
         let what = chain.last().map(|s| s.what.clone()).unwrap_or_default();
         let of_it = std::mem::replace(
             &mut title,
@@ -995,8 +1007,37 @@ fn reason_card(
     card.into_element()
 }
 
-/// What the failure asks for: the one thing to do first, then the others.
+/// What the failure asks for, and what goes back to before what an earlier
+/// run left.
 fn acts(ui: Ui, diagnosis: &crate::diagnosis::Diagnosis, rerun: bool) -> Option<AnyElement> {
+    let first = asked(ui, diagnosis, rerun);
+    let Some(left) = &diagnosis.left else {
+        return first;
+    };
+    let from = left
+        .run
+        .filter(|&from| rerun && left.again && ui.snap.with_untracked(|s| s.can_rewind(from)));
+    let label = move || ts("Rewind Past It and Run Again", "回到它之前并重新运行");
+    let seq = left.seq;
+    let act = match (from.zip(ui.run()), first.is_some()) {
+        (Some((from, run)), false) => {
+            main_button(label(), move || ui.rewind_past(from, run)).into_element()
+        }
+        (Some((from, run)), true) => {
+            push_button(label(), move || ui.rewind_past(from, run)).into_element()
+        }
+        (None, _) => push_button(
+            ts("Show Where It Came From", "查看它的来源"),
+            move || ui.show_call(seq),
+        )
+        .into_element(),
+    };
+    let row = view().flex_row().flex_wrap().gap(px(8.0));
+    Some(row.children(first).child(act).into_element())
+}
+
+/// What the cause itself asks for: the one thing to do first, then the others.
+fn asked(ui: Ui, diagnosis: &crate::diagnosis::Diagnosis, rerun: bool) -> Option<AnyElement> {
     let row = || view().flex_row().flex_wrap().gap(px(8.0));
     let run = ui.run();
     let region = diagnosis.region.clone();

@@ -14,6 +14,7 @@ pub mod fixes;
 pub mod functions;
 pub mod gaps;
 pub mod inspect;
+pub mod left;
 pub mod observe;
 pub mod printed;
 pub mod project;
