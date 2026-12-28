@@ -81,13 +81,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Each architecture on its own runner, at the same time; then one
-  # universal app from both.
-  macos-build:
+  # Apple silicon only.
+  macos:
     needs: resolve
-    strategy:
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
     timeout-minutes: 240
     steps:
@@ -101,39 +97,13 @@ jobs:
           git -C third_party/aws-emulator apply ../../patches/aws-emulator-macos.patch
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p lenslet
-      - uses: actions/upload-artifact@v7
-        with:
-          name: macos-bin-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/lenslet
-          if-no-files-found: error
-          retention-days: 3
-
-  macos:
-    needs: [resolve, macos-build]
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.resolve.outputs.sha }}
-      - uses: actions/download-artifact@v8
-        with:
-          name: macos-bin-aarch64-apple-darwin
-          path: target/aarch64-apple-darwin/release
-      - uses: actions/download-artifact@v8
-        with:
-          name: macos-bin-x86_64-apple-darwin
-          path: target/x86_64-apple-darwin/release
+      - run: cargo build --release --locked --target aarch64-apple-darwin -p lenslet
       - name: Package
         env:
           TAG: ${{ needs.resolve.outputs.tag }}
-        run: |
-          chmod +x target/*-apple-darwin/release/lenslet
-          bash scripts/package-macos.sh "${TAG#lenslet-v}" dist
+        run: bash scripts/package-macos.sh "${TAG#lenslet-v}" dist
       - uses: actions/upload-artifact@v7
         with:
           name: macos
