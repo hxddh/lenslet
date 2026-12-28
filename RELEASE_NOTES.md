@@ -1,3 +1,36 @@
+# Lenslet 28.0.0
+
+You put the code right, run it again, and it still fails: of what the last try
+left in the account. Lenslet now says so, and takes you past it.
+
+## What the last try left
+- **Which command left it, and when**: a table, role, secret, queue,
+  parameter or trigger that is there already; a bucket that is not empty; an
+  item a condition fails on; an old message, item or object among those just
+  read; an old rule that delivers everything twice.
+- **A function that still runs the code it was given before**, or a role with
+  its old permissions: said beside the reason, when this run did not update
+  them.
+- **One click goes back to before that command and runs yours again.** When
+  other commands ran since, it asks first: what they changed goes too.
+- What another command set up and went well is not taken for a leftover to
+  undo.
+- `lenslet diagnosis` says the same.
+
+## A new mark
+- Your code and AWS, two circles, and the lens where they meet: the app icon
+  and the window.
+
+## Underneath
+- **AWS Emulator v1.0.1414** (it was v1.0.1399).
+- After a rewind, a read that found nothing could say that nothing had been
+  written there, when an earlier command had. It no longer does.
+
+## Downloads
+- macOS is for Apple silicon only from this version on; Linux is for x86_64
+  and aarch64. The macOS app is not notarized by Apple: the first time, go to
+  System Settings → Privacy & Security and choose Open Anyway.
+
 # Lenslet 27.0.0
 
 What Lenslet says is of the code as it is now. While you edit and run, an old
