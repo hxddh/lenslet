@@ -293,26 +293,20 @@ pub fn icon(name: Icon, size: f32) -> impl IntoElement {
     icon_in(name, size, ink2)
 }
 
-/// Lenslet's mark, as the app icon draws it without its tile: a small lens
-/// seen from its edge, and the point its light comes to.
+/// Lenslet's mark, as the app icon draws it without its tile: your code and
+/// AWS, and the lens where they meet.
 pub fn mark(size: f32) -> impl IntoElement {
     svg(move || {
-        let (from, to, light, focus) = if dark() {
-            ("#C9C7FF", "#7A76F5", "#A3A0FF", "#6FE6FA")
+        let (code, aws, lens) = if dark() {
+            ("#8F8CFF", "#45428F", "#FFFFFF")
         } else {
-            ("#7D79FA", "#3F3BC4", "#4F4BD8", "#12AECB")
+            ("#4F4BD8", "#C3C1F6", "#17171C")
         };
         data_uri(&format!(
-            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='226 206 612 612'>\
-             <defs><linearGradient id='g' x1='0' y1='0' x2='.8' y2='1'>\
-             <stop offset='0' stop-color='{from}'/><stop offset='1' stop-color='{to}'/></linearGradient>\
-             <linearGradient id='l' x1='0' y1='0' x2='1' y2='0'>\
-             <stop offset='0' stop-color='{light}' stop-opacity='.08'/>\
-             <stop offset='1' stop-color='{light}' stop-opacity='.5'/></linearGradient></defs>\
-             <path d='M416 236L708 512L416 788Z' fill='url(#l)'/>\
-             <path d='M416 236A382 382 0 0 1 416 788A382 382 0 0 1 416 236Z' fill='url(#g)' \
-             stroke='url(#g)' stroke-width='22' stroke-linejoin='round'/>\
-             <circle cx='708' cy='512' r='58' fill='{focus}'/></svg>"
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='220 220 584 584'>\
+             <circle cx='416' cy='416' r='196' fill='{code}'/>\
+             <circle cx='608' cy='608' r='196' fill='{aws}'/>\
+             <path d='M512 370.6A196 196 0 0 1 512 653.4A196 196 0 0 1 512 370.6Z' transform='rotate(45 512 512)' fill='{lens}'/></svg>"
         ))
     })
     .w(px(size))

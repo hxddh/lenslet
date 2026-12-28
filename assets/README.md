@@ -2,9 +2,8 @@
 
 ## The app icon
 
-A lenslet is a small lens. The mark is one seen from its edge, where it is
-also a lowercase l: the light of everything your code did goes in, and comes
-out at one point, the call that explains the rest.
+Two circles, your code and AWS. What they share has the shape of a lens: that
+is where Lenslet is, and what it shows.
 
 - `app-icon.svg`: the source, on its tile (1024 × 1024, the tile 824 × 824
   with the margin macOS icons keep).
@@ -14,4 +13,4 @@ out at one point, the call that explains the rest.
   which `scripts/package-linux.sh` installs.
 
 In the window (`crates/app/src/ui/style.rs`, `mark`) it is drawn without its
-tile, in the app's own indigo and teal.
+tile, in the app's own indigo.

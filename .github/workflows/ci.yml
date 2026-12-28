@@ -45,11 +45,11 @@ jobs:
       # Each test is a program of 1 GB with the emulator in it: linked two at
       # a time, or the machine runs out of memory.
       - run: cargo test --workspace --locked --lib --no-run
-      - run: cargo test --workspace --locked --jobs 2
+      - run: cargo test --workspace --locked --jobs 2 --no-fail-fast
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 -- --ignored --nocapture
       - run: cargo build --release --locked -p lenslet
       - name: The window starts and serves AWS
         run: |
@@ -57,11 +57,11 @@ jobs:
           for i in $(seq 1 60); do curl -fsS http://127.0.0.1:4510/ && exit 0; sleep 1; done; exit 1
       - run: bash scripts/package-linux.sh 0.0.0-ci dist
 
+  # The tests and the app side by side: they share no build, and one after the
+  # other they take almost four hours.
   macos:
     runs-on: macos-latest
     timeout-minutes: 240
-    # One target for everything: the tests, the end-to-end tests and the
-    # app build share their dependencies' build instead of making two.
     env:
       CARGO_BUILD_TARGET: aarch64-apple-darwin
     steps:
@@ -83,11 +83,28 @@ jobs:
       # Each test is a program of 1 GB with the emulator in it: linked two at
       # a time, or the machine runs out of memory.
       - run: cargo test --workspace --locked --lib --no-run
-      - run: cargo test --workspace --locked --jobs 2
+      - run: cargo test --workspace --locked --jobs 2 --no-fail-fast
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 -- --ignored --nocapture
-      # CI builds the native (Apple silicon) app only; the release adds x86_64.
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 -- --ignored --nocapture
+
+  macos-app:
+    runs-on: macos-latest
+    timeout-minutes: 240
+    env:
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Patch AWS Emulator (see patches/)
+        run: |
+          git -C third_party/aws-emulator apply ../../patches/aws-emulator-observer.patch
+          git -C third_party/aws-emulator apply ../../patches/aws-emulator-macos.patch
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p lenslet
       - run: bash scripts/package-macos.sh 0.0.0-ci dist
