@@ -176,7 +176,7 @@ credentials work.
 
 Download the build for your system from the
 [latest release](https://github.com/hxddh/lenslet/releases/latest): a DMG
-for macOS, a tar.gz for Linux (GTK 4.14 or newer).
+for macOS (Apple silicon), a tar.gz for Linux (GTK 4.14 or newer).
 On macOS, **Lenslet → Install the “lenslet” Command** puts `lenslet` on your PATH
 (or run `sh /Applications/Lenslet.app/Contents/Resources/install-cli.sh`).
 
