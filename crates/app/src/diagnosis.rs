@@ -16,6 +16,7 @@ use crate::{
     left::Left,
     quiet::Quiet,
     session::{Call, Group, ResourceId, Run},
+    waiting::{self, Waiting},
 };
 
 /// A failed run, explained.
@@ -35,6 +36,8 @@ pub struct Diagnosis {
     /// What an earlier run left in the account that this one met: the reason
     /// itself where `cause` has none, else said beside it.
     pub left: Option<Left>,
+    /// The command did not end: it asks for this over and over.
+    pub waiting: Option<Waiting>,
 }
 
 impl Diagnosis {
@@ -121,6 +124,11 @@ pub struct Missing {
     /// The call that made it in an account since replaced (a rewind, a new
     /// account).
     pub made_before: Option<usize>,
+    /// The table was made this many milliseconds before, and is not ready:
+    /// until it is, AWS says it is not there.
+    pub not_ready: Option<u64>,
+    /// The Region the call asked in, and the one it is in.
+    pub elsewhere: Option<(String, String)>,
     /// Resources of the same kind with names like it.
     pub like: Vec<ResourceId>,
 }
@@ -171,7 +179,7 @@ pub fn explain(
         .filter(|c| id.is_none() || c.run == id)
         .collect();
     let why = |scope: &[&Arc<Call>], end: End| {
-        let (chain, cause_of) = reason(scope, calls, runs, end)?;
+        let (chain, cause_of) = reason(scope, calls, runs, resources, end)?;
         finish(scope, chain, cause_of, calls, runs, resources)
     };
     let Some(run) = run else {
@@ -194,7 +202,9 @@ pub fn explain(
             .into_iter()
             .filter_map(|chain| finish(&scope, chain, None, calls, runs, resources));
         return Explained {
-            why: each.next(),
+            why: each
+                .next()
+                .or_else(|| stuck(&scope, calls, runs, resources)),
             others: each.collect(),
             ..Explained::default()
         };
@@ -249,6 +259,29 @@ pub fn explain(
         tests,
         ..Explained::default()
     }
+}
+
+/// What a command that does not end waits for, and why that does not come.
+fn stuck(
+    scope: &[&Arc<Call>],
+    calls: &[Arc<Call>],
+    runs: &[Run],
+    resources: &[Group],
+) -> Option<Diagnosis> {
+    let (last, waiting) = waiting::on(scope)?;
+    let (chain, told) = if last.failed() {
+        (Tree::of(scope, true).down(last), None)
+    } else if let Some(call) = withheld(scope).or_else(|| grumbling(scope)) {
+        (above(call, scope), None)
+    } else {
+        let quiet = crate::quiet::of(last, scope, calls, runs, resources)?;
+        (vec![last.seq], Some(Told::Quiet(quiet)))
+    };
+    let why = finish(scope, chain, told, calls, runs, resources)?;
+    Some(Diagnosis {
+        waiting: Some(waiting),
+        ..why
+    })
 }
 
 /// The chains of what went wrong so far in a command that has not failed: it
@@ -437,6 +470,7 @@ fn reason(
     scope: &[&Arc<Call>],
     calls: &[Arc<Call>],
     runs: &[Run],
+    resources: &[Group],
     end: End,
 ) -> Option<(Vec<usize>, Option<Told>)> {
     let tree = Tree::of(scope, !matches!(end, End::Unknown));
@@ -469,10 +503,17 @@ fn reason(
     if let Some(top) = last.filter(|c| tree.fails(c, 0) && !own) {
         return Some((tree.down(top), Some(Told::Unsure)));
     }
+    // It tried the same thing until it gave up, with an error of its own.
+    if let Some((last, _)) = waiting::on(scope)
+        && last.failed()
+        && !crate::printed::own_mistake(crate::printed::ending(said))
+    {
+        return Some((tree.down(last), Some(Told::Unsure)));
+    }
     if let Some(call) = grumbling(scope) {
         return Some((above(call, scope), None));
     }
-    if let Some((seq, quiet)) = crate::quiet::found(scope, calls, runs) {
+    if let Some((seq, quiet)) = crate::quiet::found(scope, calls, runs, resources) {
         return Some((vec![seq], Some(Told::Quiet(quiet))));
     }
     let (seq, left) = crate::left::found(scope, calls, runs)?;
@@ -521,6 +562,7 @@ fn finish(
         unsure,
         cause,
         left,
+        waiting: None,
     })
 }
 
@@ -1082,6 +1124,8 @@ fn missing(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) 
                 .filter(same)
                 .last()
                 .map(|c| c.seq),
+            not_ready: None,
+            elsewhere: None,
             like,
             name: key,
             bucket: Some(bucket),
@@ -1096,6 +1140,17 @@ fn missing(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) 
         .filter(|c| whole(c, "Create") && c.generation < call.generation && c.touches(&id))
         .last()
         .map(|c| c.seq);
+    // The last thing done to the table as a whole made it.
+    let not_ready = (call.service == "dynamodb")
+        .then(|| {
+            earlier()
+                .filter(|c| c.generation == call.generation && c.touches(&id))
+                .filter(|c| whole(c, "Create") || whole(c, "Delete"))
+                .last()
+        })
+        .flatten()
+        .filter(|c| whole(c, "Create"))
+        .map(|c| call.at_ms.saturating_sub(c.at_ms));
     // One of the same name in another Region is the likeliest of all: the
     // code looks in the wrong one.
     let mut like: Vec<ResourceId> = resources
@@ -1106,7 +1161,13 @@ fn missing(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) 
         .collect();
     like.sort_by_key(|r| (r.name != name, r.region != id.region));
     like.truncate(3);
+    let elsewhere = like
+        .first()
+        .filter(|r| r.name == name && r.region != id.region)
+        .and_then(|r| Some((id.region.clone()?, r.region.clone()?)));
     Missing {
+        not_ready,
+        elsewhere,
         name,
         bucket: None,
         deleted_by,

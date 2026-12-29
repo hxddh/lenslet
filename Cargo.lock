@@ -5836,7 +5836,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lenslet"
-version = "28.0.0"
+version = "29.0.0"
 dependencies = [
  "aws-emulator-engine",
  "aws-emulator-server",
@@ -5883,7 +5883,7 @@ dependencies = [
 
 [[package]]
 name = "lenslet-core"
-version = "28.0.0"
+version = "29.0.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -10286,6 +10286,7 @@ dependencies = [
  "service-com-amazonaws-dynamodbstreams-dynamodbstreams-20120810",
  "service-com-amazonaws-kinesis-kinesis-20131202",
  "service-com-amazonaws-kms-trentservice",
+ "service-com-amazonaws-organizations-awsorganizationsv20161128",
  "service-com-amazonaws-s3-amazons3",
  "service-com-amazonaws-sts-awssecuritytokenservicev20110615",
  "service-common",
@@ -10998,6 +10999,7 @@ dependencies = [
  "serde_json",
  "service-com-amazonaws-cloudhsmv2-baldrapiservice",
  "service-com-amazonaws-iam-awsidentitymanagementv20100508",
+ "service-com-amazonaws-organizations-awsorganizationsv20161128",
  "service-com-amazonaws-sts-awssecuritytokenservicev20110615",
  "service-common",
  "sha2 0.10.9",
@@ -11579,6 +11581,7 @@ dependencies = [
  "service-com-amazonaws-cloudfront-cloudfront2020-05-31",
  "service-com-amazonaws-cloudwatch-graniteserviceversion20100801",
  "service-com-amazonaws-kms-trentservice",
+ "service-com-amazonaws-organizations-awsorganizationsv20161128",
  "service-com-amazonaws-s3tables-s3tablebuckets",
  "service-com-amazonaws-sts-awssecuritytokenservicev20110615",
  "service-common",
@@ -12276,6 +12279,7 @@ dependencies = [
  "mime_guess",
  "mp4",
  "mqttbytes",
+ "murmur3",
  "num2words",
  "oxrdf",
  "oxttl",

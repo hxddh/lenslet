@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::{
     delivery,
     diagnosis::name_of,
-    session::{Call, ResourceId, Run},
+    session::{Call, Group, ResourceId, Run},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +34,11 @@ pub enum Quiet {
     OnePage { what: String },
     /// The trigger that would have passed on what was sent is disabled.
     Off { function: String, source: String },
+    /// Nothing was sent to the queue; the command published to a topic that
+    /// has no subscription.
+    Unheard { queue: String, topic: String },
+    /// Nothing was sent to the queue; the command sent to one named like it.
+    SentElsewhere { queue: String, to: String },
 }
 
 impl Quiet {
@@ -57,6 +62,10 @@ impl Quiet {
             Quiet::OnePage { what } => format!("Only one page of {what} was read"),
             Quiet::Off { function, .. } if zh => format!("{function} 的触发器已停用"),
             Quiet::Off { function, .. } => format!("The trigger of {function} is disabled"),
+            Quiet::Unheard { topic, .. } if zh => format!("主题 {topic} 没有任何订阅"),
+            Quiet::Unheard { topic, .. } => format!("The topic {topic} has no subscription"),
+            Quiet::SentElsewhere { queue, .. } if zh => format!("没有消息发到 {queue}"),
+            Quiet::SentElsewhere { queue, .. } => format!("Nothing was sent to {queue}"),
         }
     }
 
@@ -94,6 +103,14 @@ impl Quiet {
             ),
             Quiet::Off { source, .. } if zh => format!("发到 {source} 的内容没有交给它。"),
             Quiet::Off { source, .. } => format!("What was sent to {source} was not passed on."),
+            Quiet::Unheard { queue, .. } if zh => {
+                format!("发布到它的消息没有交给任何人，{queue} 收不到。")
+            }
+            Quiet::Unheard { queue, .. } => {
+                format!("What was published to it went nowhere: {queue} did not get it.")
+            }
+            Quiet::SentElsewhere { to, .. } if zh => format!("这个命令发到的是 {to}。"),
+            Quiet::SentElsewhere { to, .. } => format!("This command sent to {to}."),
         }
     }
 }
@@ -104,14 +121,82 @@ fn pick(zh: bool, en: &str, said: &str) -> String {
 
 /// What the last thing `scope` read says of why it found nothing, else that a
 /// trigger it relied on is off: the call that shows it, and what it is.
-pub fn found(scope: &[&Arc<Call>], calls: &[Arc<Call>], runs: &[Run]) -> Option<(usize, Quiet)> {
+pub fn found(
+    scope: &[&Arc<Call>],
+    calls: &[Arc<Call>],
+    runs: &[Run],
+    resources: &[Group],
+) -> Option<(usize, Quiet)> {
     // (Tests clean up after themselves.)
     let last = scope
         .iter()
         .rfind(|c| !c.internal && c.undelivered.is_none() && !c.operation.starts_with("Delete"));
     last.filter(|c| !c.failed())
-        .and_then(|c| Some((c.seq, read(c, calls, runs)?)))
+        .and_then(|c| Some((c.seq, of(c, scope, calls, runs, resources)?)))
         .or_else(|| off(scope, calls))
+}
+
+/// What is known of why `call`, of `scope`, found nothing.
+pub fn of(
+    call: &Call,
+    scope: &[&Arc<Call>],
+    calls: &[Arc<Call>],
+    runs: &[Run],
+    resources: &[Group],
+) -> Option<Quiet> {
+    read(call, calls, runs).or_else(|| never_sent(call, scope, calls, runs, resources))
+}
+
+/// Where what `scope` meant for the queue `call` read went instead.
+fn never_sent(
+    call: &Call,
+    scope: &[&Arc<Call>],
+    calls: &[Arc<Call>],
+    runs: &[Run],
+    resources: &[Group],
+) -> Option<Quiet> {
+    if call.service != "sqs" || call.operation != "ReceiveMessage" || received(call) {
+        return None;
+    }
+    let queue = name_of(call)?;
+    let this = ResourceId::of_call(call, &queue);
+    let got = |c: &Arc<Call>| {
+        c.operation.starts_with("SendMessage") || (c.operation == "ReceiveMessage" && received(c))
+    };
+    if before(call, calls, runs).any(got) {
+        return None;
+    }
+    let sent = |service: &str, verb: &str| {
+        scope
+            .iter()
+            .rev()
+            .filter(|c| c.seq < call.seq && c.service == service && c.operation.starts_with(verb))
+            .filter(|c| !c.internal && !c.failed())
+            .filter_map(|c| Some(ResourceId::of_call(c, &name_of(c)?)))
+            .collect::<Vec<_>>()
+    };
+    // (Of two the likeliest: the same name in another Region.)
+    let mut near = sent("sqs", "SendMessage");
+    near.retain(|q| *q != this && crate::diagnosis::alike(&q.name, &queue));
+    near.sort_by_key(|q| q.name != queue);
+    if let Some(to) = near.first() {
+        let to = match to.name == queue {
+            true => format!("{queue} ({})", to.region.clone()?),
+            false => to.name.clone(),
+        };
+        return Some(Quiet::SentElsewhere { queue, to });
+    }
+    let topics = resources.iter().filter(|g| g.service == "sns");
+    let unheard: Vec<_> = topics
+        .flat_map(|g| g.items.iter().filter(|t| t.unheard).map(|t| t.key("sns")))
+        .collect();
+    let topic = sent("sns", "Publish")
+        .into_iter()
+        .find(|t| unheard.contains(t))?;
+    Some(Quiet::Unheard {
+        queue,
+        topic: topic.name,
+    })
 }
 
 pub(crate) fn json(text: &str) -> Value {
@@ -189,6 +274,12 @@ pub(crate) fn changes(c: &Call, table: &str, names: &[String]) -> Vec<(String, b
         .collect()
 }
 
+/// Whether an answer of `GetItem` holds none.
+pub(crate) fn no_item_in(call: &Call) -> bool {
+    let answer = json(&call.response.body);
+    answer.is_object() && answer["Item"].is_null()
+}
+
 fn no_item(
     call: &Call,
     table: &str,
@@ -196,8 +287,7 @@ fn no_item(
     calls: &[Arc<Call>],
     runs: &[Run],
 ) -> Option<Quiet> {
-    let answer = json(&call.response.body);
-    if !answer.is_object() || !answer["Item"].is_null() {
+    if !no_item_in(call) {
         return None;
     }
     let names: Vec<String> = request["Key"].as_object()?.keys().cloned().collect();
@@ -227,7 +317,7 @@ fn no_item(
 }
 
 /// Whether an answer of `ReceiveMessage` holds a message.
-fn received(call: &Call) -> bool {
+pub(crate) fn received(call: &Call) -> bool {
     call.response.body.contains("ReceiptHandle")
 }
 
