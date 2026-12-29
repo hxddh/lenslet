@@ -117,6 +117,11 @@ def its_function_failed():
     role = iam.create_role(
         RoleName="w09", AssumeRolePolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [trust]})
     )["Role"]["Arn"]
+    # (What it died of is in its log.)
+    logs = {"Effect": "Allow", "Action": "logs:*", "Resource": "*"}
+    iam.put_role_policy(
+        RoleName="w09", PolicyName="p", PolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [logs]})
+    )
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as z:
         z.writestr("app.py", "def handler(event, context):\n    return event['price']\n")
