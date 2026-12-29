@@ -28,6 +28,17 @@ impl PartialEq for Held {
 
 pub fn inspector(ui: Ui) -> impl IntoElement {
     let call = computed(move || ui.call().map(Held));
+    // A card over the list says why this one failed, with what to do about
+    // it: not said again here.
+    let told = computed(move || {
+        let seq = ui.shown.get();
+        ui.summary.with(|s| {
+            s.reasons.iter().take(super::run::REASONS).any(|r| {
+                Some(r.diagnosis.root) == seq
+                    && !matches!(r.diagnosis.cause, crate::diagnosis::Cause::Other)
+            })
+        })
+    });
     let page = |content: View| {
         scroll()
             .flex_1()
@@ -42,7 +53,7 @@ pub fn inspector(ui: Ui) -> impl IntoElement {
             };
         }
         match call.get() {
-            Some(Held(call)) => page(about(ui, call)),
+            Some(Held(call)) => page(about(ui, call, told.get())),
             None => view().into_element(),
         }
     }))
@@ -120,7 +131,7 @@ fn part(title: String) -> View {
 }
 
 /// What was not delivered: why, and between what.
-fn withheld(ui: Ui, call: &Arc<Call>, what: &crate::delivery::Undelivered) -> View {
+fn withheld(ui: Ui, call: &Arc<Call>, what: &crate::delivery::Undelivered, told: bool) -> View {
     let c = call.as_ref();
     let line = [service_title(&c.service), ts("not delivered", "未送达")].join(" · ");
     let mut why = part(ts("Why", "原因")).child(
@@ -128,7 +139,7 @@ fn withheld(ui: Ui, call: &Arc<Call>, what: &crate::delivery::Undelivered) -> Vi
             .text_color(ink2())
             .selectable(true),
     );
-    if let Some(ways) = ways(ui, call) {
+    if let Some(ways) = ways(ui, call).filter(|_| !told) {
         why = why.child(view().flex_row().pt(px(10.0)).child(ways));
     }
     let end = |title: String, arn: &str| {
@@ -146,10 +157,10 @@ fn withheld(ui: Ui, call: &Arc<Call>, what: &crate::delivery::Undelivered) -> Vi
         .child(origin(ui, call))
 }
 
-fn about(ui: Ui, call: Arc<Call>) -> View {
+fn about(ui: Ui, call: Arc<Call>, told: bool) -> View {
     let c = call.as_ref();
     if let Some(what) = &c.undelivered {
-        return withheld(ui, &call, what);
+        return withheld(ui, &call, what, told);
     }
     let mut line = vec![service_title(&c.service), took(c.ms)];
     line.push(if c.unsupported {
@@ -166,7 +177,7 @@ fn about(ui: Ui, call: Arc<Call>) -> View {
             .child(note(line.join(" · ")).selectable(true)),
     );
     if c.failure.is_some() || c.unsupported {
-        page = page.child(returned(ui, &call));
+        page = page.child(returned(ui, &call, told));
     }
     if crate::functions::invoked(c).is_some() {
         page = page.child(printed(ui, &call));
@@ -187,6 +198,8 @@ fn about(ui: Ui, call: Arc<Call>) -> View {
 /// The most of a body shown: past it, the window would stall over text no
 /// one reads there. Copying takes all of it.
 const SHOWN: usize = 60_000;
+/// And of a body that is one long line.
+const LINE: usize = 1_000;
 
 fn body(e: &Exchange) -> AnyElement {
     if e.body.len() > SHOWN {
@@ -195,6 +208,17 @@ fn body(e: &Exchange) -> AnyElement {
             .find(|i| e.body.is_char_boundary(*i))
             .unwrap_or(0);
         return code_block(format!("{}…", &e.body[..end])).into_element();
+    }
+    let text = e.body.trim_start();
+    // One long line of anything: its start says what it is.
+    if e.body.len() > LINE && !text.starts_with(['{', '[', '<']) && !e.body.contains(['\n', '&']) {
+        let start: String = e.body.chars().take(LINE / 2).collect();
+        let more = e.body.chars().count() - start.chars().count();
+        let more = match lang().get() {
+            Lang::Zh => format!("…（还有 {more} 个字符）"),
+            Lang::En => format!("… ({more} more characters)"),
+        };
+        return code_block(format!("{start}{more}")).into_element();
     }
     let kind = e.content_type.as_deref().unwrap_or_default();
     if kind.starts_with("application/x-www-form-urlencoded") {
@@ -246,8 +270,9 @@ fn xml_lines(body: &str) -> String {
 
 // -- What came back -----------------------------------------------------------------------
 
-/// The failure in its own words, what is known of it, and the ways past it.
-fn returned(ui: Ui, call: &Arc<Call>) -> View {
+/// The failure in its own words; and, where no card says it (`told`), what
+/// is known of it and the ways past it.
+fn returned(ui: Ui, call: &Arc<Call>, told: bool) -> View {
     let c = call.as_ref();
     let message = if c.unsupported {
         ts(
@@ -263,6 +288,9 @@ fn returned(ui: Ui, call: &Arc<Call>) -> View {
     let mut it = part(ts("What came back", "返回"));
     if !message.is_empty() {
         it = it.child(code_block(message));
+    }
+    if told {
+        return it;
     }
     if let Some(hint) = c.failure.as_ref().and_then(|f| f.hint.clone()) {
         it = it.child(

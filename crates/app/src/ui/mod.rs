@@ -87,8 +87,7 @@ pub fn label(en: &str) -> String {
         "Runtime" => "运行时",
         "Handler" => "处理程序",
         "Role" => "角色",
-        "Timeout (s)" => "超时（秒）",
-        "Memory (MB)" => "内存（MB）",
+        "Timeout" => "超时",
         "Environment" => "环境变量",
         "Description" => "描述",
         "Users" => "用户数",
@@ -96,9 +95,9 @@ pub fn label(en: &str) -> String {
         "Pool" => "用户池",
         "Stream" => "流",
         "Open shards" => "开放分片",
-        "Retention (hours)" => "保留（小时）",
-        "Reads (last hour)" => "读取（近一小时）",
-        "Writes (last hour)" => "写入（近一小时）",
+        "Retention" => "保留",
+        "Reads" => "读取",
+        "Writes" => "写入",
         "Billing" => "计费",
         "KMS key" => "KMS 密钥",
         "Usage" => "用途",
@@ -106,7 +105,7 @@ pub fn label(en: &str) -> String {
         "Metric" => "指标",
         "Namespace" => "命名空间",
         "Statistic" => "统计",
-        "Period (s)" => "周期（秒）",
+        "Period" => "周期",
         "Threshold" => "阈值",
         "Comparison" => "比较",
         "Why" => "原因",
@@ -152,6 +151,9 @@ pub fn label(en: &str) -> String {
         "Age" => "存在时长",
         "Message ID" => "消息 ID",
         "In flight" => "处理中",
+        "visible" => "可见",
+        "in flight" => "处理中",
+        "delayed" => "延迟",
         "Delayed" => "延迟",
         "Messages" => "消息",
         "Memory" => "内存",
@@ -187,6 +189,26 @@ fn set_lang(to: Lang) {
         Lang::En => "en-US",
         Lang::Zh => "zh-CN",
     }));
+}
+
+/// Show it, and next time too.
+fn choose_lang(to: Lang) {
+    set_lang(to);
+    if let Some(dir) = crate::account::kept_dir() {
+        let said = if to == Lang::Zh { "zh" } else { "en" };
+        let _ =
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join("language"), said));
+    }
+}
+
+/// The one chosen before, if any was.
+fn chosen_lang() -> Option<Lang> {
+    let said = std::fs::read_to_string(crate::account::kept_dir()?.join("language")).ok()?;
+    match said.trim() {
+        "zh" => Some(Lang::Zh),
+        "en" => Some(Lang::En),
+        _ => None,
+    }
 }
 
 fn system_lang() -> Lang {
@@ -950,29 +972,17 @@ pub const QUEUE: [(&str, &str, &str); 17] = [
         "处理中",
     ),
     ("ApproximateNumberOfMessagesDelayed", "Delayed", "延迟"),
-    (
-        "VisibilityTimeout",
-        "Visibility timeout (s)",
-        "可见性超时（秒）",
-    ),
+    ("VisibilityTimeout", "Visibility timeout", "可见性超时"),
     ("RedrivePolicy", "Redrive policy", "死信策略"),
     (
         "RedriveAllowPolicy",
         "Redrive allowed from",
         "允许的死信来源",
     ),
-    (
-        "ReceiveMessageWaitTimeSeconds",
-        "Receive wait (s)",
-        "接收等待（秒）",
-    ),
-    ("DelaySeconds", "Delay (s)", "投递延迟（秒）"),
-    ("MessageRetentionPeriod", "Retention (s)", "保留（秒）"),
-    (
-        "MaximumMessageSize",
-        "Largest message (bytes)",
-        "消息上限（字节）",
-    ),
+    ("ReceiveMessageWaitTimeSeconds", "Receive wait", "接收等待"),
+    ("DelaySeconds", "Delay", "投递延迟"),
+    ("MessageRetentionPeriod", "Retention", "保留"),
+    ("MaximumMessageSize", "Largest message", "消息上限"),
     ("FifoQueue", "FIFO", "FIFO"),
     (
         "ContentBasedDeduplication",
@@ -999,14 +1009,92 @@ pub fn legible(value: &str) -> String {
         .map_or_else(|_| value.to_string(), |at| stamp(at.with_timezone(&Local)))
 }
 
-/// The value of the field `name`: [`legible`], and a time in seconds as one.
+/// The value of the field `name` as it reads: a time, a length of time, a
+/// size, a state in words. What is not known is as it came.
 pub fn field_value(name: &str, value: &str) -> String {
+    match name {
+        "URL" => address(value),
+        _ => field_said(name, value, lang().get() == Lang::Zh),
+    }
+}
+
+fn field_said(name: &str, value: &str, zh: bool) -> String {
     use chrono::{Local, TimeZone};
-    name.ends_with("Timestamp")
-        .then(|| value.parse().ok())
-        .flatten()
-        .and_then(|seconds| Local.timestamp_opt(seconds, 0).single())
-        .map_or_else(|| legible(value), stamp)
+    let ts = |en: &str, in_zh: &str| if zh { in_zh } else { en }.to_string();
+    let number = value.parse::<u64>().ok();
+    let said = match (name, number) {
+        (_, Some(at)) if name.ends_with("Timestamp") => {
+            Local.timestamp_opt(at as i64, 0).single().map(stamp)
+        }
+        (
+            "VisibilityTimeout"
+            | "ReceiveMessageWaitTimeSeconds"
+            | "DelaySeconds"
+            | "MessageRetentionPeriod"
+            | "Timeout"
+            | "Period",
+            Some(seconds),
+        ) => Some(span(seconds, zh)),
+        ("Retention", Some(hours)) => Some(span(hours * 3600, zh)),
+        ("MaximumMessageSize", Some(n)) => Some(crate::resources::bytes_label(n)),
+        ("Memory", Some(mb)) => Some(format!("{mb} MB")),
+        ("FifoQueue" | "ContentBasedDeduplication" | "SqsManagedSseEnabled", _) => match value {
+            "true" => Some(ts("Yes", "是")),
+            "false" => Some(ts("No", "否")),
+            _ => None,
+        },
+        ("Billing", _) => match value {
+            "PAY_PER_REQUEST" => Some(ts("On demand", "按请求计费")),
+            "PROVISIONED" => Some(ts("Provisioned", "预置容量")),
+            _ => None,
+        },
+        ("State" | "Status", _) => match value {
+            "ACTIVE" | "Active" => Some(ts("Active", "可用")),
+            "ENABLED" | "Enabled" => Some(ts("Enabled", "已启用")),
+            "DISABLED" | "Disabled" => Some(ts("Disabled", "已停用")),
+            "CREATING" => Some(ts("Being created", "正在创建")),
+            "UPDATING" => Some(ts("Being updated", "正在更新")),
+            "DELETING" => Some(ts("Being deleted", "正在删除")),
+            _ => None,
+        },
+        ("RedrivePolicy", _) => redrive(value, zh),
+        _ => None,
+    };
+    said.unwrap_or_else(|| legible(value))
+}
+
+/// A setting in seconds, in the largest unit it is a whole number of.
+fn span(seconds: u64, zh: bool) -> String {
+    let (n, en, in_zh) = match seconds {
+        s if s >= 86_400 && s % 86_400 == 0 => (s / 86_400, "day", "天"),
+        s if s >= 3600 && s % 3600 == 0 => (s / 3600, "h", "小时"),
+        s if s >= 60 && s % 60 == 0 => (s / 60, "min", "分钟"),
+        s => (s, "s", "秒"),
+    };
+    let en = if en == "day" && n != 1 { "days" } else { en };
+    format!("{n} {}", if zh { in_zh } else { en })
+}
+
+/// Where a queue's failed messages go, and when.
+fn redrive(policy: &str, zh: bool) -> Option<String> {
+    let policy: serde_json::Value = serde_json::from_str(policy).ok()?;
+    let to = policy["deadLetterTargetArn"].as_str()?.rsplit(':').next()?;
+    let after = &policy["maxReceiveCount"];
+    let after = after.as_u64().or_else(|| after.as_str()?.parse().ok())?;
+    Some(match (zh, after) {
+        (true, _) => format!("接收 {after} 次后进入 {to}"),
+        (false, 1) => format!("To {to} after 1 receive"),
+        (false, _) => format!("To {to} after {after} receives"),
+    })
+}
+
+/// A resource's address as your code is given it: the account answers
+/// itself with a host of its own.
+pub fn address(id: &str) -> String {
+    match id.strip_prefix("https://localhost/") {
+        Some(path) => format!("{}/{path}", engine().endpoint()),
+        None => id.to_string(),
+    }
 }
 
 fn stamp(at: chrono::DateTime<chrono::Local>) -> String {
@@ -1152,7 +1240,7 @@ pub const GAP: f32 = 8.0;
 
 #[component]
 pub fn App() -> impl IntoElement {
-    set_lang(system_lang());
+    set_lang(chosen_lang().unwrap_or_else(system_lang));
     if let Some(colors) = part_colors() {
         nsh_core::element::set_tokens(colors);
     }
@@ -1794,10 +1882,10 @@ fn menu(ui: Ui) -> Vec<MenuItem> {
                 [
                     MenuItem::new("English")
                         .checked(lang().get_untracked() == Lang::En)
-                        .on_select(|| set_lang(Lang::En)),
+                        .on_select(|| choose_lang(Lang::En)),
                     MenuItem::new("中文")
                         .checked(lang().get_untracked() == Lang::Zh)
-                        .on_select(|| set_lang(Lang::Zh)),
+                        .on_select(|| choose_lang(Lang::Zh)),
                 ],
             ),
         ],
@@ -1870,12 +1958,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_read_as_people_say_them() {
+        for (name, value, right) in [
+            ("MessageRetentionPeriod", "345600", "4 days"),
+            ("MessageRetentionPeriod", "86400", "1 day"),
+            ("VisibilityTimeout", "30", "30 s"),
+            ("VisibilityTimeout", "43200", "12 h"),
+            ("Timeout", "900", "15 min"),
+            ("Timeout", "90", "90 s"),
+            ("Retention", "24", "1 day"),
+            ("MaximumMessageSize", "1048576", "1 MB"),
+            ("Memory", "128", "128 MB"),
+            ("Billing", "PAY_PER_REQUEST", "On demand"),
+            ("Status", "ACTIVE", "Active"),
+            ("State", "INSUFFICIENT_DATA", "INSUFFICIENT_DATA"),
+            ("SqsManagedSseEnabled", "true", "Yes"),
+            (
+                "RedrivePolicy",
+                r#"{"deadLetterTargetArn":"arn:aws:sqs:us-east-1:000000000000:jobs-dlq","maxReceiveCount":"3"}"#,
+                "To jobs-dlq after 3 receives",
+            ),
+            // A function's own variables are as your code set them.
+            ("$TIMEOUT", "345600", "345600"),
+            ("$FLAG", "true", "true"),
+        ] {
+            assert_eq!(field_said(name, value, false), right, "{name}");
+        }
+        assert_eq!(field_said("MessageRetentionPeriod", "345600", true), "4 天");
+    }
+
+    #[test]
     fn times_read_as_times_and_the_rest_as_it_came() {
         // Whichever zone this runs in, the same instant reads the same.
         let at = legible("2026-12-23T06:26:46.353+0000");
         assert_eq!(at.len(), "2026-12-23 06:26:46".len(), "{at}");
         assert_eq!(at, legible("2026-12-23T06:26:46Z"));
-        assert_eq!(at, field_value("CreatedTimestamp", "1798007206"));
+        assert_eq!(at, field_said("CreatedTimestamp", "1798007206", false));
         for plain in [
             "",
             "345600",
@@ -1883,7 +2001,7 @@ mod tests {
             "日期日期日期日期日期",
         ] {
             assert_eq!(legible(plain), plain);
-            assert_eq!(field_value("MessageRetentionPeriod", plain), plain);
+            assert_eq!(field_said("Description", plain, false), plain);
         }
     }
 }

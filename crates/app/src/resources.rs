@@ -766,12 +766,10 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 // What it consumed in the last hour, as CloudWatch has it.
                 let mut used = Vec::new();
                 for (label, metric) in [
-                    ("Reads (last hour)", "ConsumedReadCapacityUnits"),
-                    ("Writes (last hour)", "ConsumedWriteCapacityUnits"),
+                    ("Reads", "ConsumedReadCapacityUnits"),
+                    ("Writes", "ConsumedWriteCapacityUnits"),
                 ] {
                     if let Some(units) = consumed(&ask, id, metric).await {
-                        out.fields
-                            .push((label.into(), format!("{} units", amount(units))));
                         used.push((label.to_string(), units));
                     }
                 }
@@ -849,8 +847,11 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 out.fields.push(("URL".into(), id.to_string()));
                 if let Some(attributes) = v["Attributes"].as_object() {
                     for (name, value) in attributes {
-                        out.fields
-                            .push((name.clone(), value.as_str().unwrap_or_default().to_string()));
+                        // (How many messages is on the strip.)
+                        if !name.starts_with("ApproximateNumberOfMessages") {
+                            out.fields
+                                .push((name.clone(), value.as_str().unwrap_or_default().into()));
+                        }
                     }
                     let count = |name: &str| {
                         attributes
@@ -867,12 +868,10 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                     .into_iter()
                     .map(|(label, name)| (label.to_string(), count(name)))
                     .collect();
-                    if parts.iter().any(|p| p.1 > 0) {
-                        out.charts.push(Chart::Flow {
-                            label: "Messages".into(),
-                            parts,
-                        });
-                    }
+                    out.charts.push(Chart::Flow {
+                        label: "Messages".into(),
+                        parts,
+                    });
                 }
                 // What it holds, looked at where the engine keeps it: a
                 // peek receives nothing.
@@ -938,8 +937,8 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 for (label, key) in [
                     ("Runtime", "Runtime"),
                     ("Handler", "Handler"),
-                    ("Memory (MB)", "MemorySize"),
-                    ("Timeout (s)", "Timeout"),
+                    ("Memory", "MemorySize"),
+                    ("Timeout", "Timeout"),
                     ("Role", "Role"),
                     ("State", "State"),
                     ("Last modified", "LastModified"),
@@ -1129,7 +1128,7 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                 for (label, key) in [
                     ("Status", "StreamStatus"),
                     ("Open shards", "OpenShardCount"),
-                    ("Retention (hours)", "RetentionPeriodHours"),
+                    ("Retention", "RetentionPeriodHours"),
                     ("ARN", "StreamARN"),
                 ] {
                     push_str(&mut out.fields, label, &d[key]);
@@ -1366,7 +1365,7 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                         ("Statistic", "Statistic"),
                         ("Comparison", "ComparisonOperator"),
                         ("Threshold", "Threshold"),
-                        ("Period (s)", "Period"),
+                        ("Period", "Period"),
                     ] {
                         let value = first_tag(&xml, tag);
                         if !value.is_empty() {
@@ -2028,9 +2027,15 @@ fn pretty_text(text: &str) -> String {
 pub fn bytes_label(n: u64) -> String {
     match n {
         n if n < 1024 => format!("{n} B"),
-        n if n < 1024 * 1024 => format!("{:.1} KB", n as f64 / 1024.0),
-        n => format!("{:.1} MB", n as f64 / 1024.0 / 1024.0),
+        n if n < 1024 * 1024 => format!("{} KB", tenths(n as f64 / 1024.0)),
+        n => format!("{} MB", tenths(n as f64 / 1024.0 / 1024.0)),
     }
+}
+
+/// To a tenth, and no `.0`.
+fn tenths(n: f64) -> String {
+    let said = format!("{n:.1}");
+    said.strip_suffix(".0").unwrap_or(&said).to_string()
 }
 
 /// `14:03:07` from milliseconds since the epoch (UTC).
@@ -2341,15 +2346,6 @@ async fn consumed(ask: &Ask<'_>, table: &str, metric: &str) -> Option<f64> {
         .filter_map(|p| first_tag(p, "Sum").parse::<f64>().ok())
         .sum();
     (sum > 0.0).then_some(sum)
-}
-
-/// A number as few digits as it needs.
-fn amount(n: f64) -> String {
-    if n.fract() == 0.0 {
-        format!("{n:.0}")
-    } else {
-        format!("{n:.1}")
-    }
 }
 
 /// Both kinds of alarm: `DescribeAlarms` answers metric alarms only unless

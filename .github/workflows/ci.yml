@@ -49,7 +49,7 @@ jobs:
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 --test v29 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 --test v29 --test v30 -- --ignored --nocapture
       - run: cargo build --release --locked -p lenslet
       - name: The window starts and serves AWS
         run: |
@@ -87,7 +87,7 @@ jobs:
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 --test v29 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 --test v29 --test v30 -- --ignored --nocapture
 
   macos-app:
     runs-on: macos-latest

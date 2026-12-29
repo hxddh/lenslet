@@ -55,11 +55,19 @@ pub fn welcome(ui: Ui) -> AnyElement {
         .px(px(22.0))
         .pt(px(10.0))
         .pb(px(28.0))
-        .gap(px(26.0))
+        .gap(px(20.0))
         .child(
             view()
-                .child(mark(60.0))
-                .child(title(move || ts("Your local AWS account is ready", "本地 AWS 账户已就绪")).pt(px(14.0)))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(mark(36.0))
+                        .child(title(move || {
+                            ts("Your local AWS account is ready", "本地 AWS 账户已就绪")
+                        })),
+                )
                 .child(
                     words(move || {
                         let n = crate::emulator::SERVICES.len();
@@ -73,7 +81,7 @@ pub fn welcome(ui: Ui) -> AnyElement {
                             ),
                         }
                     })
-                    .pt(px(6.0))
+                    .pt(px(10.0))
                     .text_color(ink2()),
                 ),
         );
@@ -142,12 +150,16 @@ pub fn welcome(ui: Ui) -> AnyElement {
     scroll().flex_1().child(page).into_element()
 }
 
-fn col(key: &str, title: String, width: f32) -> DataTableColumn {
+fn col(key: &str, title: String) -> DataTableColumn {
     let mut c = DataTableColumn::default();
     c.key = SharedString::from(key.to_string());
     c.title = Some(title.into());
-    c.width = Some(px(width));
+    c.width = Some(px(160.0));
     c.min_width = Some(px(50.0));
+    // As wide as what it holds, within reason.
+    c.auto_fit = true;
+    c.fit_padding = Some(px(26.0));
+    c.max_width = Some(px(560.0));
     c.resizable = Some(true);
     c
 }
@@ -251,8 +263,8 @@ pub fn resource(ui: Ui) -> AnyElement {
     let fetch_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let preview_seq = std::rc::Rc::new(std::cell::Cell::new(0u64));
     // Fetch what it holds when it is opened, and again when what exists
-    // changed (not on every call). A fetch for another resource than the
-    // one now open, or superseded by a newer fetch, is dropped.
+    // changed (not on every call). A fetch superseded by a newer one, or of
+    // a page closed since, is dropped. (Each resource's page is its own.)
     let fetch = {
         let fetch_seq = fetch_seq.clone();
         move || {
@@ -282,20 +294,9 @@ pub fn resource(ui: Ui) -> AnyElement {
     };
     let inventory = computed(move || ui.snap.with(|s| Arc::as_ptr(&s.resources) as usize));
     {
-        let fetch_seq = fetch_seq.clone();
-        let preview_seq = preview_seq.clone();
-        effect(move || {
-            let _ = which.get();
-            fetch_seq.set(fetch_seq.get().wrapping_add(1));
-            preview_seq.set(preview_seq.get().wrapping_add(1));
-            contents.set(None);
-            ui.preview.set(None);
-        });
-    }
-    {
         let fetch = fetch.clone();
         effect(move || {
-            let _ = (which.get(), inventory.get());
+            let _ = (holder.with(|h| h.is_some()), inventory.get());
             fetch();
         });
     }
@@ -335,6 +336,8 @@ pub fn resource(ui: Ui) -> AnyElement {
     let of = which.get_untracked();
     let region = of.as_ref().and_then(|id| id.region.clone());
     let of = of.map_or("s3".to_string(), |id| id.service);
+    // A role is opened for what it may do.
+    let trust_last = of == "iam";
     let asides = dynamic(move || {
         let h = health.get();
         let zh = super::lang().get() == super::Lang::Zh;
@@ -433,7 +436,9 @@ pub fn resource(ui: Ui) -> AnyElement {
                                 let mut parts = vec![service_title(s)];
                                 parts.extend(r.count.map(|n| super::sidebar::count_label(s, n)));
                                 parts.extend(r.region.clone());
-                                if r.id != r.name && s != "monitoring" {
+                                // (An ARN or an address is among the fields.)
+                                let long = r.id.starts_with("arn:") || r.id.contains("://");
+                                if r.id != r.name && s != "monitoring" && !long {
                                     parts.push(r.id);
                                 }
                                 parts.join(" · ")
@@ -445,11 +450,18 @@ pub fn resource(ui: Ui) -> AnyElement {
                 .child(asides),
         )
         .child(push_button(
-            || ts("Copy Name", "复制名称"),
+            move || {
+                let id = holder.with(|h| h.as_ref().map(|(_, r)| r.id.clone()));
+                match id.unwrap_or_default() {
+                    id if id.starts_with("arn:") => ts("Copy ARN", "复制 ARN"),
+                    id if id.contains("://") => ts("Copy URL", "复制 URL"),
+                    _ => ts("Copy Name", "复制名称"),
+                }
+            },
             move || {
                 if let Some((s, r)) = holder.get_untracked() {
                     let what = if s == "monitoring" { r.name } else { r.id };
-                    ui.copy(what, "Copied", "已复制");
+                    ui.copy(super::address(&what), "Copied", "已复制");
                 }
             },
         ))
@@ -485,7 +497,13 @@ pub fn resource(ui: Ui) -> AnyElement {
         move || {
             view()
                 .gap(px(6.0))
-                .child(section(|| ts("Value", "值")))
+                .child(section(move || {
+                    match which.get().as_ref().map(|id| id.service.as_str()) {
+                        Some("events") => ts("Event pattern", "事件模式"),
+                        Some("iam") => ts("Who may take the role", "谁可以担任这个角色"),
+                        _ => ts("Value", "值"),
+                    }
+                }))
                 .child(dynamic(move || {
                     json_block(
                         contents
@@ -517,7 +535,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                                 Some("sns") => ts("Subscriptions", "订阅"),
                                 Some("states") => ts("Executions", "执行"),
                                 Some("events") => ts("Targets", "目标"),
-                                Some("iam") => ts("Attached policies", "附加的策略"),
+                                Some("iam") => ts("What it may do", "它可以做什么"),
                                 Some("sqs") => {
                                     ts("Messages (peeked, none received)", "消息（仅查看，未接收）")
                                 }
@@ -541,18 +559,24 @@ pub fn resource(ui: Ui) -> AnyElement {
                         contents.with(|c| {
                             c.as_ref()
                                 .map(|c| {
+                                    let wide = c
+                                        .columns
+                                        .iter()
+                                        .position(|n| n == "Body" || n == "Message")
+                                        .unwrap_or(c.columns.len() - 1);
                                     c.columns
                                         .iter()
                                         .enumerate()
                                         .map(|(i, name)| {
-                                            let width = if name == "Message" {
-                                                520.0
-                                            } else if i == 0 {
-                                                240.0
-                                            } else {
-                                                160.0
-                                            };
-                                            col(&format!("c{i}"), super::label(name), width)
+                                            let mut c = col(&format!("c{i}"), super::label(name));
+                                            // What reads as text takes the room
+                                            // left, else the last.
+                                            c.grow = (i == wide).then_some(1.0);
+                                            if name == "State" {
+                                                // (It changes once fitted.)
+                                                c.min_width = Some(px(100.0));
+                                            }
+                                            c
                                         })
                                         .collect()
                                 })
@@ -569,7 +593,12 @@ pub fn resource(ui: Ui) -> AnyElement {
                                 rows = rows.texts(
                                     &format!("c{i}"),
                                     c.rows.iter().map(|r| {
-                                        r.get(i).map(|v| super::legible(v)).unwrap_or_default()
+                                        r.get(i)
+                                            .map(|v| match &*c.columns[i] {
+                                                "State" => super::label(v),
+                                                _ => super::legible(v),
+                                            })
+                                            .unwrap_or_default()
                                     }),
                                 );
                             }
@@ -664,6 +693,27 @@ pub fn resource(ui: Ui) -> AnyElement {
                 ))
         },
     );
+    // A role that may do nothing: said, for it is what a denied call is about.
+    let powerless = when(
+        move || {
+            let role = which.with(|id| id.as_ref().is_some_and(|id| id.service == "iam"));
+            role && contents.with(|c| {
+                c.as_ref()
+                    .is_some_and(|c| !c.fields.is_empty() && c.rows.is_empty())
+            })
+        },
+        move || {
+            view()
+                .gap(px(6.0))
+                .child(section(|| ts("What it may do", "它可以做什么")))
+                .child(note(|| {
+                    ts(
+                        "Nothing: it has no policy.",
+                        "什么都不能做：它没有任何策略。",
+                    )
+                }))
+        },
+    );
     // The calls that touched it, newest first, drawn as the list of calls is.
     let scale =
         computed(move || touched.with(|t| Scale::slowest(t.iter().map(|r| r.call.as_ref()))));
@@ -718,8 +768,12 @@ pub fn resource(ui: Ui) -> AnyElement {
                     move || contents.with(|c| c.as_ref().is_some_and(|c| !c.fields.is_empty())),
                     move || view().child(fields()),
                 ))
-                .child(value)
-                .child(rows_table)
+                .child(powerless)
+                .children(if trust_last {
+                    [rows_table.into_element(), value.into_element()]
+                } else {
+                    [value.into_element(), rows_table.into_element()]
+                })
                 .child(super::charts::more(move || {
                     contents.with(|c| c.as_ref().and_then(|c| c.more.clone()))
                 }))

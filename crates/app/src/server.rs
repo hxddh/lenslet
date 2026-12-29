@@ -118,7 +118,30 @@ fn bind_pair<L>(
     Err("no port is free on both 127.0.0.1 and [::1]".into())
 }
 
+/// [`answered`], and the end of the connection where the client asked to be
+/// told to go on (`Expect: 100-continue`) with nothing to send: hyper answers
+/// at once, without the 100 it waits for, and botocore then waits on that
+/// connection for its next answer until it times out.
 async fn handle(
+    request: Request<hyper::body::Incoming>,
+    emulator: Emulator,
+    session: Session,
+    refresher: Refresher,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    use hyper::body::Body;
+    let unasked =
+        request.headers().contains_key(http::header::EXPECT) && request.body().is_end_stream();
+    let mut response = answered(request, emulator, session, refresher).await?;
+    if unasked {
+        response.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("close"),
+        );
+    }
+    Ok(response)
+}
+
+async fn answered(
     request: Request<hyper::body::Incoming>,
     emulator: Emulator,
     session: Session,

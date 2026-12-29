@@ -110,6 +110,7 @@ pub async fn handle(
                         "root": why.as_ref().map(|d| d.root),
                         "cause": why.as_ref().map(cause_json),
                         "certain": why.as_ref().map(|d| !d.unsure),
+                        "also": test.also.iter().map(cause_json).collect::<Vec<_>>(),
                     })
                 })
                 .collect();
@@ -1029,8 +1030,14 @@ fn print_diagnosis(v: &Value) {
                 (Some(file), Some(line)) => format!(" ({file}:{line})"),
                 _ => String::new(),
             };
+            let also: String = test["also"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|cause| Some(format!("; or {}", cause["summary"].as_str()?)))
+                .collect();
             println!(
-                "  {}{at}: {}{}",
+                "  {}{at}: {}{}{also}",
                 test["name"].as_str().unwrap_or(""),
                 if test["certain"] == false {
                     "maybe "

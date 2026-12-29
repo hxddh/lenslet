@@ -6,8 +6,8 @@
 
 use nsh_core::prelude::*;
 
-use super::{label, style::*, ts};
-use crate::{functions::ms_label, resources::Chart};
+use super::{label, run::took, style::*, ts};
+use crate::resources::Chart;
 
 /// How tall a chart is.
 const HIGH: f32 = 34.0;
@@ -42,16 +42,20 @@ fn number(n: f64) -> String {
     } else if n.abs() >= 100.0 {
         format!("{n:.0}")
     } else {
-        format!("{n:.2}")
+        let said = format!("{n:.2}");
+        said.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
 fn chart_view(chart: Chart) -> AnyElement {
-    let heading = note(label(name(&chart))).w(px(130.0)).text_color(ink3());
+    let heading = note(label(name(&chart)))
+        .w(px(164.0))
+        .flex_shrink_0()
+        .text_color(ink3());
     let beside = view()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(12.0))
         .child(heading);
     match chart {
         Chart::Spark {
@@ -197,13 +201,17 @@ fn chart_view(chart: Chart) -> AnyElement {
                 columns.len(),
                 ts("runs", "次运行"),
                 ts("latest", "最新"),
-                ms_label(last)
+                took(last.round() as u64)
             );
             if cold > 0 {
                 words.push_str(&format!(" · {cold} {}", ts("cold", "次冷启动")));
             }
             if let Some(l) = limit {
-                words.push_str(&format!(" · {} {}", ts("timeout", "超时"), ms_label(l)));
+                words.push_str(&format!(
+                    " · {} {}",
+                    ts("timeout", "超时"),
+                    took(l.round() as u64)
+                ));
             }
             beside.child(picture).child(note(words)).into_element()
         }
