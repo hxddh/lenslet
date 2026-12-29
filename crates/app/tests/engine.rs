@@ -215,11 +215,22 @@ fn opens_a_resource_and_counts_what_it_holds() {
         .build()
         .unwrap();
     let contents = runtime.block_on(engine.contents("sqs", queue));
+    // How many it holds is on its strip, and only there.
+    assert!(
+        contents.charts.iter().any(|c| matches!(
+            c,
+            lenslet::resources::Chart::Flow { parts, .. }
+                if parts[0] == ("Visible".to_string(), 1)
+        )),
+        "{:?}",
+        contents.charts
+    );
     assert!(
         contents
             .fields
             .iter()
-            .any(|(k, v)| k == "ApproximateNumberOfMessages" && v == "1"),
+            .any(|(k, _)| k == "VisibilityTimeout")
+            && !contents.fields.iter().any(|(k, _)| k.starts_with("Approx")),
         "{:?}",
         contents.fields
     );

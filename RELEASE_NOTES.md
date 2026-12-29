@@ -1,3 +1,36 @@
+# Lenslet 30.0.0
+
+Nothing new to learn: what was there is right more often, and reads better.
+
+## Put right
+- **An upload of nothing no longer holds up the next one.** With boto3, an
+  empty object (an empty `__init__.py`, a folder's marker) made the next upload
+  on its connection wait for a minute and time out.
+- **Several tests failed, and none of their errors names a call**: Lenslet said
+  “no AWS call explains it” even where a function they set off was not allowed
+  to write. It now shows what went wrong inside AWS as what may be why. This is
+  so for pytest-sugar, `pytest -n`, Node, Jest, Vitest, Mocha and Go, whose
+  tests are told apart by what they print; plain pytest and unittest were right
+  before. `lenslet diagnosis` says the same.
+- **A resource's page no longer stays at “Reading…”.** Every other one opened
+  did.
+
+## Reads better
+- **Resources**: each fact is said once. Settings read as people say them
+  (4 days, 1 MB, on demand), tables use the room there is, a queue's address is
+  the one your code is given, and a role's page begins with what it may do.
+- **Time**: “<1 ms” rather than “0 ms”, “1 min 11 s” rather than “70.58 s”, and
+  round times under the time line.
+- **A failure is explained in one place**: the details beside the list no
+  longer repeat the card's reason and its button.
+- The list of resources has headings only where they help, and the welcome
+  page fits its window.
+- The language you choose is remembered.
+
+## Underneath
+- AWS Emulator 1.0.1502: DynamoDB, Firehose, CloudWatch alarms, EventBridge and
+  Systems Manager are closer to AWS.
+
 # Lenslet 29.0.0
 
 A command that hangs prints no error. Lenslet now says what it waits for, and

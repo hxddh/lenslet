@@ -6,8 +6,8 @@
 
 use nsh_core::{geometry::relative, prelude::*};
 
-use super::{Ui, calls::Row, style::*};
-use crate::{functions::ms_label, session::Call};
+use super::{Ui, calls::Row, run::took, style::*};
+use crate::session::Call;
 
 /// What a mark's color says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -253,23 +253,50 @@ pub fn strip(ui: Ui) -> impl IntoElement {
         }
         field
     });
-    let mut axis = view()
-        .flex_row()
-        .justify_between()
-        .pt(px(4.0))
-        .border_t_1()
-        .border_color(line());
-    for i in 0..5u64 {
-        axis = axis.child(
-            note(move || {
-                let at = drawn.with(|d| d.scale.span_ms) as f64 * i as f64 / 4.0;
-                if i == 0 { "0".into() } else { ms_label(at) }
-            })
-            .text_size(px(11.0))
-            .text_color(ink3()),
-        );
-    }
+    let axis = dynamic(move || {
+        let span = drawn.with(|d| d.scale.span_ms).max(1);
+        let mut axis = view()
+            .relative()
+            .h(px(20.0))
+            .border_t_1()
+            .border_color(line());
+        for at in ticks(span) {
+            axis = axis.child(
+                note(if at == 0 { "0".into() } else { tick(at) })
+                    .absolute()
+                    .top(px(4.0))
+                    .left(relative(at as f32 / span as f32))
+                    .text_size(px(11.0))
+                    .text_color(ink3()),
+            );
+        }
+        axis
+    });
     view().gap(px(2.0)).child(marks).child(axis)
+}
+
+/// The times marked under a strip `span` milliseconds long: round ones, a
+/// handful, none so near the end that it would not fit.
+fn ticks(span: u64) -> Vec<u64> {
+    let round = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000]
+        .into_iter()
+        .chain([10_000, 15_000, 30_000])
+        .chain([1, 2, 5, 10, 15, 30, 60, 120, 240, 480].map(|m| m * 60_000));
+    let step = round.into_iter().find(|step| span / step < 6);
+    let step = step.unwrap_or(span / 4).max(1);
+    let last = (span as f64 * 0.93) as u64;
+    (0..=last / step).map(|n| n * step).collect()
+}
+
+/// `200 ms`, `1.5 s`, `2 min`: a round time, with no more digits than it has.
+fn tick(ms: u64) -> String {
+    match ms {
+        ms if (1_000..60_000).contains(&ms) => {
+            let unit = super::t("s", "秒");
+            format!("{} {unit}", ms as f64 / 1000.0)
+        }
+        ms => took(ms),
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +365,17 @@ mod tests {
         assert!(s.marks.iter().any(|m| m.seq == 9));
         // The scale is still every call's.
         assert_eq!(s.scale.span_ms, MOST as u64 + 7);
+    }
+
+    #[test]
+    fn the_time_line_is_marked_at_round_times() {
+        assert_eq!(ticks(1), [0]);
+        assert_eq!(ticks(782), [0, 200, 400, 600]);
+        assert_eq!(ticks(2_110), [0, 500, 1_000, 1_500]);
+        assert_eq!(ticks(71_650), [0, 15_000, 30_000, 45_000, 60_000]);
+        for span in [3, 17, 999, 4_321, 60_000, 3_000_000, 900_000_000] {
+            assert!((1..=7).contains(&ticks(span).len()), "{span}");
+        }
     }
 
     #[test]

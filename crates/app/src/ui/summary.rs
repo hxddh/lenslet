@@ -607,7 +607,7 @@ impl Summary {
         let mut reasons: Vec<Reason> = Vec::new();
         let mut unexplained = Vec::new();
         for test in explained.tests {
-            let why = test.why;
+            let (why, also) = (test.why, test.also);
             let test = Failed {
                 name: test.name,
                 place: test.place,
@@ -616,13 +616,15 @@ impl Summary {
                 unexplained.push(test);
                 continue;
             };
-            let reason = Reason::of(why, &scope);
-            match reasons.iter_mut().find(|r| r.same(&reason)) {
-                Some(known) => known.tests.push(test),
-                None => reasons.push(Reason {
-                    tests: vec![test],
-                    ..reason
-                }),
+            for why in std::iter::once(why).chain(also) {
+                let reason = Reason::of(why, &scope);
+                match reasons.iter_mut().find(|r| r.same(&reason)) {
+                    Some(known) => known.tests.push(test.clone()),
+                    None => reasons.push(Reason {
+                        tests: vec![test.clone()],
+                        ..reason
+                    }),
+                }
             }
         }
         if reasons.is_empty() {

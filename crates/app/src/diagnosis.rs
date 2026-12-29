@@ -152,6 +152,8 @@ pub struct FailedTest {
     pub place: Option<crate::failures::Place>,
     /// The call to blame, where there is one.
     pub why: Option<Diagnosis>,
+    /// Where `why` is only one of what it may have died of: the others.
+    pub also: Vec<Diagnosis>,
 }
 
 /// Why `run` failed: `explain`'s first reason.
@@ -255,6 +257,7 @@ pub fn explain(
                 name: test.name.clone(),
                 place: test.place.clone(),
                 why: d,
+                also: Vec::new(),
             }
         })
         .collect();
@@ -335,9 +338,9 @@ fn meanwhile(scope: &[&Arc<Call>], printed: &str) -> Vec<Vec<usize>> {
 
 /// Why each of the tests failed, from its own error alone: when it ran is
 /// not known. An error names its call; where several calls fit several tests
-/// alike, they go in order, and that is no more than likely. A test that
-/// died of no call, if it is the only one, likely did of what went wrong
-/// inside AWS or was kept from arriving.
+/// alike, they go in order, and that is no more than likely. The tests that
+/// died of no call may have of what went wrong inside AWS, each kind of it,
+/// or was kept from arriving: which of them did is not known.
 fn by_text(
     scope: &[&Arc<Call>],
     tests: &[crate::suite::Test],
@@ -347,6 +350,8 @@ fn by_text(
 ) -> Vec<FailedTest> {
     /// As many tests as are explained, and failures as are looked at.
     const MOST: usize = 200;
+    /// As many reasons as a test that names none may have.
+    const LIKELY: usize = 3;
     let tree = Tree::of(scope, true);
     let mut refused: Vec<_> = tree.refused().collect();
     refused.drain(..refused.len().saturating_sub(5 * MOST));
@@ -397,23 +402,55 @@ fn by_text(
         })
         .collect();
     whys.resize(tests.len(), None);
-    let mut left = named.iter().enumerate().filter(|(_, f)| f.is_empty());
-    if let (Some((alone, _)), None) = (left.next(), left.next()) {
-        let chain = tree
-            .inside(&explained)
+    let mut likely = Vec::new();
+    if named.iter().any(|found| found.is_empty()) {
+        // What failed at the bottom, each kind once: many uploads to one
+        // function that may not write are one reason.
+        let mut kinds = std::collections::HashSet::new();
+        let mut chains: Vec<Vec<usize>> = tree
+            .tops()
+            .filter(|c| !explained.contains(&c.seq) && tree.inner(c))
             .map(|top| tree.down(top))
-            .or_else(|| withheld(scope).map(|call| above(call, scope)))
-            .or_else(|| grumbling(scope).map(|call| above(call, scope)));
-        whys[alone] = chain
-            .and_then(|chain| finish(scope, chain, Some(Told::Unsure), calls, runs, resources));
+            .filter(|chain| {
+                let root = chain
+                    .last()
+                    .and_then(|seq| scope.iter().find(|c| c.seq == *seq));
+                root.is_some_and(|c| {
+                    let code = c.failure.as_ref().map(|f| &f.code);
+                    kinds.insert((&c.service, &c.operation, name_of(c), code))
+                })
+            })
+            .take(LIKELY)
+            .collect();
+        if chains.is_empty() {
+            chains.extend(
+                withheld(scope)
+                    .or_else(|| grumbling(scope))
+                    .map(|call| above(call, scope)),
+            );
+        }
+        likely.extend(
+            chains.into_iter().filter_map(|chain| {
+                finish(scope, chain, Some(Told::Unsure), calls, runs, resources)
+            }),
+        );
     }
     tests
         .iter()
         .zip(whys)
-        .map(|(test, why)| FailedTest {
-            name: test.name.clone(),
-            place: test.place.clone(),
-            why,
+        .enumerate()
+        .map(|(i, (test, why))| {
+            let mut may = match named.get(i) {
+                Some(found) if found.is_empty() => likely.clone(),
+                _ => Vec::new(),
+            }
+            .into_iter();
+            FailedTest {
+                name: test.name.clone(),
+                place: test.place.clone(),
+                why: why.or_else(|| may.next()),
+                also: may.collect(),
+            }
         })
         .collect()
 }

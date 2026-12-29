@@ -35,14 +35,14 @@ pub(super) fn zh() -> bool {
     lang().get() == Lang::Zh
 }
 
-/// `640 ms`, `1.24 s`, in words.
+/// `640 ms`, `1.24 s`, `1 min 11 s`, in words.
 pub fn took(ms: u64) -> String {
-    match (ms < 1000, zh()) {
-        (true, false) => format!("{ms} ms"),
-        (true, true) => format!("{ms} 毫秒"),
-        (false, false) => format!("{:.2} s", ms as f64 / 1000.0),
-        (false, true) => format!("{:.2} 秒", ms as f64 / 1000.0),
-    }
+    let units = if zh() {
+        ["毫秒", "秒", "分", "小时"]
+    } else {
+        ["ms", "s", "min", "h"]
+    };
+    crate::functions::duration(ms as f64, units)
 }
 
 /// `2 calls`, `1 call`, `2 次调用`.
@@ -261,7 +261,12 @@ fn head(ui: Ui) -> impl IntoElement {
                 .child(asides(ui)),
         )
         .child(when(
-            move || run.is_some() && ui.scope.with(|s| !s.is_empty()),
+            // (With little room, why it failed comes before when.)
+            move || {
+                run.is_some()
+                    && ui.scope.with(|s| !s.is_empty())
+                    && !(ui.narrow.get() && ui.summary.with(|s| !s.reasons.is_empty()))
+            },
             move || view().px(px(EDGE)).pt(px(12.0)).child(strip(ui)),
         ))
         .child(why(ui))
@@ -729,6 +734,9 @@ fn told(cause: &Cause, message: &str) -> String {
     }
 }
 
+/// As many reasons as are told at once.
+pub const REASONS: usize = 5;
+
 /// Why the run failed, or each of its tests that did.
 fn why(ui: Ui) -> impl IntoElement {
     let seen = computed(move || {
@@ -747,8 +755,7 @@ fn why(ui: Ui) -> impl IntoElement {
         None => false,
     });
     dynamic(move || {
-        /// As many reasons as are told at once.
-        const MOST: usize = 5;
+        const MOST: usize = REASONS;
         let (reasons, unexplained, groups) = seen.get();
         let mut all = view();
         let more = reasons.len().saturating_sub(MOST);
@@ -970,6 +977,14 @@ fn reason_card(
     if guessed && !tests.is_empty() {
         // Likely this test's: its error does not say.
         title = format!("{}{title}", t("Possible cause: ", "可能的原因："));
+        if tests.len() > 1 {
+            // Their own errors name no call: which of them it is, is not known.
+            let some = t(
+                "It may be why only some of these tests failed.",
+                "也许只有其中几个测试是因为它失败的。",
+            );
+            told = format!("{told}\n{some}").trim().to_string();
+        }
     } else if guessed {
         // Only the last call that failed: what is said of it is no verdict.
         let known = diagnosis.left_over().is_some() || !matches!(diagnosis.cause, Cause::Other);
@@ -988,9 +1003,9 @@ fn reason_card(
     }
     let mut card = view()
         .mx(px(EDGE))
-        .mt(px(16.0))
-        .px(px(18.0))
-        .py(px(15.0))
+        .mt(px(if ui.narrow.get() { 10.0 } else { 16.0 }))
+        .px(px(if ui.narrow.get() { 14.0 } else { 18.0 }))
+        .py(px(if ui.narrow.get() { 11.0 } else { 15.0 }))
         .rounded(card_radius())
         // (To wait is not yet to fail.)
         .bg(if diagnosis.waiting.is_some() {
@@ -1033,7 +1048,10 @@ fn reason_card(
             .gap_x(px(14.0))
             .child(note(ts("All failures:", "全部失败：")));
         for g in groups.iter().take(5).cloned() {
-            let label = format!("{} · {} ×{}", g.operation, g.code, g.count);
+            let mut label = format!("{} · {}", g.operation, g.code);
+            if g.count > 1 {
+                label.push_str(&format!(" ×{}", g.count));
+            }
             others = others.child(link(label, move || {
                 ui.view.set(Tab::Calls);
                 ui.filter.set(Filter::Failed);

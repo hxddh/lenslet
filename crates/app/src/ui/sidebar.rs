@@ -44,8 +44,10 @@ pub fn service_title(service: &str) -> String {
     .to_string()
 }
 
-/// Past this many resources, each service has a heading.
+/// Past this many resources, each service has a heading: where most have
+/// several, for a heading over each one alone only doubles the list.
 const FLAT: usize = 12;
+const EACH: usize = 3;
 
 pub fn count_label(service: &str, n: u64) -> String {
     let (one, many, zh) = match service {
@@ -291,7 +293,9 @@ fn resources(ui: Ui) -> impl IntoElement {
     let opened = now_ms();
     let lines = computed(move || {
         let groups = ui.snap.with(|s| s.resources.clone());
-        let headed = groups.iter().map(|g| g.items.len()).sum::<usize>() > FLAT;
+        let all: usize = groups.iter().map(|g| g.items.len()).sum();
+        let services = groups.iter().filter(|g| !g.items.is_empty()).count();
+        let headed = all > FLAT && all >= services * EACH;
         let mut lines = Vec::new();
         for g in groups.iter() {
             if headed && !g.items.is_empty() {

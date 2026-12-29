@@ -91,10 +91,30 @@ impl Report {
 
 /// `12 ms`, `1.24 s`.
 pub fn ms_label(ms: f64) -> String {
-    if ms < 1000.0 {
-        format!("{} ms", ms.round() as u64)
-    } else {
-        format!("{:.2} s", ms / 1000.0)
+    duration(ms, ["ms", "s", "min", "h"])
+}
+
+/// How long `ms` is, in the `units` for milliseconds to hours, to the two or
+/// three digits that say something.
+pub fn duration(ms: f64, [milli, second, minute, hour]: [&str; 4]) -> String {
+    let s = ms / 1000.0;
+    let whole = |n: u64, of: &str, rest: u64, part: &str| match rest {
+        0 => format!("{n} {of}"),
+        rest => format!("{n} {of} {rest} {part}"),
+    };
+    match ms {
+        ms if ms < 0.5 => format!("<1 {milli}"),
+        ms if ms < 999.5 => format!("{ms:.0} {milli}"),
+        _ if s < 9.995 => format!("{s:.2} {second}"),
+        _ if s < 59.95 => format!("{s:.1} {second}"),
+        _ if s < 3599.5 => {
+            let s = s.round() as u64;
+            whole(s / 60, minute, s % 60, second)
+        }
+        _ => {
+            let m = (s / 60.0).round() as u64;
+            whole(m / 60, hour, m % 60, minute)
+        }
     }
 }
 
@@ -591,6 +611,25 @@ mod tests {
                 message: l.to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_length_of_time_has_the_digits_that_say_something() {
+        let said = [
+            (0.0, "<1 ms"),
+            (0.4, "<1 ms"),
+            (640.4, "640 ms"),
+            (999.7, "1.00 s"),
+            (1_240.0, "1.24 s"),
+            (12_340.0, "12.3 s"),
+            (59_980.0, "1 min"),
+            (71_650.0, "1 min 12 s"),
+            (3_599_800.0, "1 h"),
+            (3_900_000.0, "1 h 5 min"),
+        ];
+        for (ms, right) in said {
+            assert_eq!(ms_label(ms), right);
+        }
     }
 
     #[test]
