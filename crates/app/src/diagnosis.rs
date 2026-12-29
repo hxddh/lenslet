@@ -201,10 +201,18 @@ pub fn explain(
         let mut each = meanwhile(&scope, &run.printed)
             .into_iter()
             .filter_map(|chain| finish(&scope, chain, None, calls, runs, resources));
+        let why = match each.next() {
+            // (Stopped, it may have printed the error it kept meeting.)
+            Some(why) => Some(Diagnosis {
+                waiting: waiting::on(&scope)
+                    .filter(|(last, _)| why.chain[0] == last.seq)
+                    .map(|(_, waiting)| waiting),
+                ..why
+            }),
+            None => stuck(&scope, calls, runs, resources),
+        };
         return Explained {
-            why: each
-                .next()
-                .or_else(|| stuck(&scope, calls, runs, resources)),
+            why,
             others: each.collect(),
             ..Explained::default()
         };

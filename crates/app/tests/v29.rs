@@ -151,7 +151,10 @@ fn says_what_a_command_waits_for() {
                 "another_queue",
                 "waits: Nothing was sent to w04-jobs | This command sent to w04-job.",
             ),
-            ("filtered_out", "waits: The message to w05-done did not reach w05"),
+            (
+                "filtered_out",
+                "waits: The message to w05-done did not reach w05",
+            ),
             (
                 "in_flight",
                 "waits: The message in w06 was received before, and not deleted | It stays hidden until its visibility timeout ends.",
