@@ -6,13 +6,26 @@ use crate::session::Call;
 
 /// Errors a language raises for the code's own mistakes: no call's.
 const OWN: &[&str] = &[
+    "ArgumentError",
+    "ArithmeticException",
+    "ArrayIndexOutOfBoundsException",
     "AssertionError",
     "AttributeError",
+    "ClassCastException",
+    "FrozenError",
     "ImportError",
     "IndexError",
+    "IndexOutOfBoundsException",
+    "InvalidCastException",
     "KeyError",
+    "KeyNotFoundException",
     "ModuleNotFoundError",
     "NameError",
+    "NoMethodError",
+    "NoSuchElementException",
+    "NullPointerException",
+    "NullReferenceException",
+    "NumberFormatException",
     "RangeError",
     "RecursionError",
     "ReferenceError",
@@ -24,7 +37,38 @@ const OWN: &[&str] = &[
 
 /// Whether `code` is an error of the code's own making.
 pub fn own_type(code: &str) -> bool {
-    OWN.contains(&code)
+    // (Java and .NET say the package too.)
+    OWN.contains(&code.rsplit('.').next().unwrap_or(code))
+}
+
+/// The mistake of the code's own a line says a program ended with:
+/// `TypeError: …`, Ruby's `a.rb:9:in 'price': … (NoMethodError)`, `Exception
+/// in thread "main" java.lang.NullPointerException: …`.
+fn ended_of_own(line: &str) -> bool {
+    let line = ["Uncaught ", "Unhandled exception. "]
+        .iter()
+        .find_map(|start| line.strip_prefix(start))
+        .or_else(|| {
+            let (_, rest) = line
+                .strip_prefix("Exception in thread \"")?
+                .split_once("\" ")?;
+            Some(rest)
+        })
+        .unwrap_or(line);
+    let named = line.split([':', ' ']).next().unwrap_or(line);
+    let ruby = || {
+        let (before, kind) = line.strip_suffix(')')?.rsplit_once(" (")?;
+        Some(before.contains(":in ") && own_type(kind))
+    };
+    line.starts_with("panic: ")
+        // (Java says no more where there is no message.)
+        || (own_type(named) && (line.contains(':') || named.contains('.')))
+        || ruby().unwrap_or(false)
+}
+
+/// What a command printed last: from its last traceback on.
+pub fn ending(text: &str) -> &str {
+    &text[text.rfind("Traceback (most recent call last)").unwrap_or(0)..]
 }
 
 /// `text` with each run of blanks one space, as the output is kept.
@@ -90,6 +134,22 @@ pub fn named(text: &str, c: &Call) -> Option<usize> {
         () if start.is_empty() => text.rfind(&format!("{code}: UnknownError")),
         () => None,
     };
+    // Ruby's: `a.rb:3:in 'save': message (Aws::DynamoDB::Errors::Code)`. It
+    // may have an older name for the code: the message is the surer.
+    const RUBY: &str = " (Aws::";
+    let by_class = match start.is_empty() {
+        true if code.is_empty() => None,
+        true => text.rfind(&format!("::Errors::{code})")),
+        false => text
+            .match_indices(&start)
+            .filter(|(at, _)| {
+                let line = text[*at..].lines().next().unwrap_or_default();
+                line.split_once(RUBY)
+                    .is_some_and(|(_, class)| class.contains("::Errors::"))
+            })
+            .map(|(at, _)| at)
+            .last(),
+    };
     // A service the emulator does not have answers in no SDK's terms: the
     // SDK shows the answer itself.
     // (Up to a quote, which it may show escaped.)
@@ -100,6 +160,7 @@ pub fn named(text: &str, c: &Call) -> Option<usize> {
     by_id
         .max(by_name)
         .max(by_code)
+        .max(by_class)
         .max(by_message)
         .max(by_status(text, c))
 }
@@ -154,14 +215,7 @@ pub fn own_error(text: &str, from: usize) -> bool {
         let waiter = after[at..].contains(".WaiterError: ");
         !chained && !another && !waiter
     });
-    traceback
-        || after.lines().skip(usize::from(from > 0)).any(|line| {
-            let line = line.strip_prefix("Uncaught ").unwrap_or(line);
-            line.starts_with("panic: ")
-                || line
-                    .split_once(':')
-                    .is_some_and(|(name, _)| own_type(name.split(' ').next().unwrap_or(name)))
-        })
+    traceback || after.lines().skip(usize::from(from > 0)).any(ended_of_own)
 }
 
 #[cfg(test)]
@@ -195,12 +249,14 @@ mod tests {
             "An error occurred (ResourceNotFoundException) when calling the PutItem operation (reached max retries: 2): Requested resource not found",
             "ResourceNotFoundException: Requested resource not found\n at de_Error",
             "operation error DynamoDB: PutItem, StatusCode: 400, RequestID: 8f1c2d3e-aaaa, api error",
+            "/gems/raise_response_errors.rb:17:in 'call': Requested resource not found (Aws::DynamoDB::Errors::ResourceNotFoundException)\n\tfrom a.rb:3",
         ] {
             assert!(named(text, &put).is_some(), "{text}");
         }
         for text in [
             "",
             "could not save",
+            "save failed: Requested resource not found",
             "An error occurred (ResourceNotFoundException) when calling the GetItem operation: Requested resource not found",
             "An error occurred (ResourceNotFoundException) when calling the PutItem operation: Another message altogether",
         ] {
@@ -223,6 +279,21 @@ mod tests {
         assert!(own_error(&format!("x\n{T} File\nKeyError: 'id'"), 0));
         assert!(own_error("ok\nTypeError: x is not a function", 0));
         assert!(!own_error("saved 3 orders\ncould not save", 0));
+        for own in [
+            "a.rb:9:in '<main>': undefined method 'name' for nil (NoMethodError)",
+            "Exception in thread \"main\" java.lang.NullPointerException: Cannot invoke",
+            "Exception in thread \"main\" java.lang.NullPointerException",
+            "Unhandled exception. System.NullReferenceException: Object reference not set",
+        ] {
+            assert!(own_error(own, 0), "{own}");
+        }
+        for other in [
+            "a.rb:5:in 'rescue in <main>': could not save (RuntimeError)",
+            "Exception in thread \"main\" java.lang.RuntimeException: could not save",
+            "retrying (KeyError)",
+        ] {
+            assert!(!own_error(other, 0), "{other}");
+        }
         assert!(!own_error(
             &format!("x\n{T}botocore.exceptions.WaiterError: Waiter TableExists failed"),
             0

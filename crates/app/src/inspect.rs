@@ -148,7 +148,13 @@ pub async fn handle(
             json_response(
                 StatusCode::OK,
                 json!({
-                    "failed": true,
+                    // (To wait is not yet to fail.)
+                    "failed": diag.waiting.is_none(),
+                    "waiting": diag.waiting.map(|w| json!({
+                        "times": w.times,
+                        "ms": w.ms,
+                        "summary": w.said(false),
+                    })),
                     "run": selected_run.map(run_json),
                     "root": diag.root,
                     "region": diag.region,
@@ -547,11 +553,21 @@ fn cause_of_json(diag: &Diagnosis) -> Value {
             "bucket": m.bucket,
             "deletedBy": m.deleted_by.as_ref().map(|(seq, cmd)| json!({ "seq": seq, "command": cmd })),
             "madeBefore": m.made_before,
+            "region": m.elsewhere.as_ref().map(|(_, there)| there),
+            "reason": match (&m.elsewhere, m.not_ready) {
+                (Some((_, there)), _) => Some(format!("It is in {there}: the code looks in another Region.")),
+                (_, Some(ms)) => Some(format!("Creating it began {ms} ms before: wait for it (the table_exists waiter) before using it.")),
+                _ => None,
+            },
             "like": m.like.iter().map(|r| r.label()).collect::<Vec<_>>(),
             "summary": match &m.bucket {
                 Some(bucket) => format!("No object '{}' in bucket '{bucket}'", m.name),
                 None if m.name.is_empty() => "What it names was not found".to_string(),
-                None => format!("Resource '{}' was not found", m.name),
+                None => match (&m.elsewhere, m.not_ready) {
+                    (Some((asked, _)), _) => format!("Resource '{}' is not in {asked}", m.name),
+                    (_, Some(_)) => format!("Resource '{}' is not ready yet", m.name),
+                    _ => format!("Resource '{}' was not found", m.name),
+                },
             },
         }),
         Cause::TimedOut {
@@ -1027,14 +1043,13 @@ fn print_diagnosis(v: &Value) {
             );
         }
     }
-    if v["failed"].as_bool() != Some(true) {
-        let exit = v["run"]["exit"].as_i64().unwrap_or(0);
+    if v["cause"].is_null() {
         println!(
             "{}",
-            if exit == 0 {
-                "No failures."
-            } else {
-                "No AWS call explains it: see what the command printed."
+            match v["run"]["exit"].as_i64() {
+                None if v["run"].is_object() => "Still running, and nothing to explain so far.",
+                None | Some(0) => "No failures.",
+                Some(_) => "No AWS call explains it: see what the command printed.",
             }
         );
         return;
@@ -1052,6 +1067,9 @@ fn print_diagnosis(v: &Value) {
     );
     if let Some(reason) = v["cause"]["reason"].as_str() {
         println!("  {reason}");
+    }
+    if let Some(said) = v["waiting"]["summary"].as_str() {
+        println!("  {said}");
     }
     // Said beside the cause: the code or the permissions of then.
     let left = &v["cause"]["left"];

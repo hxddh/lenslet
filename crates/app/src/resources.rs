@@ -331,18 +331,27 @@ async fn inventory_region(emulator: &Emulator, region: &str) -> Vec<(&'static st
     }
     add("sqs", queues);
 
-    add(
-        "sns",
-        ask.query("sns", "Action=ListTopics&Version=2010-03-31")
+    let mut topics: Vec<Resource> = ask
+        .query("sns", "Action=ListTopics&Version=2010-03-31")
+        .await
+        .map(|xml| {
+            let arns = tags(&xml, "TopicArn");
+            arns.iter().map(|arn| named_by_arn(arn)).collect()
+        })
+        .unwrap_or_default();
+    // (Of the first page alone it cannot be told.)
+    if !topics.is_empty()
+        && let Some(xml) = ask
+            .query("sns", "Action=ListSubscriptions&Version=2010-03-31")
             .await
-            .map(|xml| {
-                tags(&xml, "TopicArn")
-                    .into_iter()
-                    .map(|arn| named_by_arn(&arn))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    );
+        && !xml.contains("<NextToken>")
+    {
+        let heard = tags(&xml, "TopicArn");
+        for topic in &mut topics {
+            topic.unheard = !heard.contains(&topic.id);
+        }
+    }
+    add("sns", topics);
     add(
         "lambda",
         ask.rest_json("lambda", "GET", "/2015-03-31/functions/")

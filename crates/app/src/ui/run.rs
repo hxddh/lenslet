@@ -23,7 +23,7 @@ use super::{
     ts,
 };
 use crate::{
-    diagnosis::Cause,
+    diagnosis::{Cause, Missing},
     failures::Place,
     session::{Override, OverrideKind, ResourceId},
 };
@@ -574,6 +574,24 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
             "The resource's own policy does not allow the caller",
             "资源自己的策略不允许这个调用者",
         ),
+        Cause::Missing(Missing {
+            name,
+            elsewhere: Some((asked, _)),
+            ..
+        }) => {
+            if zh {
+                format!("{asked} 区域里没有 {name}")
+            } else {
+                format!("{name} is not in {asked}")
+            }
+        }
+        Cause::Missing(m) if m.not_ready.is_some() => {
+            if zh {
+                format!("{} 还没有创建好", m.name)
+            } else {
+                format!("{} is not ready yet", m.name)
+            }
+        }
         Cause::Missing(m) if zh => format!("账户里没有 {}", m.name),
         Cause::Missing(m) => format!("{} is not in this account", m.name),
         Cause::TimedOut {
@@ -665,7 +683,20 @@ fn told(cause: &Cause, message: &str) -> String {
                     "它是在账户回退或更换之前创建的。",
                 ));
             }
-            if !m.like.is_empty() {
+            if let Some((_, there)) = &m.elsewhere {
+                parts.push(if zh {
+                    format!("它在 {there}：代码查的是另一个区域。")
+                } else {
+                    format!("It is in {there}: the code looks in another Region.")
+                });
+            } else if let Some(ms) = m.not_ready {
+                let took = took(ms);
+                parts.push(if zh {
+                    format!("它 {took}前才开始创建。先等它就绪（table_exists 等待器）再使用。")
+                } else {
+                    format!("Creating it began {took} before. Wait for it (the table_exists waiter) before using it.")
+                });
+            } else if !m.like.is_empty() {
                 let like: Vec<String> = m.like.iter().map(ResourceId::label).collect();
                 parts.push(if zh {
                     format!("是不是指 {}？", like.join("、"))
@@ -932,6 +963,9 @@ fn reason_card(
             told = reason;
         }
     }
+    if let Some(waiting) = &diagnosis.waiting {
+        told = format!("{told}\n{}", waiting.said(zh())).trim().to_string();
+    }
     let guessed = diagnosis.unsure && !diagnosis.quiet();
     if guessed && !tests.is_empty() {
         // Likely this test's: its error does not say.
@@ -958,7 +992,12 @@ fn reason_card(
         .px(px(18.0))
         .py(px(15.0))
         .rounded(card_radius())
-        .bg(red_bg())
+        // (To wait is not yet to fail.)
+        .bg(if diagnosis.waiting.is_some() {
+            selected_bg()
+        } else {
+            red_bg()
+        })
         .when(!tests.is_empty(), |card| {
             let names = named(tests.iter().map(|t| &*t.name));
             card.child(note(names).pb(px(6.0)).selectable(true))

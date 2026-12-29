@@ -28,6 +28,7 @@ pub mod session;
 pub mod shell;
 pub mod suite;
 mod ui;
+pub mod waiting;
 pub mod windows;
 
 pub use ui::App;

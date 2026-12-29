@@ -64,6 +64,12 @@ inside AWS:
   the statement a resource's policy needs). Rewind and Run Again puts the
   account back as it was before the run, in seconds, and runs the command
   again; the run says what changed since it last ran.
+- **Stuck? What it waits for.** A command that never ends asks AWS the same
+  thing over and over. Lenslet says what, and why it does not come: the
+  table's name has a typo and the error was swallowed, the item goes by
+  another key, the message was published to a topic nothing is subscribed to.
+  It says so while the command runs, and after you stop it. Of a worker with
+  nothing to do it says nothing.
 - **What the last try left.** The code is right now, and still fails: the
   table is there already, the message is an old one, the function still runs
   the code from before. Lenslet says which command left it and when, and one

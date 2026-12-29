@@ -241,6 +241,8 @@ pub struct Resource {
     /// The functions that take a queue's messages (its event source
     /// mappings).
     pub consumers: Vec<String>,
+    /// A topic nothing is subscribed to.
+    pub unheard: bool,
 }
 
 impl Resource {

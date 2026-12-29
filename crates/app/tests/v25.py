@@ -145,8 +145,17 @@ def r7_mapping_disabled():
     table("r7tb"); q = queue("r7tb"); fn("r7f", writes("r7tb"), "sqs:*", "dynamodb:*"); mapping(ARN % ("sqs", "r7tb"), "r7f", Enabled=False); c("sqs").send_message(QueueUrl=q, MessageBody="1"); items("r7tb")
 def r8_other_s3_event():
     table("r8tb"); fn("r8f", writes("r8tb"), "dynamodb:*"); notify("r8b", "r8f"); c("s3").put_object(Bucket="r8b", Key="a", Body=b""); items("r8tb"); c("dynamodb").delete_item(TableName="r8tb", Key={"id": {"S": "1"}}); c("s3").delete_object(Bucket="r8b", Key="a"); items("r8tb")
+def taken(q):
+    """Wait for the trigger to have the message, however slow the machine."""
+    for _ in range(60):
+        time.sleep(0.5)
+        a = c("sqs").get_queue_attributes(QueueUrl=q, AttributeNames=["ApproximateNumberOfMessages"])
+        if a["Attributes"]["ApproximateNumberOfMessages"] == "0":
+            return
+
+
 def r9_queue_taken_by_trigger():
-    q = queue("r9"); fn("r9f", "def handler(e,c): pass", "sqs:*"); mapping(ARN % ("sqs", "r9"), "r9f"); c("sqs").send_message(QueueUrl=q, MessageBody="1"); time.sleep(2); got(q)
+    q = queue("r9"); fn("r9f", "def handler(e,c): pass", "sqs:*"); mapping(ARN % ("sqs", "r9"), "r9f"); c("sqs").send_message(QueueUrl=q, MessageBody="1"); taken(q); got(q)
 def r10_no_rule_matches_kind():
     q = queue("r10"); rule("r10", ARN % ("sqs", "r10"), {"source": ["shop"], "detail-type": ["OrderPlaced"]}); c("events").put_events(Entries=[{"Source": "shop", "DetailType": "order placed", "Detail": "{}"}]); got(q)
 def r11_query_wrong_region_empty():

@@ -1,3 +1,35 @@
+# Lenslet 29.0.0
+
+A command that hangs prints no error. Lenslet now says what it waits for, and
+why that does not come.
+
+## A command that does not end
+- **When it asks the same thing over and over and is answered the same, the
+  run says so, and why**: a table's name with a typo behind a swallowed error,
+  an item that goes by another key, a message still hidden or filtered out, a
+  function that failed before it wrote the result.
+- **New reasons for an empty queue**: what was published went to a topic
+  nothing is subscribed to, or was sent to a queue with a name like it.
+- It is said while the command runs, and stays after Ctrl+C. Waiting is not
+  shown as a failure, and nothing is said of a worker that only has nothing to
+  do.
+- A command that kept trying and then gave up with an error of its own is
+  told what it kept failing at.
+- `lenslet diagnosis` says the same, and no longer “No failures” of a command
+  that still runs.
+
+## Said right
+- **A table in another Region**: “orders is not in eu-west-1. It is in
+  us-east-1”. It used to ask “Did you mean orders?”.
+- **A table that was only just created** is not ready yet. It used to read “not
+  in this account”.
+- **Ruby**: the call an error names is the reason, no longer only a possible
+  one. **Ruby, Java and .NET**: a mistake of the code's own (a nil, a null) is
+  no longer put down to a call that failed before it and was handled.
+
+## Underneath
+- **AWS Emulator v1.0.1425** (it was v1.0.1414).
+
 # Lenslet 28.0.0
 
 You put the code right, run it again, and it still fails: of what the last try
