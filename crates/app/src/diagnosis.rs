@@ -93,6 +93,9 @@ pub enum Cause {
     /// API Gateway refused the request before your integration saw it: no
     /// such route, or its authorizer said no.
     ApiGateway { status: u16 },
+    /// The function behind the route ran, and returned what API Gateway
+    /// cannot make an answer of.
+    BadAnswer { function: String, what: Malformed },
     /// A message, an event or a notification AWS did not pass on, and the fix
     /// where one lets it through. No call failed of it.
     Undelivered { what: Undelivered, fix: Option<Fix> },
@@ -131,6 +134,106 @@ pub struct Missing {
     pub elsewhere: Option<(String, String)>,
     /// Resources of the same kind with names like it.
     pub like: Vec<ResourceId>,
+    /// The object that is there, when its key was asked for as an S3 event
+    /// spells it.
+    pub encoded: Option<String>,
+}
+
+impl Missing {
+    /// What became of it, or what may have been meant; empty when nothing of
+    /// either is known.
+    pub fn told(&self, zh: bool) -> String {
+        let mut parts = Vec::new();
+        if let Some(key) = &self.encoded {
+            parts.push(match zh {
+                true => format!("“{key}”就在那里：S3 事件里的键是编码过的，先解码再用（Python 用 unquote_plus）。"),
+                false => format!("“{key}” is there: a key in an S3 event is encoded. Decode it first (unquote_plus in Python)."),
+            });
+        }
+        if let Some((_, command)) = &self.deleted_by {
+            let by = command.as_deref().unwrap_or(match zh {
+                true => "终端以外的调用",
+                false => "a call outside the terminal",
+            });
+            parts.push(match zh {
+                true => format!("它被“{by}”删掉了。"),
+                false => format!("“{by}” deleted it."),
+            });
+        } else if self.made_before.is_some() {
+            parts.push(match zh {
+                true => "它是在账户回退或更换之前创建的。".into(),
+                false => "It was made before the account was rewound or replaced.".into(),
+            });
+        }
+        if let Some((_, there)) = &self.elsewhere {
+            parts.push(match zh {
+                true => format!("它在 {there}：代码查的是另一个区域。"),
+                false => format!("It is in {there}: the code looks in another Region."),
+            });
+        } else if let Some(ms) = self.not_ready {
+            let units = match zh {
+                true => ["毫秒", "秒", "分", "小时"],
+                false => ["ms", "s", "min", "h"],
+            };
+            let took = crate::functions::duration(ms as f64, units);
+            parts.push(match zh {
+                true => format!("它 {took}前才开始创建。先等它就绪（table_exists 等待器）再使用。"),
+                false => format!("Creating it began {took} before. Wait for it (the table_exists waiter) before using it."),
+            });
+        } else if !self.like.is_empty() && self.encoded.is_none() {
+            let like: Vec<String> = self.like.iter().map(ResourceId::label).collect();
+            parts.push(match zh {
+                true => format!("是不是指 {}？", like.join("、")),
+                false => format!("Did you mean {}?", like.join(", ")),
+            });
+        }
+        parts.join(if zh { "" } else { " " })
+    }
+}
+
+/// What is wrong with what a function returned to API Gateway.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Malformed {
+    NotAnObject,
+    NoStatus,
+    Body,
+    Other,
+}
+
+impl Malformed {
+    fn of(answer: &str) -> Self {
+        let answer: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
+        if !answer.is_object() {
+            Malformed::NotAnObject
+        } else if answer["statusCode"].is_null() {
+            Malformed::NoStatus
+        } else if !answer["body"].is_string() && !answer["body"].is_null() {
+            Malformed::Body
+        } else {
+            Malformed::Other
+        }
+    }
+
+    pub fn told(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Malformed::NotAnObject, false) => {
+                "It has to be an object with a statusCode and a body."
+            }
+            (Malformed::NotAnObject, true) => "返回的必须是带 statusCode 和 body 的对象。",
+            (Malformed::NoStatus, false) => "It has no statusCode.",
+            (Malformed::NoStatus, true) => "里面没有 statusCode。",
+            (Malformed::Body, false) => {
+                "Its body has to be a string: turn it into JSON text first."
+            }
+            (Malformed::Body, true) => "body 必须是字符串：先把它转成 JSON 文本。",
+            (Malformed::Other, false) => {
+                "It may hold only statusCode, headers, multiValueHeaders, body and isBase64Encoded, each of its own type."
+            }
+            (Malformed::Other, true) => {
+                "里面只能有 statusCode、headers、multiValueHeaders、body 和 isBase64Encoded，且类型要对。"
+            }
+        }
+    }
 }
 
 /// Why a command failed: of itself, or of each test of its that did.
@@ -285,7 +388,7 @@ fn stuck(
     } else if let Some(call) = withheld(scope).or_else(|| grumbling(scope)) {
         (above(call, scope), None)
     } else {
-        let quiet = crate::quiet::of(last, scope, calls, runs, resources)?;
+        let quiet = crate::quiet::of(last, scope, calls, runs, resources, "")?;
         (vec![last.seq], Some(Told::Quiet(quiet)))
     };
     let why = finish(scope, chain, told, calls, runs, resources)?;
@@ -558,7 +661,7 @@ fn reason(
     if let Some(call) = grumbling(scope) {
         return Some((above(call, scope), None));
     }
-    if let Some((seq, quiet)) = crate::quiet::found(scope, calls, runs, resources) {
+    if let Some((seq, quiet)) = crate::quiet::found(scope, calls, runs, resources, said) {
         return Some((vec![seq], Some(Told::Quiet(quiet))));
     }
     let (seq, left) = crate::left::found(scope, calls, runs)?;
@@ -996,6 +1099,18 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
             .headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("x-amzn-errortype"));
+        // The function ran and did not fail: it is what it returned.
+        let ran = calls.iter().find(|c| {
+            call.id != 0 && c.parent == Some(call.id) && c.operation == "Invoke" && !c.failed()
+        });
+        if let (true, 500 | 502, Some(ran)) = (named, status, ran)
+            && let Some(function) = name_of(ran)
+        {
+            return Cause::BadAnswer {
+                function,
+                what: Malformed::of(&ran.response.body),
+            };
+        }
         // An HTTP API names nothing: it has two answers of its own, given
         // without calling anything.
         let own = matches!(
@@ -1157,7 +1272,17 @@ fn missing(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) 
             }
         }
         like.truncate(3);
+        // As an event spells it: a space is a `+`, the rest in percents.
+        let plain = lenslet_core::wire::percent_decode_query(&key);
+        let encoded = (plain != key
+            && earlier()
+                .filter(|c| c.generation == call.generation)
+                .filter(puts)
+                .filter_map(|c| object_of(c))
+                .any(|(b, k)| b == bucket && k == plain))
+        .then_some(plain);
         return Missing {
+            encoded,
             deleted_by: earlier()
                 .filter(|c| c.generation == call.generation)
                 .filter(deletes)
@@ -1211,6 +1336,7 @@ fn missing(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) 
         .filter(|r| r.name == name && r.region != id.region)
         .and_then(|r| Some((id.region.clone()?, r.region.clone()?)));
     Missing {
+        encoded: None,
         not_ready,
         elsewhere,
         name,

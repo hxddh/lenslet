@@ -1,3 +1,42 @@
+# Lenslet 31.0.0
+
+A search that finds nothing is no error, so nothing says why. Lenslet now does.
+
+## Found nothing, and why
+When a command fails after a read that came back empty, or without all it was
+asked for, the run says what may be why:
+- **DynamoDB**: what the condition asks for and what the items have there
+  (`pk = "USER#1"`, written as `"user#1"`), an attribute they do not have or
+  that goes by a name like it, a number compared with text, an item that is not
+  in the index, an attribute the index leaves out, a key a batch did not find,
+  a limit that counted before the filter.
+- **S3**: no key begins with the prefix (`/2026/`), and the keys that are there.
+- **Kinesis and triggers**: a stream read from its end, or a trigger made after
+  the write it was to pass on.
+- **Systems Manager and logs**: parameters further down the path, a name
+  `GetParameters` left out, a filter in other capitals.
+
+Where the calls do not settle it, Lenslet says nothing.
+
+## Told better
+- A function behind API Gateway that ran, but returned what API Gateway cannot
+  use: Lenslet said the request never reached it. It now says what is wrong
+  with the answer.
+- An object an S3 event names by an encoded key (`my+cat.jpg`): Lenslet says
+  the object is there, and to decode the key.
+- A command that went to AWS itself instead of Lenslet: the run says so.
+  Version 1 of the AWS CLI does this for SQS, RDS and EMR, whatever endpoint is
+  set; AWS refuses it, as the terminal's keys are not real ones.
+- `lenslet diagnosis` says who deleted what is missing, as the window does.
+
+## Underneath
+- Native Shell 0.12.0: a name cut short shows whole under the pointer, and
+  programs in the terminal can use the mouse (Shift selects text). On Linux the
+  window opens at the size you left it.
+- macOS: the window's ground is a plain color. Its see-through material was
+  drawn again on every frame.
+- AWS Emulator 1.0.1523.
+
 # Lenslet 30.0.0
 
 Nothing new to learn: what was there is right more often, and reads better.

@@ -636,6 +636,12 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
         Cause::YourApi { status } => format!("Your own API answered {status}"),
         Cause::ApiGateway { status } if zh => format!("API Gateway 拒绝了请求（{status}）"),
         Cause::ApiGateway { status } => format!("API Gateway refused the request ({status})"),
+        Cause::BadAnswer { function, .. } if zh => {
+            format!("API Gateway 用不了 {function} 返回的内容")
+        }
+        Cause::BadAnswer { function, .. } => {
+            format!("API Gateway cannot use what {function} returned")
+        }
         Cause::Undelivered { what, .. } => crate::delivery::title(what, zh),
         Cause::Printed { function, .. } if zh => {
             format!("没有调用失败，但 {function} 打印了这些")
@@ -671,50 +677,10 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
 fn told(cause: &Cause, message: &str) -> String {
     let zh = zh();
     match cause {
-        Cause::Missing(m) => {
-            let mut parts = Vec::new();
-            if let Some((_, command)) = &m.deleted_by {
-                let by = command
-                    .clone()
-                    .unwrap_or_else(|| t("a call outside the terminal", "终端以外的调用").into());
-                parts.push(if zh {
-                    format!("它被“{by}”删掉了。")
-                } else {
-                    format!("“{by}” deleted it.")
-                });
-            } else if m.made_before.is_some() {
-                parts.push(ts(
-                    "It was made before the account was rewound or replaced.",
-                    "它是在账户回退或更换之前创建的。",
-                ));
-            }
-            if let Some((_, there)) = &m.elsewhere {
-                parts.push(if zh {
-                    format!("它在 {there}：代码查的是另一个区域。")
-                } else {
-                    format!("It is in {there}: the code looks in another Region.")
-                });
-            } else if let Some(ms) = m.not_ready {
-                let took = took(ms);
-                parts.push(if zh {
-                    format!("它 {took}前才开始创建。先等它就绪（table_exists 等待器）再使用。")
-                } else {
-                    format!("Creating it began {took} before. Wait for it (the table_exists waiter) before using it.")
-                });
-            } else if !m.like.is_empty() {
-                let like: Vec<String> = m.like.iter().map(ResourceId::label).collect();
-                parts.push(if zh {
-                    format!("是不是指 {}？", like.join("、"))
-                } else {
-                    format!("Did you mean {}?", like.join(", "))
-                });
-            }
-            if parts.is_empty() {
-                message.to_string()
-            } else {
-                parts.join(t(" ", ""))
-            }
-        }
+        Cause::Missing(m) => match m.told(zh) {
+            said if said.is_empty() => message.to_string(),
+            said => said,
+        },
         // The title says all of it; the message is beside.
         Cause::NotAllowed { role: Some(_), .. } => String::new(),
         Cause::KnownGap { title, .. } => title.to_string(),
@@ -729,6 +695,7 @@ fn told(cause: &Cause, message: &str) -> String {
             "It never reached your integration: check the route, its method and its authorizer.",
             "请求没有到达你的集成：检查路由、方法和授权方。",
         ),
+        Cause::BadAnswer { what, .. } => what.told(zh).into(),
         Cause::Throttled { .. } => ts("The SDK retried, then gave up.", "SDK 重试之后放弃了。"),
         _ => message.to_string(),
     }

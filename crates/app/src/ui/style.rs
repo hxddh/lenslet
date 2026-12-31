@@ -66,11 +66,12 @@ pub fn bar() -> AdaptiveColor {
     AdaptiveColor::rgb(0xb0aeec, 0x6461b4)
 }
 
-/// The window's ground, which the panes lie on. macOS and Windows show the
-/// window's own material there.
+/// The window's ground, which the panes lie on. Windows shows the window's own
+/// material there; on macOS one as large as the window is composited again on
+/// every frame, which scrolling pays for.
 pub fn ground() -> AdaptiveColor {
     match os() {
-        Os::MacOs | Os::Windows => clear(),
+        Os::Windows => clear(),
         _ => AdaptiveColor::rgb(0xf0f0f4, 0x121217),
     }
 }

@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::{
     delivery,
     diagnosis::name_of,
+    empty::{self, Empty},
     session::{Call, Group, ResourceId, Run},
 };
 
@@ -39,6 +40,11 @@ pub enum Quiet {
     Unheard { queue: String, topic: String },
     /// Nothing was sent to the queue; the command sent to one named like it.
     SentElsewhere { queue: String, to: String },
+    /// The trigger was made after what it would have passed on was written,
+    /// and starts at what comes next.
+    Late { function: String, source: String },
+    /// A search found nothing, or not all of it.
+    Empty(Empty),
 }
 
 impl Quiet {
@@ -66,6 +72,11 @@ impl Quiet {
             Quiet::Unheard { topic, .. } => format!("The topic {topic} has no subscription"),
             Quiet::SentElsewhere { queue, .. } if zh => format!("没有消息发到 {queue}"),
             Quiet::SentElsewhere { queue, .. } => format!("Nothing was sent to {queue}"),
+            Quiet::Late { function, .. } if zh => format!("{function} 的触发器建得太晚"),
+            Quiet::Late { function, .. } => {
+                format!("The trigger of {function} was made after the write")
+            }
+            Quiet::Empty(empty) => empty.title(zh),
         }
     }
 
@@ -111,6 +122,17 @@ impl Quiet {
             }
             Quiet::SentElsewhere { to, .. } if zh => format!("这个命令发到的是 {to}。"),
             Quiet::SentElsewhere { to, .. } => format!("This command sent to {to}."),
+            Quiet::Late { source, .. } if zh => {
+                format!(
+                    "它从 LATEST 开始，之前写进 {source} 的不会交给它：先建触发器，或用 TRIM_HORIZON。"
+                )
+            }
+            Quiet::Late { source, .. } => {
+                format!(
+                    "It starts at LATEST: what {source} got before is not passed on. Make it first, or start at TRIM_HORIZON."
+                )
+            }
+            Quiet::Empty(empty) => empty.reason(zh),
         }
     }
 }
@@ -120,20 +142,31 @@ fn pick(zh: bool, en: &str, said: &str) -> String {
 }
 
 /// What the last thing `scope` read says of why it found nothing, else that a
-/// trigger it relied on is off: the call that shows it, and what it is.
+/// trigger it relied on is off or came late: the call that shows it, and what
+/// it is. `said` is what the command died of.
 pub fn found(
     scope: &[&Arc<Call>],
     calls: &[Arc<Call>],
     runs: &[Run],
     resources: &[Group],
+    said: &str,
 ) -> Option<(usize, Quiet)> {
     // (Tests clean up after themselves.)
     let last = scope
         .iter()
         .rfind(|c| !c.internal && c.undelivered.is_none() && !c.operation.starts_with("Delete"));
-    last.filter(|c| !c.failed())
-        .and_then(|c| Some((c.seq, of(c, scope, calls, runs, resources)?)))
-        .or_else(|| off(scope, calls))
+    let read = last
+        .filter(|c| !c.failed())
+        .and_then(|c| Some((c.seq, of(c, scope, calls, runs, resources, said)?)));
+    let late = last.is_some_and(|c| !c.failed() && empty::nothing(c));
+    // (That nothing wrote what was read may be the trigger's doing.)
+    match read {
+        Some((_, Quiet::NoItem { ref written, .. })) if written.is_empty() => {
+            trigger(scope, calls, late).or(read)
+        }
+        Some(_) => read,
+        None => trigger(scope, calls, late),
+    }
 }
 
 /// What is known of why `call`, of `scope`, found nothing.
@@ -143,8 +176,9 @@ pub fn of(
     calls: &[Arc<Call>],
     runs: &[Run],
     resources: &[Group],
+    said: &str,
 ) -> Option<Quiet> {
-    read(call, calls, runs).or_else(|| never_sent(call, scope, calls, runs, resources))
+    read(call, calls, runs, said).or_else(|| never_sent(call, scope, calls, runs, resources))
 }
 
 /// Where what `scope` meant for the queue `call` read went instead.
@@ -163,7 +197,7 @@ fn never_sent(
     let got = |c: &Arc<Call>| {
         c.operation.starts_with("SendMessage") || (c.operation == "ReceiveMessage" && received(c))
     };
-    if before(call, calls, runs).any(got) {
+    if before(call, calls, runs, Some(&this)).any(got) {
         return None;
     }
     let sent = |service: &str, verb: &str| {
@@ -203,13 +237,16 @@ pub(crate) fn json(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_default()
 }
 
-fn read(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Quiet> {
-    let request = json(&call.request.body);
+fn read(call: &Call, calls: &[Arc<Call>], runs: &[Run], said: &str) -> Option<Quiet> {
+    if let Some(quiet) = empty::of(call, calls, runs, said) {
+        return Some(quiet);
+    }
     let what = name_of(call)?;
     match (call.service.as_str(), call.operation.as_str()) {
-        ("dynamodb", "GetItem") => no_item(call, &what, &request, calls, runs),
-        ("dynamodb", "Scan" | "Query") => {
-            (call.more && request["Limit"].is_null()).then_some(Quiet::OnePage { what })
+        ("dynamodb", "GetItem") if no_item_in(call) => {
+            let key = json(&call.request.body)["Key"].take();
+            let names: Vec<String> = key.as_object()?.keys().cloned().collect();
+            no_item(call, &what, &key_of(&key, &names)?, &names, calls, runs)
         }
         ("s3", "ListObjectsV2" | "ListObjects") => {
             (call.more && !call.path.contains("max-keys=")).then_some(Quiet::OnePage { what })
@@ -219,21 +256,22 @@ fn read(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Quiet> {
     }
 }
 
-/// The calls before `call` that went to the same thing and were not undone
-/// before it, the latest first.
-fn before<'a>(
+/// The calls before `call` that went to `id` (to anything, when not said) and
+/// were not undone before it, the latest first.
+pub(crate) fn before<'a>(
     call: &'a Call,
     calls: &'a [Arc<Call>],
     runs: &'a [Run],
+    id: Option<&ResourceId>,
 ) -> impl Iterator<Item = &'a Arc<Call>> + use<'a> {
-    let id = name_of(call).map(|name| ResourceId::of_call(call, &name));
+    let id = id.cloned();
     calls.iter().rev().filter(move |c| {
         c.seq < call.seq
             && (c.generation == call.generation
                 || runs.iter().any(|r| Some(r.id) == c.run && !r.undone))
             && !c.failed()
             && c.undelivered.is_none()
-            && id.as_ref().is_some_and(|id| c.touches(id))
+            && id.as_ref().is_none_or(|id| c.touches(id))
     })
 }
 
@@ -280,22 +318,21 @@ pub(crate) fn no_item_in(call: &Call) -> bool {
     answer.is_object() && answer["Item"].is_null()
 }
 
-fn no_item(
+/// No item of `table` has the key `wanted`, of the attributes `names`: what
+/// was written there.
+pub(crate) fn no_item(
     call: &Call,
     table: &str,
-    request: &Value,
+    wanted: &str,
+    names: &[String],
     calls: &[Arc<Call>],
     runs: &[Run],
 ) -> Option<Quiet> {
-    if !no_item_in(call) {
-        return None;
-    }
-    let names: Vec<String> = request["Key"].as_object()?.keys().cloned().collect();
-    let wanted = key_of(&request["Key"], &names)?;
+    let id = ResourceId::of_call(call, table);
     let mut gone: Vec<String> = Vec::new();
     let mut written: Vec<String> = Vec::new();
-    for c in before(call, calls, runs).take(500) {
-        for (key, put) in changes(c, table, &names) {
+    for c in before(call, calls, runs, Some(&id)).take(500) {
+        for (key, put) in changes(c, table, names) {
             // (The latest first: what was deleted since is not there.)
             if gone.contains(&key) || written.contains(&key) {
                 continue;
@@ -304,14 +341,14 @@ fn no_item(
         }
     }
     // It was there, and has expired or was deleted some other way.
-    if written.contains(&wanted) {
+    if written.iter().any(|k| k == wanted) {
         return None;
     }
-    written.sort_by_key(|k| !crate::diagnosis::alike(k, &wanted));
+    written.sort_by_key(|k| !crate::diagnosis::alike(k, wanted));
     written.truncate(3);
     Some(Quiet::NoItem {
         table: table.into(),
-        key: wanted,
+        key: wanted.into(),
         written,
     })
 }
@@ -322,7 +359,8 @@ pub(crate) fn received(call: &Call) -> bool {
 }
 
 fn no_message(call: &Call, queue: String, calls: &[Arc<Call>], runs: &[Run]) -> Option<Quiet> {
-    let earlier: Vec<_> = before(call, calls, runs).take(500).collect();
+    let id = ResourceId::of_call(call, &queue);
+    let earlier: Vec<_> = before(call, calls, runs, Some(&id)).take(500).collect();
     let at = earlier
         .iter()
         .position(|c| c.operation.starts_with("SendMessage"))?;
@@ -364,56 +402,64 @@ fn no_message(call: &Call, queue: String, calls: &[Arc<Call>], runs: &[Run]) -> 
     })
 }
 
-/// A disabled trigger of something `scope` sent to.
-fn off(scope: &[&Arc<Call>], calls: &[Arc<Call>]) -> Option<(usize, Quiet)> {
+/// A trigger of something `scope` sent to that did not pass it on: it is
+/// disabled, or `late`, where nothing came of it, made after what was sent.
+fn trigger(scope: &[&Arc<Call>], calls: &[Arc<Call>], late: bool) -> Option<(usize, Quiet)> {
+    struct Mapping {
+        id: String,
+        source: String,
+        function: String,
+        on: bool,
+        /// When it was made, if it starts at what comes next.
+        latest: Option<usize>,
+    }
     let generation = scope.last()?.generation;
-    // Each mapping by its id: what it reads, what it invokes, whether it is on.
-    let mut mappings: Vec<(String, String, String, bool)> = Vec::new();
+    let mut mappings: Vec<Mapping> = Vec::new();
     for c in calls
         .iter()
         .filter(|c| c.service == "lambda" && c.generation == generation && !c.failed())
         .filter(|c| c.operation.ends_with("EventSourceMapping"))
     {
-        let answer = json(&c.response.body);
+        let (asked, answer) = (json(&c.request.body), json(&c.response.body));
         let said = |name: &str| answer[name].as_str().unwrap_or_default().to_string();
         let id = said("UUID");
-        let on = json(&c.request.body)["Enabled"].as_bool();
+        let on = asked["Enabled"].as_bool();
         match c.operation.as_str() {
-            "CreateEventSourceMapping" => mappings.push((
+            "CreateEventSourceMapping" => mappings.push(Mapping {
                 id,
-                said("EventSourceArn"),
-                delivery::name(&said("FunctionArn")).to_string(),
-                on.unwrap_or(true),
-            )),
+                source: said("EventSourceArn"),
+                function: delivery::name(&said("FunctionArn")).to_string(),
+                on: on.unwrap_or(true),
+                latest: (asked["StartingPosition"] == "LATEST").then_some(c.seq),
+            }),
             "UpdateEventSourceMapping" => {
-                if let (Some(m), Some(on)) = (mappings.iter_mut().find(|m| m.0 == id), on) {
-                    m.3 = on;
+                if let (Some(m), Some(on)) = (mappings.iter_mut().find(|m| m.id == id), on) {
+                    m.on = on;
                 }
             }
-            "DeleteEventSourceMapping" => mappings.retain(|m| m.0 != id),
+            "DeleteEventSourceMapping" => mappings.retain(|m| m.id != id),
             _ => {}
         }
     }
-    mappings
-        .iter()
-        .filter(|m| !m.3)
-        .find_map(|(_, source, function, _)| {
-            let name = delivery::name(source);
-            let sent = scope.iter().rfind(|c| {
-                c.service == delivery::service(source)
-                    && c.undelivered.is_none()
-                    && !c.failed()
-                    && ["Send", "Put", "Update", "BatchWrite", "TransactWrite"]
-                        .iter()
-                        .any(|verb| c.operation.starts_with(verb))
-                    && name_of(c).as_deref() == Some(name)
-            })?;
-            Some((
-                sent.seq,
-                Quiet::Off {
-                    function: function.clone(),
-                    source: name.to_string(),
-                },
-            ))
-        })
+    mappings.into_iter().find_map(|m| {
+        let source = delivery::name(&m.source).to_string();
+        let sent = scope.iter().rfind(|c| {
+            c.service == delivery::service(&m.source)
+                && c.undelivered.is_none()
+                && !c.failed()
+                && ["Send", "Put", "Update", "BatchWrite", "TransactWrite"]
+                    .iter()
+                    .any(|verb| c.operation.starts_with(verb))
+                && name_of(c).or_else(|| empty::stream(c)).as_deref() == Some(&source)
+        })?;
+        let function = m.function;
+        let quiet = if !m.on {
+            Quiet::Off { function, source }
+        } else if late && m.latest.is_some_and(|made| sent.seq < made) {
+            Quiet::Late { function, source }
+        } else {
+            return None;
+        };
+        Some((sent.seq, quiet))
+    })
 }

@@ -261,7 +261,10 @@ fn says_what_is_known_of_a_read_that_found_nothing() {
             "r1_get_missing_item",
             "GetItem: r1tb has no item with id=\"0-1\" Written to it: id=\"o-1\".",
         ),
-        ("r2_number_as_text", "nothing"),
+        (
+            "r2_number_as_text",
+            "Scan: n in r2tb is of another type than asked for It is stored as a Number and compared with a String, which never match.",
+        ),
         (
             "r3_one_page",
             "Scan: Only one page of r3tb was read The answer says there is more: ask again from where it ended, or use a paginator.",
@@ -288,7 +291,10 @@ fn says_what_is_known_of_a_read_that_found_nothing() {
             "r10_no_rule_matches_kind",
             "PutEvents > SendMessage: The event does not match the rule r10, so it did not reach r10",
         ),
-        ("r11_query_wrong_region_empty", "nothing"),
+        (
+            "r11_query_wrong_region_empty",
+            "ListObjectsV2: No object in r11b begins with “orders/” Written to it: Orders/1.",
+        ),
         (
             "r12_other_item_written",
             "GetItem: r12 has no item with id=\"1\" Written to it: id=\"order#1\".",

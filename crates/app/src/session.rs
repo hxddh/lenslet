@@ -318,6 +318,18 @@ impl Run {
     pub fn own_key_calls(&self) -> usize {
         self.own_keys.iter().map(|(_, n)| n).sum()
     }
+
+    /// Whether a call of its went to AWS itself, which knows no key of the
+    /// terminal's: something in it says its own endpoint.
+    pub fn reached_aws(&self) -> bool {
+        [
+            "InvalidClientTokenId",
+            "UnrecognizedClientException",
+            "InvalidAccessKeyId",
+        ]
+        .iter()
+        .any(|code| self.printed.contains(code))
+    }
 }
 
 /// A call from outside that changed the account, kept as it was sent, so
