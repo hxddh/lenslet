@@ -385,6 +385,7 @@ fn run_json(r: &Run) -> Value {
         "endedMs": r.ended_ms,
         "exit": r.exit,
         "undone": r.undone,
+        "reachedAws": r.reached_aws(),
         // Made while it ran with access keys that are not the terminal's:
         // perhaps its own, but not counted as its.
         "ownKeyCalls": r.own_key_calls(),
@@ -555,11 +556,7 @@ fn cause_of_json(diag: &Diagnosis) -> Value {
             "deletedBy": m.deleted_by.as_ref().map(|(seq, cmd)| json!({ "seq": seq, "command": cmd })),
             "madeBefore": m.made_before,
             "region": m.elsewhere.as_ref().map(|(_, there)| there),
-            "reason": match (&m.elsewhere, m.not_ready) {
-                (Some((_, there)), _) => Some(format!("It is in {there}: the code looks in another Region.")),
-                (_, Some(ms)) => Some(format!("Creating it began {ms} ms before: wait for it (the table_exists waiter) before using it.")),
-                _ => None,
-            },
+            "reason": Some(m.told(false)).filter(|said| !said.is_empty()),
             "like": m.like.iter().map(|r| r.label()).collect::<Vec<_>>(),
             "summary": match &m.bucket {
                 Some(bucket) => format!("No object '{}' in bucket '{bucket}'", m.name),
@@ -613,6 +610,12 @@ fn cause_of_json(diag: &Diagnosis) -> Value {
             "kind": "api_gateway",
             "status": status,
             "summary": format!("API Gateway refused the request ({status}) before your integration: check the route, its method and its authorizer"),
+        }),
+        Cause::BadAnswer { function, what } => json!({
+            "kind": "bad_answer",
+            "function": function,
+            "summary": format!("API Gateway cannot use what {function} returned"),
+            "reason": what.told(false),
         }),
         Cause::Undelivered { what, fix } => json!({
             "kind": "Undelivered",
@@ -1056,6 +1059,8 @@ fn print_diagnosis(v: &Value) {
             match v["run"]["exit"].as_i64() {
                 None if v["run"].is_object() => "Still running, and nothing to explain so far.",
                 None | Some(0) => "No failures.",
+                Some(_) if v["run"]["reachedAws"] == true =>
+                    "It called AWS itself, which refused the terminal's keys: something sets an endpoint of its own (version 1 of the AWS CLI does for SQS, RDS and EMR). Add --endpoint-url $AWS_ENDPOINT_URL.",
                 Some(_) => "No AWS call explains it: see what the command printed.",
             }
         );

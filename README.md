@@ -41,7 +41,9 @@ inside AWS:
   by an earlier command, the function ran out of time. When no call failed
   and the command did, it says what was kept from arriving and why, shows
   the error a function printed and went on from, or says what is known of the
-  last read (another key, a delayed message, only one page). In a run of
+  last read (another key or type, an index without the item, a prefix no
+  object begins with, a stream read from its end, a delayed message, only one
+  page). In a run of
   tests (pytest, unittest, Jest, Vitest, Mocha, `node:test`, `go test`) each
   failed test has its own reason. Beside it is the line of your code it came
   from: press it to read it there. Run again, and it says which are fixed,

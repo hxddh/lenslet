@@ -1264,7 +1264,7 @@ pub fn App() -> impl IntoElement {
     // Room for the sidebar, the calls with their filters, the inspector and
     // the terminal: smaller, the calls had no room left.
     attributes.min_size = Some(Some(size(px(960.0), px(600.0))));
-    if matches!(os(), Os::MacOs | Os::Windows) {
+    if os() == Os::Windows {
         attributes.backdrop = Some(Backdrop::Sidebar);
     }
     // One window, the app: closing it quits Lenslet on every platform (the
@@ -1275,10 +1275,7 @@ pub fn App() -> impl IntoElement {
         .id("main")
         .title("Lenslet")
         .default_size(size(px(1320.0), px(840.0)))
-        // Linux restores the frame it saved as the content's size, so the
-        // window came back a few points smaller at each launch: there it
-        // opens at its default size.
-        .restore_bounds(os() != Os::Linux)
+        .restore_bounds(true)
         .attributes(attributes)
         .on_close_press(|_| {
             if let Some(engine) = ENGINE.get() {

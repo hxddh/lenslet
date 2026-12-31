@@ -567,7 +567,20 @@ pub fn empty(ui: Ui) -> impl IntoElement {
                 ),
             );
         }
+        let reached_aws = |id| {
+            ui.snap.with(|s| {
+                let run = s.runs.iter().find(|r| r.id == id);
+                run.is_some_and(crate::session::Run::reached_aws)
+            })
+        };
         match run {
+            Some(id) if reached_aws(id) => (
+                ts("It called AWS itself", "它调用了真正的 AWS"),
+                ts(
+                    "AWS refused it, as the terminal's keys are Lenslet's. Something sets an endpoint of its own: version 1 of the AWS CLI does for SQS, RDS and EMR. Use version 2, or add --endpoint-url $AWS_ENDPOINT_URL.",
+                    "终端里的密钥只属于 Lenslet，所以 AWS 拒绝了它。有东西自己指定了地址：AWS CLI 第 1 版的 SQS、RDS 和 EMR 命令就会这样。请用第 2 版，或加上 --endpoint-url $AWS_ENDPOINT_URL。",
+                ),
+            ),
             Some(_) => (
                 ts("No calls yet from this command", "没有收到这条命令的调用"),
                 ts(
