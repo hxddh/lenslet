@@ -128,9 +128,13 @@ pub fn named(text: &str, c: &Call) -> Option<usize> {
     }
     // JavaScript's, Go's, Java's: `Code: message`.
     // (JavaScript has words of its own for an answer without a message.)
+    // PHP's: `Code (client): message`.
     let by_code = match () {
         () if code.is_empty() => None,
-        () if start.len() >= 8 => text.rfind(&format!("{code}: {start}")),
+        () if start.len() >= 8 => ["", " (client)", " (server)"]
+            .iter()
+            .filter_map(|side| text.rfind(&format!("{code}{side}: {start}")))
+            .max(),
         () if start.is_empty() => text.rfind(&format!("{code}: UnknownError")),
         () => None,
     };
@@ -150,6 +154,13 @@ pub fn named(text: &str, c: &Call) -> Option<usize> {
             .map(|(at, _)| at)
             .last(),
     };
+    // The message alone, as code prints it that leaves out the rest.
+    let alone = || {
+        text.rmatch_indices(&start)
+            .map(|(at, _)| at)
+            .find(|at| !of_another(&text[..*at]))
+    };
+    let alone = (start.len() >= 16).then(alone).flatten();
     // A service the emulator does not have answers in no SDK's terms: the
     // SDK shows the answer itself.
     // (Up to a quote, which it may show escaped.)
@@ -158,11 +169,38 @@ pub fn named(text: &str, c: &Call) -> Option<usize> {
         .then(|| text.rfind(start))
         .flatten();
     by_id
+        .max(alone)
         .max(by_name)
         .max(by_code)
         .max(by_class)
         .max(by_message)
         .max(by_status(text, c))
+}
+
+/// Whether `before` a message is the code or the operation of a call: another
+/// one's, as the call's own are looked for by themselves.
+fn of_another(before: &str) -> bool {
+    let Some(before) = before.trim_end().strip_suffix(':') else {
+        return false;
+    };
+    if before.ends_with(" operation")
+        || before.ends_with("(client)")
+        || before.ends_with("(server)")
+    {
+        return true;
+    }
+    let line = before.lines().last().unwrap_or_default();
+    if line.contains(" operation (reached max retries: ") && line.ends_with(')') {
+        return true;
+    }
+    let (rest, name) = before
+        .rsplit_once(char::is_whitespace)
+        .unwrap_or(("", before));
+    name.chars().all(char::is_alphanumeric)
+        && name.chars().filter(|c| c.is_uppercase()).count() > 1
+        // (An error of the program's own, around the call's.)
+        && !name.ends_with("Error")
+        && !rest.ends_with("Uncaught")
 }
 
 /// Where `text` last says a plain HTTP request (a presigned URL's) was
@@ -249,6 +287,11 @@ mod tests {
             "An error occurred (ResourceNotFoundException) when calling the PutItem operation (reached max retries: 2): Requested resource not found",
             "ResourceNotFoundException: Requested resource not found\n at de_Error",
             "operation error DynamoDB: PutItem, StatusCode: 400, RequestID: 8f1c2d3e-aaaa, api error",
+            // What the error says, and nothing else of it.
+            "save failed: Requested resource not found",
+            "Error: Requested resource not found",
+            "ResourceNotFoundException (client): Requested resource not found",
+            "PHP Fatal error:  Uncaught RuntimeException: Requested resource not found",
             "/gems/raise_response_errors.rb:17:in 'call': Requested resource not found (Aws::DynamoDB::Errors::ResourceNotFoundException)\n\tfrom a.rb:3",
         ] {
             assert!(named(text, &put).is_some(), "{text}");
@@ -256,7 +299,7 @@ mod tests {
         for text in [
             "",
             "could not save",
-            "save failed: Requested resource not found",
+            "TableGone: Requested resource not found",
             "An error occurred (ResourceNotFoundException) when calling the GetItem operation: Requested resource not found",
             "An error occurred (ResourceNotFoundException) when calling the PutItem operation: Another message altogether",
         ] {

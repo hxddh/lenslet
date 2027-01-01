@@ -38,7 +38,10 @@ inside AWS:
   on the chain from that call to the failure at the bottom of it (an upload,
   the function it set off, the table write that function was denied) and what
   that failure says: the role is missing a permission, the table was deleted
-  by an earlier command, the function ran out of time. When no call failed
+  by an earlier command, the function ran out of time. A request AWS refused
+  for a mistake in it says which: the key the table has and the one that was
+  given, the condition that was not met and what was there, the part of the
+  transaction. When no call failed
   and the command did, it says what was kept from arriving and why, shows
   the error a function printed and went on from, or says what is known of the
   last read (another key or type, an index without the item, a prefix no
@@ -57,9 +60,9 @@ inside AWS:
   it happened, failures in red: press one to open it. Each call in the list
   has its place on the same scale: what ran side by side and what waited on
   what.
-- **Your code or the emulator?** When a call fails, Lenslet says whether
-  AWS Emulator is known to differ from AWS there, from the emulator's own
-  list of what it does not do yet, with a link to the issue.
+- **Your code or the emulator?** When a call fails because AWS Emulator
+  cannot do it yet, by the emulator's own list, Lenslet says so, with a link
+  to the issue. Any other refusal is taken for what it says.
 - **Fix it, then go back and run it again.** A function denied by its role?
   One click allows the role what it needed (and when a Deny, a boundary or
   the resource's own policy is in the way, Lenslet says which, and gives

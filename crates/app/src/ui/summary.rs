@@ -81,7 +81,7 @@ impl Reason {
             tests: Vec::new(),
             place: None,
             thrown: call(diagnosis.root)
-                .filter(|_| matches!(diagnosis.cause, Cause::Other) && !diagnosis.quiet())
+                .filter(|_| matches!(diagnosis.cause, Cause::Other(_)) && !diagnosis.quiet())
                 .and_then(|c| crate::functions::thrown(c))
                 .map(|thrown| Thrown {
                     // (The file at hand may not be the code that ran.)
@@ -471,6 +471,9 @@ fn known_by(why: &Diagnosis, calls: &[Arc<Call>]) -> String {
     }
     if let Cause::Quiet(quiet) = &why.cause {
         said.push_str(&quiet.title(false).replace(char::is_numeric, "#"));
+    }
+    if let Cause::Refused(refused) = &why.cause {
+        said.push_str(refused.kind);
     }
     if let Some(left) = why.left_over() {
         said.push_str(&left.title(false).replace(char::is_numeric, "#"));

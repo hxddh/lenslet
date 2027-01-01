@@ -15,6 +15,7 @@ use crate::{
     fixes::Fix,
     left::Left,
     quiet::Quiet,
+    refused::Refused,
     session::{Call, Group, ResourceId, Run},
     waiting::{self, Waiting},
 };
@@ -111,8 +112,11 @@ pub enum Cause {
     NotEmulated,
     /// AWS Emulator is known to differ from AWS here, with this very error.
     KnownGap { title: &'static str, url: String },
-    /// Nothing more to say than the error itself.
-    Other,
+    /// What is wrong with the request.
+    Refused(Refused),
+    /// Nothing more to say than the error itself: in AWS's words, where they
+    /// are few.
+    Other(String),
 }
 
 /// Why what a call named is not there.
@@ -689,9 +693,9 @@ fn finish(
     let unsure = told.is_some();
     let (cause, left) = match told {
         Some(Told::Quiet(quiet)) => (Cause::Quiet(quiet), None),
-        Some(Told::Left(left)) => (Cause::Other, Some(left)),
+        Some(Told::Left(left)) => (Cause::Other(String::new()), Some(left)),
         _ => match crate::left::met(call, calls, runs) {
-            Some(left) => (Cause::Other, Some(left)),
+            Some(left) => (Cause::Other(String::new()), Some(left)),
             None => {
                 let cause = cause(call, calls, runs, resources);
                 let steps: Vec<_> = chain
@@ -1008,32 +1012,6 @@ fn undelivered(what: &Undelivered, calls: &[Arc<Call>], resources: &[Group]) -> 
     }
 }
 
-/// Whether an error is about what was given itself (a name too short, a value
-/// out of its range): AWS says the same, whatever the emulator is known to
-/// get wrong with that error's code.
-fn about_the_input(code: &str, message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    code == "InvalidBucketName"
-        // A condition of the caller's own that was not met.
-        || code == "ConditionalCheckFailedException"
-        || message.contains("conditionalcheckfailed")
-        || [
-            "length greater than",
-            "length less than",
-            "member must",
-            "at least",
-            "at most",
-            "characters long",
-            "must be between",
-            "must be greater than",
-            "must be less than",
-            "regular expression",
-            "is not valid",
-        ]
-        .iter()
-        .any(|said| message.contains(said))
-}
-
 /// The errors that say what a call named is not there.
 const MISSING: &[&str] = &[
     "NoSuchBucket",
@@ -1072,7 +1050,7 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
         };
     }
     let Some(failure) = call.failure.as_ref() else {
-        return Cause::Other;
+        return Cause::Other(String::new());
     };
     let message = failure.message.as_deref().unwrap_or_default();
     let code = failure.code.as_str();
@@ -1125,6 +1103,11 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
             Cause::YourApi { status }
         };
     }
+    if !MISSING.contains(&code) || call.service == "kinesis" {
+        if let Some(refused) = crate::refused::of(call, calls, runs) {
+            return Cause::Refused(refused);
+        }
+    }
     if MISSING.contains(&code) {
         return Cause::Missing(missing(call, calls, runs, resources));
     }
@@ -1152,16 +1135,32 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
             fix: visibility(call, message, calls, resources),
         };
     }
-    if let Some(known) = crate::gaps::known(&call.service, &call.operation, Some(code))
-        && known.exact
-        && !about_the_input(code, message)
-    {
+    if let Some(known) = crate::gaps::known(&call.service, &call.operation, code) {
         return Cause::KnownGap {
             title: known.title,
             url: known.url,
         };
     }
-    Cause::Other
+    Cause::Other(words(call, message))
+}
+
+/// What AWS said of a request it refused, where that is short enough to be a
+/// title. (What a function died of is its own.)
+fn words(call: &Call, message: &str) -> String {
+    const LONG: usize = 140;
+    let message = message.trim();
+    let said = [
+        "1 validation error detected: ",
+        "One or more parameter values were invalid: ",
+    ]
+    .iter()
+    .fold(message, |m, start| m.strip_prefix(start).unwrap_or(m))
+    .trim_end_matches('.');
+    let function = call.service == "lambda" && call.operation.starts_with("Invoke");
+    if function || call.status < 400 || said.contains('\n') || said.chars().count() > LONG {
+        return String::new();
+    }
+    said.into()
 }
 
 /// The resource a call named, from its target (`table/orders · id="1"`,
@@ -1779,7 +1778,11 @@ mod tests {
             ("KeyError", "'bathroom'"),
             ("ValueError", "over the memory limit of the plan"),
         ] {
-            assert_eq!(invoke(late.clone(), code, message), Cause::Other, "{code}");
+            assert_eq!(
+                invoke(late.clone(), code, message),
+                Cause::Other(String::new()),
+                "{code}"
+            );
         }
         // Out of memory, and cut off while it struggled: memory is the cause.
         let full = crate::functions::Report {

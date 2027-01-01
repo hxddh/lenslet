@@ -144,13 +144,14 @@ fn message(engine: &Engine, d: &Diagnosis) -> String {
 #[ignore = "needs LENSLET_PYTHON with boto3"]
 fn explains_the_calls_that_fail() {
     let engine = Engine::start(0).expect("start the engine");
-    let other = |c: &Cause| matches!(c, Cause::Other);
+    let other = |c: &Cause| matches!(c, Cause::Other(_));
+    let refused = |c: &Cause| matches!(c, Cause::Refused(_));
 
     let (_, d) = explains(&engine, "code_error", other);
     assert!(message(&engine, &d).contains("KeyError"), "{d:?}");
-    let (_, d) = explains(&engine, "no_module", other);
+    let (_, d) = explains(&engine, "no_module", refused);
     assert!(message(&engine, &d).contains("requests"), "{d:?}");
-    let (_, d) = explains(&engine, "bad_handler", other);
+    let (_, d) = explains(&engine, "bad_handler", refused);
     assert!(message(&engine, &d).contains("main"), "{d:?}");
     explains(&engine, "timeout", |c| {
         matches!(c, Cause::TimedOut { timeout_s: 1, .. })
@@ -160,9 +161,9 @@ fn explains_the_calls_that_fail() {
         unreachable!()
     };
     assert_eq!(m.like.first().map(|r| r.name.as_str()), Some("orders05"));
-    let (_, d) = explains(&engine, "wrong_key", other);
+    let (_, d) = explains(&engine, "wrong_key", refused);
     assert!(message(&engine, &d).contains("key"), "{d:?}");
-    let (_, d) = explains(&engine, "reserved_word", other);
+    let (_, d) = explains(&engine, "reserved_word", refused);
     assert!(message(&engine, &d).contains("reserved"), "{d:?}");
     let (_, d) = explains(&engine, "wrong_region", |c| matches!(c, Cause::Missing(_)));
     let Cause::Missing(m) = &d.cause else {
@@ -170,7 +171,7 @@ fn explains_the_calls_that_fail() {
     };
     assert_eq!(m.like.first().map(|r| r.name.as_str()), Some("table08"));
     // A name too short is the script's mistake, not the emulator's.
-    explains(&engine, "short_bucket", other);
+    explains(&engine, "short_bucket", refused);
     explains(&engine, "short_table", other);
 
     // The execution leads to the function that failed in it.

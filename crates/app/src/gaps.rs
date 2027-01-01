@@ -3,41 +3,48 @@
 
 include!(concat!(env!("OUT_DIR"), "/gaps.rs"));
 
-/// The known gaps of a call's operation.
+/// The errors that say the emulator cannot do it. Any other is given for a
+/// mistake of the caller's too, far more often than for one of the emulator's:
+/// that an issue names it there says nothing of this call.
+const OWN: &[&str] = &[
+    "413",
+    "InternalFailure",
+    "InternalServerError",
+    "InvalidAction",
+    "InvalidRuntimeException",
+    "NotImplemented",
+    "UnknownOperationException",
+    "UnknownService",
+    "UnsupportedOperation",
+    "UnsupportedOperationException",
+];
+
+/// What the emulator is known not to do.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Known {
-    /// One of them names the very error the call got.
-    pub exact: bool,
-    /// The most telling one: the exact one, else the most severe.
     pub title: &'static str,
     /// Its issue in the emulator's repository.
     pub url: String,
-    /// How many issues the operation has.
-    pub count: usize,
 }
 
-/// The emulator's known gaps in `operation` of `service` (Lenslet's names),
-/// for a call that failed with `code`.
-pub fn known(service: &str, operation: &str, code: Option<&str>) -> Option<Known> {
+/// The emulator's most severe known gap in `operation` of `service`
+/// (Lenslet's names) that answers with `code`.
+pub fn known(service: &str, operation: &str, code: &str) -> Option<Known> {
+    if !OWN.contains(&code) {
+        return None;
+    }
     let start = GAPS.partition_point(|g| (g.0, g.1) < (service, operation));
-    let rows: Vec<_> = GAPS[start..]
+    let best = GAPS[start..]
         .iter()
         .take_while(|g| g.0 == service && g.1 == operation)
-        .collect();
-    let exact =
-        |g: &&(&str, &str, &str, u8, &str, &str)| code.is_some_and(|c| !g.2.is_empty() && g.2 == c);
-    let best = rows.iter().min_by_key(|g| (!exact(g), g.3))?;
-    let mut files: Vec<_> = rows.iter().map(|g| g.5).collect();
-    files.sort_unstable();
-    files.dedup();
+        .filter(|g| g.2 == code)
+        .min_by_key(|g| g.3)?;
     Some(Known {
-        exact: exact(best),
         title: best.4,
         url: format!(
             "https://github.com/aws/aws-emulator/blob/{COMMIT}/issues/things-that-do-not-work/{}",
             best.5
         ),
-        count: files.len(),
     })
 }
 
@@ -51,12 +58,20 @@ mod tests {
             GAPS.windows(2)
                 .all(|w| (w[0].0, w[0].1) <= (w[1].0, w[1].1))
         );
-        if let Some(g) = GAPS.first() {
-            let found = known(g.0, g.1, Some(g.2)).expect("listed");
-            assert!(found.count >= 1);
-            assert!(found.url.ends_with(".md"));
-        }
-        assert_eq!(known("s3", "NoSuchOperationAnywhere", None), None);
+        let g = GAPS.iter().find(|g| g.2 == "NotImplemented").expect("one");
+        let found = known(g.0, g.1, g.2).expect("listed");
+        assert!(found.url.ends_with(".md"));
+        assert_eq!(
+            known("s3", "NoSuchOperationAnywhere", "NotImplemented"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_mistake_of_the_callers_is_not_the_emulators() {
+        let g = GAPS.iter().find(|g| g.2 == "ValidationException");
+        let g = g.expect("an issue that names it");
+        assert_eq!(known(g.0, g.1, g.2), None);
     }
 
     #[test]

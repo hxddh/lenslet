@@ -49,7 +49,11 @@ jobs:
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 --test v29 --test v30 --test v31 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 --test v29 --test v30 --test v31 --test v32 -- --ignored --nocapture
+      # Node's and Go's SDKs print their errors in words of their own. (Both
+      # are on the runner.)
+      - run: npm install --no-audit --no-fund --prefix crates/app/tests/v32/node
+      - run: cargo test --locked -p lenslet --test v32_sdks -- --ignored --nocapture
       - run: cargo build --release --locked -p lenslet
       - name: The window starts and serves AWS
         run: |
@@ -87,7 +91,7 @@ jobs:
       - name: End to end (the call tree; rewind, grants, saved accounts; 20.0 & 21.0)
         env:
           LENSLET_PYTHON: python
-        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 --test v29 --test v30 --test v31 -- --ignored --nocapture
+        run: cargo test --locked -p lenslet --test chain --test rewind --test lens --test v21 --test v23 --test v24 --test v25 --test v28 --test v29 --test v30 --test v31 --test v32 -- --ignored --nocapture
 
   macos-app:
     runs-on: macos-latest

@@ -1091,8 +1091,11 @@ fn redrive(policy: &str, zh: bool) -> Option<String> {
 /// A resource's address as your code is given it: the account answers
 /// itself with a host of its own.
 pub fn address(id: &str) -> String {
-    match id.strip_prefix("https://localhost/") {
-        Some(path) => format!("{}/{path}", engine().endpoint()),
+    // (`localhost`, or a queue's `sqs.us-east-1.localhost`.)
+    let own = |(host, _): &(&str, &str)| *host == "localhost" || host.ends_with(".localhost");
+    let parts = id.strip_prefix("https://").and_then(|r| r.split_once('/'));
+    match parts.filter(own) {
+        Some((_, path)) => format!("{}/{path}", engine().endpoint()),
         None => id.to_string(),
     }
 }
