@@ -1796,10 +1796,16 @@ impl Session {
             Basis::Without(key) => inner.log_without(key)?,
         };
         let last_run = match &mut inner.meanwhile {
-            // The account's own history has what changed it so far.
             Some(m) => {
-                if !matches!(basis, Basis::Saved(_)) {
-                    m.sent.clear();
+                match basis {
+                    // Its history ends before the run: of what was written
+                    // since it was asked for, it has only what stays.
+                    Basis::BeforeRun(_) => {
+                        m.sent.retain(|s| s.grant.is_none() && s.fix.is_none());
+                    }
+                    // The account's own history has what changed it so far.
+                    Basis::Without(_) => m.sent.clear(),
+                    Basis::Saved(_) => {}
                 }
                 m.last_run
             }
@@ -2384,6 +2390,16 @@ mod tests {
         let _ = session.keep(sent(now_ms()), session.generation() - 1);
         let log = rewind(one).expect("rewind");
         assert_eq!(log.len(), 1, "only the grant");
+        // What your code writes once a rewind is asked for, before it has
+        // begun, is not of the run undone.
+        let three = session.start_run("three".into());
+        let _ = session.keep(sent(now_ms()), session.generation());
+        session.end_run(0);
+        session.begin_rebuild();
+        let _ = session.keep(sent(now_ms()), session.generation());
+        session.rebuild(Basis::BeforeRun(three)).expect("a rewind");
+        assert_eq!(session.meanwhile().unwrap().len(), 1, "what came after");
+        session.give_up_rebuild();
         // A new account has none.
         session.fresh();
         assert!(session.grants_for("fn-role").is_empty());

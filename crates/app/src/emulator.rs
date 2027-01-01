@@ -307,6 +307,12 @@ impl Emulator {
             (built.router.clone(), pin())
         };
         let invocation = request.uri().path().ends_with("/invocations");
+        // (The address it was asked at, where that is this machine's.)
+        let host = request.headers().get(http::header::HOST).cloned();
+        let asked = host
+            .filter(|h| crate::server::loopback_host(Some(h)))
+            .and_then(|h| Some(format!("http://{}", h.to_str().ok()?)))
+            .unwrap_or_else(|| self.endpoint.to_string());
         let work = async move { router.handle_request(request).await };
         // A panic in a service answers 500 instead of taking the window down.
         let task = match id {
@@ -314,7 +320,7 @@ impl Emulator {
             None => tokio::spawn(work),
         };
         let response = match task.await {
-            Ok(response) => localize(response, &self.endpoint, invocation),
+            Ok(response) => localize(response, &self.endpoint, &asked, invocation),
             Err(_) => http::Response::builder()
                 .status(500)
                 .header("content-type", "application/json")
@@ -377,16 +383,21 @@ const URL_FIELDS: &[&str] = &[
 fn localize(
     response: http::Response<Bytes>,
     endpoint: &str,
+    asked: &str,
     invocation: bool,
 ) -> http::Response<Bytes> {
     let (mut parts, body) = response.into_parts();
-    let port = endpoint.rsplit(':').next().unwrap_or_default();
+    let at = At {
+        endpoint,
+        port: endpoint.rsplit(':').next().unwrap_or_default(),
+        asked,
+    };
     for name in [http::header::LOCATION, http::header::CONTENT_LOCATION] {
         if let Some(local) = parts
             .headers
             .get(&name)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| local_url(v, endpoint, port))
+            .and_then(|v| local_url(v, &at))
             .and_then(|v| http::HeaderValue::from_str(&v).ok())
         {
             parts.headers.insert(name, local);
@@ -402,13 +413,13 @@ fn localize(
     let document = !invocation && !parts.headers.contains_key(http::header::ETAG);
     let text = std::str::from_utf8(&body).ok().filter(|_| document);
     let local = match text {
-        Some(text) if kind.contains("json") => localize_json(text, endpoint, port).map(Bytes::from),
-        Some(text) if kind.contains("xml") => localize_xml(text, endpoint, port).map(Bytes::from),
+        Some(text) if kind.contains("json") => localize_json(text, &at).map(Bytes::from),
+        Some(text) if kind.contains("xml") => localize_xml(text, &at).map(Bytes::from),
         // Smithy RPCv2 CBOR: the same fields, each string at its new length.
         _ if document && kind.contains("cbor") => {
             lenslet_core::cbor::map_values(&body, &|key, text| {
                 key.filter(|k| URL_FIELDS.contains(k))
-                    .and_then(|_| local_url(text, endpoint, port))
+                    .and_then(|_| local_url(text, &at))
             })
             .filter(|out| *out != body)
             .map(Bytes::from)
@@ -425,22 +436,39 @@ fn localize(
     http::Response::from_parts(parts, body)
 }
 
+/// Where Lenslet is.
+struct At<'a> {
+    endpoint: &'a str,
+    port: &'a str,
+    /// The address the call was sent to, which its sender can reach.
+    asked: &'a str,
+}
+
 /// `url` naming Lenslet, when the emulator made it up: [`UNSERVED_URL_BASE`],
 /// or `https://` and a loopback host on Lenslet's `port`.
-fn local_url(url: &str, endpoint: &str, port: &str) -> Option<String> {
+fn local_url(url: &str, at: &At) -> Option<String> {
     if let Some(rest) = url.strip_prefix(UNSERVED_URL_BASE)
         && (rest.is_empty() || rest.starts_with(['/', '?']))
     {
-        return Some(format!("{endpoint}{rest}"));
+        return Some(format!("{}{rest}", at.endpoint));
     }
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?']).next().unwrap_or(rest);
     let (_, on) = authority.rsplit_once(':')?;
     let host = http::HeaderValue::from_str(authority).ok()?;
-    (on == port && crate::server::loopback_host(Some(&host))).then(|| format!("http://{rest}"))
+    if on != at.port || !crate::server::loopback_host(Some(&host)) {
+        return None;
+    }
+    // A queue's is at `sqs.us-east-1.localhost`, a name not every machine
+    // finds: where the call was made is found.
+    let queue = authority.starts_with("sqs.") && authority.contains(".localhost:");
+    Some(match queue {
+        true => format!("{}{}", at.asked, &rest[authority.len()..]),
+        false => format!("http://{rest}"),
+    })
 }
 
-fn localize_json(text: &str, endpoint: &str, port: &str) -> Option<String> {
+fn localize_json(text: &str, at: &At) -> Option<String> {
     use serde_json::Value;
     fn walk(value: &mut Value, url: bool, f: &dyn Fn(&str) -> Option<String>) -> bool {
         match value {
@@ -455,12 +483,12 @@ fn localize_json(text: &str, endpoint: &str, port: &str) -> Option<String> {
         }
     }
     let mut value: Value = serde_json::from_str(text).ok()?;
-    walk(&mut value, false, &|s| local_url(s, endpoint, port))
+    walk(&mut value, false, &|s| local_url(s, at))
         .then(|| serde_json::to_string(&value).ok())
         .flatten()
 }
 
-fn localize_xml(text: &str, endpoint: &str, port: &str) -> Option<String> {
+fn localize_xml(text: &str, here: &At) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
     let mut rest = text;
@@ -484,7 +512,7 @@ fn localize_xml(text: &str, endpoint: &str, port: &str) -> Option<String> {
         };
         let value = &rest[open..open + end];
         out.push_str(&rest[..open]);
-        match local_url(value, endpoint, port) {
+        match local_url(value, here) {
             Some(local) => {
                 out.push_str(&local);
                 changed = true;
@@ -618,6 +646,7 @@ mod tests {
                 r#"{"QueueUrl":"https://[::1]:4510/000000000000/jobs","Note":"https://127.0.0.1:4510/x"}"#,
             ),
             endpoint,
+            endpoint,
             false,
         );
         assert_eq!(r.headers()["location"], "http://shop.localhost:4510/a.txt");
@@ -631,12 +660,22 @@ mod tests {
                 "<R><QueueUrls>https://emulator.invalid/0/q</QueueUrls><QueueUrl>https://localhost:4510/0/q</QueueUrl><Body>https://localhost:4510/0/q</Body></R>",
             ),
             endpoint,
+            endpoint,
             false,
         );
         assert_eq!(
             r.body(),
             "<R><QueueUrls>http://127.0.0.1:4510/0/q</QueueUrls><QueueUrl>http://localhost:4510/0/q</QueueUrl><Body>https://localhost:4510/0/q</Body></R>"
         );
+        // A queue's host is one not every machine finds.
+        let queue = r#"{"QueueUrl":"https://sqs.us-east-1.localhost:4510/0/jobs"}"#;
+        let r = localize(
+            response("application/x-amz-json-1.0", queue),
+            endpoint,
+            "http://[::1]:4510",
+            false,
+        );
+        assert_eq!(r.body(), r#"{"QueueUrl":"http://[::1]:4510/0/jobs"}"#);
         // CBOR: the URL rewritten in place, at its new length.
         let url = "https://localhost:4510/000000000000/jobs";
         let mut cbor = vec![0xa1, 0x68];
@@ -648,6 +687,7 @@ mod tests {
                 .header("content-type", "application/cbor")
                 .body(Bytes::from(cbor))
                 .unwrap(),
+            endpoint,
             endpoint,
             false,
         );
@@ -684,7 +724,7 @@ mod tests {
                 false,
             ),
         ] {
-            let r = localize(response(kind, body), endpoint, invocation);
+            let r = localize(response(kind, body), endpoint, endpoint, invocation);
             assert_eq!(r.body(), body);
         }
     }

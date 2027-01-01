@@ -20,6 +20,7 @@ pub mod observe;
 pub mod printed;
 pub mod project;
 pub mod quiet;
+pub mod refused;
 pub mod replay;
 pub mod resource_id;
 pub mod resources;

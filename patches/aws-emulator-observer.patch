@@ -743,7 +743,7 @@ index 1e00c0a70..061409620 100644
 +    smithy_server_runtime::observer::mismatches(
 +        &policy,
 +        |path| match &source {
-+            Source::Attributes(_) => match source.property(path.first()?)?.as_slice() {
++            Source::Attributes(_) => match source.read(path.first()?).0?.as_slice() {
 +                [one] => Some(one.clone()),
 +                many => Some(Value::Array(many.to_vec())),
 +            },

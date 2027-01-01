@@ -95,6 +95,19 @@ pub async fn handle(
             // every call only when there are no runs yet.
             let explained =
                 crate::diagnosis::explain(&snap.calls, selected_run, &snap.runs, &snap.resources);
+            let told = |diag: &Diagnosis| {
+                let mut said = cause_json(diag);
+                // (What a function died of has no words of AWS's.)
+                if said["summary"] == "Call failed"
+                    && let Some(call) = snap.calls.iter().find(|c| c.seq == diag.root)
+                    && let Some(f) = &call.failure
+                {
+                    let what = crate::diagnosis::name_of(call);
+                    let what = what.as_deref().unwrap_or(&call.operation);
+                    said["summary"] = json!(format!("{what} failed: {}", f.code));
+                }
+                said
+            };
             let diag = explained
                 .why
                 .filter(|_| selected_run.is_some() || run_param.is_none());
@@ -108,9 +121,9 @@ pub async fn handle(
                         "file": test.place.as_ref().map(|p| &p.file),
                         "line": test.place.as_ref().map(|p| p.line),
                         "root": why.as_ref().map(|d| d.root),
-                        "cause": why.as_ref().map(cause_json),
+                        "cause": why.as_ref().map(told),
                         "certain": why.as_ref().map(|d| !d.unsure),
-                        "also": test.also.iter().map(cause_json).collect::<Vec<_>>(),
+                        "also": test.also.iter().map(told).collect::<Vec<_>>(),
                     })
                 })
                 .collect();
@@ -160,13 +173,13 @@ pub async fn handle(
                     "root": diag.root,
                     "region": diag.region,
                     "chain": chain,
-                    "cause": cause_json(&diag),
+                    "cause": told(&diag),
                     "certain": !diag.unsure,
                     "functionLogs": function_logs,
                     "tests": tests,
                     "others": explained.others.iter().map(|d| json!({
                         "root": d.root,
-                        "cause": cause_json(d),
+                        "cause": told(d),
                     })).collect::<Vec<_>>(),
                 }),
             )
@@ -646,9 +659,15 @@ fn cause_of_json(diag: &Diagnosis) -> Value {
             "url": url,
             "summary": format!("Known AWS Emulator gap: {title}"),
         }),
-        Cause::Other => json!({
+        Cause::Refused(refused) => json!({
+            "kind": "refused",
+            "what": refused.kind,
+            "summary": refused.title(false),
+            "reason": Some(refused.reason(false)).filter(|r| !r.is_empty()),
+        }),
+        Cause::Other(words) => json!({
             "kind": "other",
-            "summary": "Call failed",
+            "summary": if words.is_empty() { "Call failed" } else { words },
         }),
     }
 }

@@ -42,13 +42,21 @@ impl Place {
             None if file.is_absolute() => file.to_path_buf(),
             None => return None,
         };
-        path.is_file().then_some(path)
+        // (A JVM names the package's folder, not where the sources are.)
+        let within = || {
+            let mut each = SOURCES
+                .iter()
+                .map(|from| dir.map(|d| d.join(from).join(file)));
+            each.find_map(|p| p.filter(|p| p.is_file()))
+        };
+        path.is_file().then_some(path).or_else(within)
     }
 }
 
 /// The files whose lines are read as places.
 const CODE: &[&str] = &[
-    ".py", ".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx", ".go",
+    ".py", ".js", ".cjs", ".mjs", ".jsx", ".ts", ".cts", ".mts", ".tsx", ".go", ".java", ".kt",
+    ".rb", ".php",
 ];
 
 /// Where code that is not yours lives.
@@ -64,11 +72,64 @@ const OTHERS: &[&str] = &[
     "node:",
     "internal/",
     "_testmain.go",
+    "/gems/",
+    "/lib/ruby/",
+    "vendor/",
 ];
+
+/// And the packages of it, as a JVM's stack names them.
+const PACKAGES: &[&str] = &[
+    "java.",
+    "javax.",
+    "jdk.",
+    "sun.",
+    "kotlin.",
+    "kotlinx.",
+    "software.amazon.",
+    "com.amazonaws.",
+    "io.netty.",
+    "org.apache.",
+    "org.gradle.",
+    "org.junit.",
+    "org.springframework.",
+    "reactor.",
+];
+
+/// Where a JVM project keeps its packages.
+const SOURCES: &[&str] = &[
+    "src/main/java",
+    "src/test/java",
+    "src/main/kotlin",
+    "src/test/kotlin",
+    "src",
+];
+
+/// The file of a JVM's `at shop.Orders.save(Orders.java:9)`, by its package:
+/// `shop/Orders.java`. `None` when it is not yours.
+fn of_package(line: &str, file: &str) -> Option<String> {
+    let (method, _) = line.strip_prefix("at ")?.split_once('(')?;
+    // (`java.base/java.util...`, `app//shop.Orders...`.)
+    let method = method.rsplit('/').next()?;
+    if PACKAGES.iter().any(|p| method.starts_with(p)) {
+        return None;
+    }
+    let class = method.rsplit_once('.')?.0;
+    let package = class.rsplit_once('.').map_or("", |(package, _)| package);
+    Some(match package {
+        "" => file.into(),
+        package => format!("{}/{file}", package.replace('.', "/")),
+    })
+}
 
 /// The place a line of a traceback names, if it is in your code.
 pub fn place(line: &str) -> Option<Place> {
     let (file, number) = named_in(line)?;
+    if file.ends_with(".java") || file.ends_with(".kt") {
+        return Some(Place {
+            file: of_package(line, file)?,
+            line: number,
+        });
+    }
     // (Windows'.)
     let slashed = file.replace('\\', "/");
     // (A logger's name is before its file: `shop:shop.py:3`.)
@@ -95,6 +156,11 @@ fn named_in(line: &str) -> Option<(&str, u32)> {
         .and_then(|l| l.split_once("\", line "))
     {
         return Some((file, number(rest)?));
+    }
+    // PHP's: `#3 /shop/orders.php(9): save()`.
+    if let Some((before, rest)) = line.split_once(".php(") {
+        let from = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        return Some((&line[from..before.len() + 4], number(rest)?));
     }
     line.match_indices(':').find_map(|(at, _)| {
         let before = &line[..at];
@@ -132,18 +198,46 @@ pub fn last_place(printed: &str) -> Option<Place> {
         }
         return known;
     }
-    // A stack is a run of `at …` lines; Go's follows `goroutine 1`.
-    let mut stack = false;
-    let mut go = false;
+    // A stack is a run of `at …` lines; Go's follows `goroutine 1`. Java's
+    // goes on with what it was caused by, which is nearer to the mistake.
+    let (mut stack, mut go, mut php) = (false, false, false);
+    let mut around = None;
     for line in printed.lines().map(str::trim) {
         if line.starts_with("at ") {
             if !std::mem::replace(&mut stack, true) {
                 known = None;
+                around = None;
             }
             placed(&mut known, line);
             continue;
         }
+        if stack && line.starts_with("Caused by: ") {
+            around = known.take().or(around);
+            continue;
+        }
+        if stack && (line.starts_with("Suppressed: ") || line.starts_with("... ")) {
+            continue;
+        }
         stack = false;
+        // Ruby's: `a.rb:3:in 'save': message (Code)`, then `from a.rb:9:in …`.
+        if line.contains(".rb:") && line.contains(":in ") {
+            if !line.starts_with("from ") {
+                (known, around) = (None, None);
+            }
+            placed(&mut known, line);
+            continue;
+        }
+        // PHP's: `Uncaught Code: message in a.php:3`, then `#0 a.php(9): …`.
+        if line.contains("Uncaught ") && line.contains("PHP Fatal error")
+            || line.starts_with("Fatal error: ")
+        {
+            php = true;
+            (known, around) = (None, None);
+        }
+        if php && (line.starts_with('#') || line.contains(" in ")) {
+            placed(&mut known, line);
+            continue;
+        }
         if line.starts_with("goroutine ") && !go {
             go = true;
             known = None;
@@ -151,7 +245,7 @@ pub fn last_place(printed: &str) -> Option<Place> {
             placed(&mut known, line);
         }
     }
-    known
+    known.or(around)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -520,6 +614,41 @@ fn seconds(took: &str) -> Option<Duration> {
 mod tests {
     use super::*;
     use crate::{session::plain, suite::Suite};
+
+    fn at(printed: &str) -> Option<String> {
+        last_place(printed).map(|p| format!("{}:{}", p.file, p.line))
+    }
+
+    #[test]
+    fn your_line_in_the_stack_of_each_language() {
+        let java = "Exception in thread \"main\" shop.SaveFailed: no\n\
+            \tat shop.Orders.save(Orders.java:21)\n\
+            \tat shop.Main.main(Main.java:5)\n\
+            Caused by: software.amazon.awssdk.services.dynamodb.model.DynamoDbException: no\n\
+            \tat software.amazon.awssdk.core.internal.Handler.run(Handler.java:74)\n\
+            \tat java.base/java.util.Optional.map(Optional.java:260)\n\
+            \tat app//shop.Store.put(Store.java:9)\n\
+            \t... 2 more\n";
+        assert_eq!(at(java).as_deref(), Some("shop/Store.java:9"));
+        let java = java.replace("shop.Store.put(Store", "java.util.Map.of(Map");
+        assert_eq!(at(&java).as_deref(), Some("shop/Orders.java:21"));
+        assert_eq!(
+            at("\tat BadKey.main(BadKey.java:3)\n").as_deref(),
+            Some("BadKey.java:3")
+        );
+        let ruby = "/var/lib/gems/3.2/gems/aws-sdk-core-3/lib/raise_errors.rb:17:in `call': no (Aws::Errors::X)\n\
+            \tfrom /usr/lib/ruby/3.2/net/http.rb:9:in `start'\n\
+            \tfrom orders.rb:4:in `save'\n\
+            \tfrom main.rb:12:in `<main>'\n";
+        assert_eq!(at(ruby).as_deref(), Some("orders.rb:4"));
+        let php = "PHP Fatal error:  Uncaught Aws\\X: no in /shop/vendor/aws/src/Handler.php:196\n\
+            Stack trace:\n\
+            #0 /shop/vendor/aws/src/Client.php(86): execute()\n\
+            #1 /shop/orders.php(7): Aws\\AwsClient->__call()\n\
+            #2 /shop/main.php(3): save()\n\
+            #3 {main}\n  thrown in /shop/vendor/aws/src/Handler.php on line 196\n";
+        assert_eq!(at(php).as_deref(), Some("/shop/orders.php:7"));
+    }
 
     /// What a runner printed, in full, of the same tests: one saves to a
     /// table that is not there, one waits for a message that was filtered

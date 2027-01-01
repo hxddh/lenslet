@@ -35,7 +35,7 @@ pub fn inspector(ui: Ui) -> impl IntoElement {
         ui.summary.with(|s| {
             s.reasons.iter().take(super::run::REASONS).any(|r| {
                 Some(r.diagnosis.root) == seq
-                    && !matches!(r.diagnosis.cause, crate::diagnosis::Cause::Other)
+                    && !matches!(r.diagnosis.cause, crate::diagnosis::Cause::Other(_))
             })
         })
     });
@@ -490,42 +490,19 @@ fn fix(ui: Ui, call: &Arc<Call>) -> Option<AnyElement> {
     )
 }
 
-/// Whether AWS Emulator is known to get this call wrong: then the failure
-/// may be the emulator's, not your code's.
+/// Whether AWS Emulator cannot do what this call asks for, by its own list:
+/// then the failure is the emulator's, not your code's.
 fn known_gap(c: &Call) -> Option<AnyElement> {
-    let code = c.failure.as_ref().map(|f| f.code.clone());
-    let k = crate::gaps::known(&c.service, &c.operation, code.as_deref())?;
-    let (op, code) = (&c.operation, code.unwrap_or_default());
-    // IAM said why it refused: other differences there have no part in it.
-    let message = c.failure.as_ref().and_then(|f| f.message.as_deref());
-    if !k.exact && lenslet_core::problem::denial(&code, message.unwrap_or_default()).is_some() {
-        return None;
-    }
-    // Only an operation the emulator does not do yet is surely its fault;
-    // otherwise this is what it is known to get wrong there, for you to weigh.
-    let missing = k.exact && code == "NotImplemented";
-    let said = match (missing, k.exact, lang().get()) {
-        (true, _, Lang::Zh) => format!("AWS Emulator 还没有实现这个操作：{}", k.title),
-        (true, _, Lang::En) => format!("AWS Emulator does not do this yet: {}", k.title),
-        (false, true, Lang::Zh) => {
-            format!(
-                "AWS Emulator 列出了 {op} 返回 {code} 时的已知差异：{}",
-                k.title
-            )
-        }
-        (false, true, Lang::En) => format!(
-            "AWS Emulator lists a known difference from AWS for {op} answering {code}: {}",
-            k.title
+    let code = c.failure.as_ref().map(|f| f.code.as_str())?;
+    let k = crate::gaps::known(&c.service, &c.operation, code)?;
+    let said = format!(
+        "{}{}",
+        t(
+            "AWS Emulator does not do this yet: ",
+            "AWS Emulator 还没有实现这个操作："
         ),
-        (false, false, Lang::Zh) => format!(
-            "AWS Emulator 列出了 {op} 的 {} 个已知差异，例如：{}",
-            k.count, k.title
-        ),
-        (false, false, Lang::En) => format!(
-            "AWS Emulator lists {} known differences from AWS in {op}, such as: {}",
-            k.count, k.title
-        ),
-    };
+        k.title
+    );
     let url = k.url.clone();
     Some(
         view()

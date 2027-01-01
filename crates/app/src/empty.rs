@@ -167,20 +167,8 @@ impl Empty {
                 said
             }
             Empty::OtherType { stored, asked, .. } => {
-                let kind = |name: &'static str| match (name, zh) {
-                    ("String", true) => "字符串",
-                    ("Number", true) => "数字",
-                    ("Boolean", true) => "布尔值",
-                    ("Binary", true) => "二进制",
-                    ("Null", true) => "空值",
-                    ("List", true) => "列表",
-                    ("Map", true) => "对象",
-                    ("Set", true) => "集合",
-                    (name, _) => name,
-                };
-                let (stored, asked) = (kind(stored), kind(asked));
                 match zh {
-                    true => format!("存的是{stored}，条件给的是{asked}：不同类型永远不相等。"),
+                    true => format!("存的是{}，条件给的是{}：不同类型永远不相等。", kind_zh(stored), kind_zh(asked)),
                     false => format!(
                         "It is stored as a {stored} and compared with a {asked}, which never match."
                     ),
@@ -268,14 +256,14 @@ fn past<'a>(
 // -- DynamoDB ------------------------------------------------------------------------
 
 /// An item as the calls wrote it. An update says only some of it.
-struct Item {
-    key: String,
-    has: Map<String, Value>,
-    whole: bool,
+pub(crate) struct Item {
+    pub key: String,
+    pub has: Map<String, Value>,
+    pub whole: bool,
 }
 
 /// A table's items as the calls left them, the last written first.
-fn items(
+pub(crate) fn items(
     table: &str,
     names: &[String],
     call: &Call,
@@ -327,8 +315,8 @@ fn items(
 
 /// What the calls say of how a table is made (`CreateTable`, else a
 /// description of it).
-fn schema(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Value> {
-    let id = ResourceId::of_call(call, &name_of(call)?);
+pub(crate) fn schema(table: &str, call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Value> {
+    let id = ResourceId::of_call(call, table);
     before(call, calls, runs, Some(&id)).find_map(|c| {
         let made = match c.operation.as_str() {
             "CreateTable" => json(&c.request.body),
@@ -339,7 +327,7 @@ fn schema(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Value> {
     })
 }
 
-fn keys(schema: &Value) -> Vec<String> {
+pub(crate) fn keys(schema: &Value) -> Vec<String> {
     let each = schema["KeySchema"].as_array().into_iter().flatten();
     each.filter_map(|k| Some(k["AttributeName"].as_str()?.to_string()))
         .collect()
@@ -356,7 +344,7 @@ fn search(call: &Call, calls: &[Arc<Call>], runs: &[Run], said: &str) -> Option<
     if call.more && (request["Limit"].is_null() || (found == Some(0) && filtered)) {
         return Some(Quiet::OnePage { what: table });
     }
-    let schema = schema(call, calls, runs)?;
+    let schema = schema(&table, call, calls, runs)?;
     let names = keys(&schema);
     let of_index = ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"]
         .iter()
@@ -511,7 +499,7 @@ fn batch(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Quiet> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Op {
+pub(crate) enum Op {
     /// `=`, `<>`, `<`, `<=`, `>`, `>=`.
     Is(&'static str),
     /// `begins_with`, `contains`.
@@ -524,15 +512,15 @@ enum Op {
 
 /// One of the conditions an item has to meet, all of them.
 #[derive(Debug)]
-struct Condition {
-    attribute: String,
-    op: Op,
-    values: Vec<Value>,
+pub(crate) struct Condition {
+    pub attribute: String,
+    pub op: Op,
+    pub values: Vec<Value>,
 }
 
 impl Condition {
     /// `None` when that is not known.
-    fn met(&self, item: &Item) -> Option<bool> {
+    pub fn met(&self, item: &Item) -> Option<bool> {
         let Some(value) = item.has.get(&self.attribute) else {
             return item.whole.then_some(self.op == Op::Absent);
         };
@@ -567,7 +555,7 @@ impl Condition {
     }
 
     /// As it is told: `pk = "USER#1"`.
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         let values: Vec<String> = self.values.iter().filter_map(text).collect();
         let name = &self.attribute;
         match self.op {
@@ -588,7 +576,7 @@ fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     number(a)?.partial_cmp(&number(b)?)
 }
 
-fn kind(value: &Value) -> Option<&'static str> {
+pub(crate) fn kind(value: &Value) -> Option<&'static str> {
     Some(match value.as_object()?.keys().next()?.as_str() {
         "S" => "String",
         "N" => "Number",
@@ -602,8 +590,23 @@ fn kind(value: &Value) -> Option<&'static str> {
     })
 }
 
+/// The name of a type, in Chinese.
+pub(crate) fn kind_zh(kind: &str) -> &str {
+    match kind {
+        "String" => "字符串",
+        "Number" => "数字",
+        "Boolean" => "布尔值",
+        "Binary" => "二进制",
+        "Null" => "空值",
+        "List" => "列表",
+        "Map" => "对象",
+        "Set" => "集合",
+        other => other,
+    }
+}
+
 /// A value in a few words: `"open"`, `5`.
-fn text(value: &Value) -> Option<String> {
+pub(crate) fn text(value: &Value) -> Option<String> {
     let (kind, value) = value.as_object()?.iter().next()?;
     let shown = match (kind.as_str(), value) {
         ("S", Value::String(s)) => format!("{:?}", short(s)),
@@ -614,7 +617,7 @@ fn text(value: &Value) -> Option<String> {
     Some(shown)
 }
 
-fn short(text: &str) -> String {
+pub(crate) fn short(text: &str) -> String {
     const LONG: usize = 60;
     let line = text.lines().next().unwrap_or_default();
     match line.char_indices().nth(LONG) {
@@ -623,9 +626,8 @@ fn short(text: &str) -> String {
     }
 }
 
-/// The conditions of an expression that wants them all. `None` for any other
-/// (an `OR`, a `NOT`, a path into a value).
-fn conditions(expression: &str, request: &Value) -> Option<Vec<Condition>> {
+/// An expression's words, names and signs.
+pub(crate) fn tokens(expression: &str) -> Vec<&str> {
     let mut tokens: Vec<&str> = Vec::new();
     let mut rest = expression.trim_start();
     while let Some(first) = rest.chars().next() {
@@ -641,6 +643,13 @@ fn conditions(expression: &str, request: &Value) -> Option<Vec<Condition>> {
         tokens.push(&rest[..end]);
         rest = rest[end..].trim_start();
     }
+    tokens
+}
+
+/// The conditions of an expression that wants them all. `None` for any other
+/// (an `OR`, a `NOT`, a path into a value).
+pub(crate) fn conditions(expression: &str, request: &Value) -> Option<Vec<Condition>> {
+    let tokens = tokens(expression);
     let is = |token: &str, word: &str| token.eq_ignore_ascii_case(word);
     let attribute = |token: &str| {
         let name = match token.starts_with('#') {

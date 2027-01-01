@@ -1,3 +1,44 @@
+# Lenslet 32.0.0
+
+AWS refuses a request in few words: "The conditional request failed", "The
+provided key element does not match the schema". Lenslet now says what is wrong
+with it.
+
+## Refused, and why
+The request is held against what your calls made: the table, the item, the
+queue.
+- **Keys**: "The key of orders is id. The call gave orderId." Also half a key,
+  a key of another type, an empty one, the key a batch has twice.
+- **Conditions**: "The condition version = 2 was not met. version was 3." An
+  item that is there already, or is not there. In a transaction, which part.
+- **Expressions**: a reserved word and how to write it, a value or a name that
+  is not given, a query without its key and the index that goes by it, a sum on
+  text or on nothing.
+- **Queues, buckets, functions and the rest**: a FIFO queue's MessageGroupId, a
+  queue that is there with other settings, a bucket's name or Region, a handler
+  that is not in the package, a role Lambda may not use, a secret waiting to be
+  deleted, a state that is not in the state machine.
+
+Where your calls do not settle it, AWS's own words are the title. They were
+"Call failed" before.
+
+## Your mistake, or the emulator's
+Lenslet blamed AWS Emulator for some of these: an error code as common as
+`ValidationException` was enough. It now does so only where the emulator
+answers that it cannot do what was asked.
+
+## Java, Ruby and PHP
+The line of your code a failure came from is shown for them too, as it was for
+Python, JavaScript and Go. An error printed by its message alone, as
+`console.error(error.message)` does, is known as the call's, and so is PHP's.
+
+## Fixed
+- What your code wrote in the moment between asking for a rewind and its start
+  could be missing from the account it got.
+
+## Underneath
+- AWS Emulator 1.0.1534.
+
 # Lenslet 31.0.0
 
 A search that finds nothing is no error, so nothing says why. Lenslet now does.

@@ -664,7 +664,9 @@ fn said(cause: &Cause, root: Option<&super::summary::Step>) -> String {
             "AWS Emulator is known to differ from AWS here",
             "AWS Emulator 在这里与 AWS 有已知差异",
         ),
-        Cause::Other => match root {
+        Cause::Refused(refused) => refused.title(zh).into(),
+        Cause::Other(words) if !words.is_empty() => words.clone(),
+        Cause::Other(_) => match root {
             Some(step) if zh => format!("{} 失败", step.what),
             Some(step) => format!("{} failed", step.what),
             None => String::new(),
@@ -684,6 +686,9 @@ fn told(cause: &Cause, message: &str) -> String {
         // The title says all of it; the message is beside.
         Cause::NotAllowed { role: Some(_), .. } => String::new(),
         Cause::KnownGap { title, .. } => title.to_string(),
+        Cause::Refused(refused) => refused.reason(zh).into(),
+        // (The title is all of it, or all but how it begins.)
+        Cause::Other(words) if !words.is_empty() => String::new(),
         Cause::Undelivered { what, .. } => crate::delivery::reason(what, zh),
         Cause::Printed { lines, .. } => lines.join("\n"),
         Cause::Quiet(quiet) => quiet.reason(zh),
@@ -954,7 +959,10 @@ fn reason_card(
         }
     } else if guessed {
         // Only the last call that failed: what is said of it is no verdict.
-        let known = diagnosis.left_over().is_some() || !matches!(diagnosis.cause, Cause::Other);
+        let known = match &diagnosis.cause {
+            Cause::Other(words) => diagnosis.left_over().is_some() || !words.is_empty(),
+            _ => true,
+        };
         let what = chain.last().map(|s| s.what.clone()).unwrap_or_default();
         let of_it = std::mem::replace(
             &mut title,
@@ -965,7 +973,10 @@ fn reason_card(
             },
         );
         if known {
-            told = format!("{of_it}{}{told}", t(". ", "。")).trim().to_string();
+            told = match told.is_empty() {
+                true => of_it,
+                false => format!("{of_it}{}{told}", t(". ", "。")),
+            };
         }
     }
     let mut card = view()
