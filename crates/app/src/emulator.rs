@@ -323,11 +323,6 @@ impl Emulator {
             || path.ends_with("/invoke-async")
             || path.ends_with("/invoke-async/")
             || path.ends_with("/response-streaming-invocations");
-        // (The address it was asked at, where that is this machine's.)
-        let asked = host
-            .filter(|h| crate::server::loopback_host(Some(h)))
-            .and_then(|h| Some(format!("http://{}", h.to_str().ok()?)))
-            .unwrap_or_else(|| self.endpoint.to_string());
         let work = async move { router.handle_request(request).await };
         // A panic in a service answers 500 instead of taking the window down.
         let task = match id {
@@ -336,7 +331,7 @@ impl Emulator {
         };
         let response = match task.await {
             Ok(response) if execute_api => response,
-            Ok(response) => localize(response, &self.endpoint, &asked, invocation),
+            Ok(response) => localize(response, &self.endpoint, invocation),
             Err(_) => http::Response::builder()
                 .status(500)
                 .header("content-type", "application/json")
@@ -399,14 +394,12 @@ const URL_FIELDS: &[&str] = &[
 fn localize(
     response: http::Response<Bytes>,
     endpoint: &str,
-    asked: &str,
     invocation: bool,
 ) -> http::Response<Bytes> {
     let (mut parts, body) = response.into_parts();
     let at = At {
         endpoint,
         port: endpoint.rsplit(':').next().unwrap_or_default(),
-        asked,
     };
     for name in [http::header::LOCATION, http::header::CONTENT_LOCATION] {
         if let Some(local) = parts
@@ -456,8 +449,6 @@ fn localize(
 struct At<'a> {
     endpoint: &'a str,
     port: &'a str,
-    /// The address the call was sent to, which its sender can reach.
-    asked: &'a str,
 }
 
 /// `url` naming Lenslet, when the emulator made it up: [`UNSERVED_URL_BASE`],
@@ -475,13 +466,7 @@ fn local_url(url: &str, at: &At) -> Option<String> {
     if on != at.port || !crate::server::loopback_host(Some(&host)) {
         return None;
     }
-    // A queue's is at `sqs.us-east-1.localhost`, a name not every machine
-    // finds: where the call was made is found.
-    let queue = authority.starts_with("sqs.") && authority.contains(".localhost:");
-    Some(match queue {
-        true => format!("{}{}", at.asked, &rest[authority.len()..]),
-        false => format!("http://{rest}"),
-    })
+    Some(format!("http://{rest}"))
 }
 
 fn localize_json(text: &str, at: &At) -> Option<String> {
@@ -662,7 +647,6 @@ mod tests {
                 r#"{"QueueUrl":"https://[::1]:4510/000000000000/jobs","Note":"https://127.0.0.1:4510/x"}"#,
             ),
             endpoint,
-            endpoint,
             false,
         );
         assert_eq!(r.headers()["location"], "http://shop.localhost:4510/a.txt");
@@ -676,22 +660,12 @@ mod tests {
                 "<R><QueueUrls>https://emulator.invalid/0/q</QueueUrls><QueueUrl>https://localhost:4510/0/q</QueueUrl><Body>https://localhost:4510/0/q</Body></R>",
             ),
             endpoint,
-            endpoint,
             false,
         );
         assert_eq!(
             r.body(),
             "<R><QueueUrls>http://127.0.0.1:4510/0/q</QueueUrls><QueueUrl>http://localhost:4510/0/q</QueueUrl><Body>https://localhost:4510/0/q</Body></R>"
         );
-        // A queue's host is one not every machine finds.
-        let queue = r#"{"QueueUrl":"https://sqs.us-east-1.localhost:4510/0/jobs"}"#;
-        let r = localize(
-            response("application/x-amz-json-1.0", queue),
-            endpoint,
-            "http://[::1]:4510",
-            false,
-        );
-        assert_eq!(r.body(), r#"{"QueueUrl":"http://[::1]:4510/0/jobs"}"#);
         // CBOR: the URL rewritten in place, at its new length.
         let url = "https://localhost:4510/000000000000/jobs";
         let mut cbor = vec![0xa1, 0x68];
@@ -703,7 +677,6 @@ mod tests {
                 .header("content-type", "application/cbor")
                 .body(Bytes::from(cbor))
                 .unwrap(),
-            endpoint,
             endpoint,
             false,
         );
@@ -740,7 +713,7 @@ mod tests {
                 false,
             ),
         ] {
-            let r = localize(response(kind, body), endpoint, endpoint, invocation);
+            let r = localize(response(kind, body), endpoint, invocation);
             assert_eq!(r.body(), body);
         }
     }

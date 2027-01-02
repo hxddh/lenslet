@@ -27,8 +27,6 @@ const MAX_TEXT: usize = 32 * 1024 * 1024;
 /// The most body text a call keeps for the window.
 const MAX_BODY: usize = 256 * 1024;
 
-/// Maximum request body accepted by the local AWS endpoint (64 MiB).
-const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum request body accepted by `/_lenslet/v1/*` endpoints (1 MiB).
 const MAX_INSPECT_BYTES: usize = 1024 * 1024;
 
@@ -251,12 +249,13 @@ async fn answered(
     let started = Instant::now();
     let at_ms = now_ms();
     let (parts, body) = request.into_parts();
-    let body = match read_body_limited(body, MAX_REQUEST_BYTES).await {
-        Ok(body) => body,
-        // The client went away mid-request or exceeded the cap: nothing was sent to AWS.
-        Err(status) => {
+    // (As large as it is: S3 takes 5 GB in one request.)
+    let body = match body.collect().await {
+        Ok(body) => body.to_bytes(),
+        // The client went away mid-request: nothing was sent to AWS.
+        Err(_) => {
             return Ok(Response::builder()
-                .status(status)
+                .status(400)
                 .body(Full::new(Bytes::new()))
                 .expect("static response"));
         }
@@ -286,7 +285,9 @@ async fn answer(
 ) -> Response<Full<Bytes>> {
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let key = lenslet_core::wire::wire_info(&parts.headers, path).access_key_id;
-    let client = header(&parts.headers, "user-agent").and_then(|ua| crate::session::client_of(&ua));
+    let agent = header(&parts.headers, "user-agent").unwrap_or_default();
+    let client = crate::session::client_of(&agent);
+    let said = crate::session::run_said(&agent);
     let has_caller_trace = parts.headers.contains_key("x-amzn-trace-id");
     // Asked again of the account that took over while this one answered: what
     // your code changed must be in the one it goes on with.
@@ -303,7 +304,7 @@ async fn answer(
             sent.headers.insert("x-amzn-trace-id", value);
         }
         crate::observe::chain_started(&sent.headers, id);
-        session.arrive(id, key.as_deref(), client.as_deref());
+        session.arrive_saying(id, key.as_deref(), client.as_deref(), said);
         session.admitted().await;
         let request = http::Request::from_parts(sent, body.clone());
         // The account this call goes to, told as it takes the engine: an account
@@ -574,7 +575,7 @@ pub fn record(
         },
         ..Default::default()
     };
-    let (own, implied) = access::derive(&trace);
+    let needs = access::derive_call(&trace);
     let read = if trace.service == "execute-api" {
         problem::api_response
     } else {
@@ -629,7 +630,12 @@ pub fn record(
         request_id: ["x-amzn-requestid", "x-amz-request-id", "x-amz-id-2"]
             .iter()
             .find_map(|name| header(&response.headers, name)),
-        access: own.into_iter().chain(implied).collect(),
+        access: needs.own.into_iter().chain(needs.implied).collect(),
+        exact: needs
+            .concrete_own
+            .into_iter()
+            .chain(needs.concrete_implied)
+            .collect(),
         request: exchange(&trace.request.headers, content_type, request_text, body),
         response: exchange(&trace.response.headers, response_type, response_text, rbody),
         function: None,

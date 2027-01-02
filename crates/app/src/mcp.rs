@@ -261,6 +261,9 @@ where
             if let Some(r) = run_str() {
                 q.push(format!("run={}", encode_query_value(&r)));
             }
+            if diff_policy.is_some() {
+                q.push("exact=true".to_string());
+            }
             if by_role {
                 q.push("by_role=true".to_string());
             }
@@ -272,25 +275,10 @@ where
             if let Some(existing) = diff_policy {
                 match query(&path) {
                     Ok((status, body)) if status < 400 => {
-                        let needed = lenslet_core::policy::allowed(&body);
-                        match lenslet_core::policy::diff(&needed, existing) {
-                            Ok(diff) => {
-                                let payload = json!({
-                                    "missing": diff.missing.iter().map(|a| json!({
-                                        "action": a.action,
-                                        "resource": a.resource,
-                                    })).collect::<Vec<_>>(),
-                                    "unused": diff.unused.iter().map(|a| json!({
-                                        "action": a.action,
-                                        "resource": a.resource,
-                                    })).collect::<Vec<_>>(),
-                                    "missingPolicy": lenslet_core::policy::compile_value(&diff.missing),
-                                });
-                                Ok(tool_ok(
-                                    serde_json::to_string_pretty(&payload)
-                                        .unwrap_or_else(|_| "{}".into()),
-                                ))
-                            }
+                        match crate::inspect::policy_diff(&body, existing) {
+                            Ok(diff) => Ok(tool_ok(
+                                serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".into()),
+                            )),
                             Err(e) => Ok(tool_err(e)),
                         }
                     }
@@ -355,11 +343,14 @@ mod tests {
     use super::*;
 
     fn ok_stub(path: &str) -> Result<(u16, String), String> {
-        if path.starts_with("/_lenslet/v1/policy") {
+        if path == "/_lenslet/v1/policy?exact=true" {
             Ok((
                 200,
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","dynamodb:PutItem"],"Resource":"*"}]}"#
-                    .to_string(),
+                json!({ "needs": [
+                    { "action": "dynamodb:PutItem", "resource": "*", "exact": [] },
+                    { "action": "s3:GetObject", "resource": "*", "exact": [] },
+                ] })
+                .to_string(),
             ))
         } else {
             Ok((200, json!({ "path": path }).to_string()))

@@ -155,8 +155,8 @@ directly against the running window from any shell or coding agent, or connect
 an MCP client without opening any extra UI:
 
 ```bash
-lenslet run -- pytest           # run against Lenslet with isolated run attribution & diagnosis
-lenslet mcp                     # stdio MCP server exposing 6 read-only truth tools
+lenslet run -- pytest           # as in Lenslet's own terminal: a run of its own, and why it failed
+lenslet mcp                     # the same answers for an MCP client (read-only)
 lenslet status                  # active regions, call counts, latest run, active fixes
 lenslet diagnosis               # root-cause chain, error, resource state, and Lambda logs (--json)
 lenslet calls --failed          # recent AWS calls (--service, --region, --limit, --json)

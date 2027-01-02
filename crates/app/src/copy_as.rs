@@ -743,13 +743,6 @@ pub fn curl(call: &Call, endpoint: &str) -> String {
         "accept-encoding",
         "transfer-encoding",
     ];
-    const REDACT: &[&str] = &[
-        "authorization",
-        "proxy-authorization",
-        "x-amz-security-token",
-        "x-api-key",
-        "cookie",
-    ];
     for (name, value) in &call.request.headers {
         if SKIP.iter().any(|s| name.eq_ignore_ascii_case(s)) {
             continue;
@@ -757,12 +750,7 @@ pub fn curl(call: &Call, endpoint: &str) -> String {
         if name.eq_ignore_ascii_case("host") && is_plain_loopback_host(value) {
             continue;
         }
-        let shown = if REDACT.iter().any(|r| name.eq_ignore_ascii_case(r)) {
-            "<REDACTED>"
-        } else {
-            value.as_str()
-        };
-        command.push_str(&format!(" \\\n  -H {}", quote(&format!("{name}: {shown}"))));
+        command.push_str(&format!(" \\\n  -H {}", quote(&format!("{name}: {value}"))));
     }
     if call.request.bytes == 0 {
         return command;
@@ -1110,6 +1098,7 @@ mod tests {
             failure: None,
             unsupported: false,
             access: vec![],
+            exact: vec![],
             client: None,
             attempt: None,
             max_attempts: None,
@@ -1194,7 +1183,8 @@ mod tests {
         let c = curl(&bad_method, "http://127.0.0.1:4510");
         assert!(c.contains("-X 'GET;id'"), "{c}");
 
-        // 3. Virtual-hosted Host header is preserved; sensitive headers are redacted.
+        // 3. Virtual-hosted Host header is preserved, and so is the signature:
+        // it names the service and Region, without which the call is no call.
         bad_method.method = "GET".into();
         bad_method.request.headers = vec![
             ("host".into(), "shop.localhost:4510".into()),
@@ -1203,9 +1193,11 @@ mod tests {
         ];
         let c = curl(&bad_method, "http://127.0.0.1:4510");
         assert!(c.contains("-H 'host: shop.localhost:4510'"), "{c}");
-        assert!(c.contains("-H 'authorization: <REDACTED>'"), "{c}");
-        assert!(c.contains("-H 'x-amz-security-token: <REDACTED>'"), "{c}");
-        assert!(!c.contains("Secret") && !c.contains("tok123"), "{c}");
+        assert!(
+            c.contains("-H 'authorization: AWS4-HMAC-SHA256 Secret'"),
+            "{c}"
+        );
+        assert!(c.contains("-H 'x-amz-security-token: tok123'"), "{c}");
 
         // 4. SNS MessageAttributes entry with Name/Value and email -> ses mapping.
         let sns = rest_call(

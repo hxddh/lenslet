@@ -135,14 +135,24 @@ fn statements_with_effect(document: &str, effect: &str) -> Vec<Access> {
         .collect()
 }
 
+/// A permission your code needed, and the exact resources it named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Need {
+    pub access: Access,
+    pub exact: Vec<String>,
+}
+
 /// Difference between the permissions code needed and an existing IAM policy document.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyDiff {
-    /// Permissions needed by the observed calls that are not allowed (or are explicitly denied)
-    /// by the existing policy.
-    pub missing: Vec<Access>,
+    /// What the policy does not allow (or denies), each with the resources it
+    /// does not allow it on.
+    pub missing: Vec<Need>,
     /// `Allow` entries in the existing policy that matched none of the observed calls.
     pub unused: Vec<Access>,
+    /// Statements that say more than can be told from the calls: with a
+    /// `Condition`, a `NotAction` or a `NotResource`.
+    pub not_compared: usize,
 }
 
 /// Wildcard glob matching (`*` matches any sequence, `?` matches one character).
@@ -172,65 +182,81 @@ pub fn glob(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Whether policy resource pattern `has` covers observed Footprint/Concrete ARN `need`.
-pub fn resource_matches(has: &str, need: &str) -> bool {
-    if glob(has, need) {
+/// Whether the policy resource `has` covers the resource `named` in a call.
+/// The local account's id and the Region the code ran in stand for the
+/// policy's own, whatever those are.
+fn covers_resource(has: &str, named: &str) -> bool {
+    if glob(has, named) {
         return true;
     }
-    fn split(s: &str) -> Option<[&str; 6]> {
-        let mut parts = s.splitn(6, ':');
-        let arn = [
-            parts.next()?,
-            parts.next()?,
-            parts.next()?,
-            parts.next()?,
-            parts.next()?,
-            parts.next()?,
-        ];
-        (arn[0] == "arn").then_some(arn)
+    fn split(s: &str) -> Option<Vec<&str>> {
+        let parts: Vec<&str> = s.splitn(6, ':').collect();
+        (parts.len() == 6 && parts[0] == "arn").then_some(parts)
     }
-    let (Some(h), Some(n)) = (split(has), split(need)) else {
-        return false;
-    };
-    let field_ok = |hp: &str, np: &str| glob(hp, np) || np == "*";
-    glob(h[1], n[1])
-        && glob(h[2], n[2])
-        && field_ok(h[3], n[3])
-        && field_ok(h[4], n[4])
-        && glob(h[5], n[5])
+    match (split(has), split(named)) {
+        (Some(has), Some(named)) => [1, 2, 5].iter().all(|&i| glob(has[i], named[i])),
+        _ => false,
+    }
 }
 
-/// Compare observed `needed` accesses against an existing IAM policy JSON document.
-pub fn diff(needed: &[Access], existing_document: &str) -> Result<PolicyDiff, String> {
-    let _: Value = serde_json::from_str(existing_document)
-        .map_err(|e| format!("invalid IAM policy JSON: {e}"))?;
-    let allows = allowed(existing_document);
-    let denies = denied(existing_document);
-    let covers = |entry: &Access, target: &Access| {
+/// Compare what the calls needed with an existing IAM policy JSON document.
+pub fn diff(needs: &[Need], existing_document: &str) -> Result<PolicyDiff, String> {
+    let existing: Value =
+        serde_json::from_str(existing_document).map_err(|e| format!("not JSON: {e}"))?;
+    let statements = match &existing["Statement"] {
+        Value::Array(items) => items.as_slice(),
+        one @ Value::Object(_) => std::slice::from_ref(one),
+        _ => return Err("not an IAM policy: it has no Statement".into()),
+    };
+    let conditional = |s: &Value| s["Condition"].as_object().is_some_and(|c| !c.is_empty());
+    let not_compared = statements
+        .iter()
+        .filter(|s| {
+            conditional(s) || s["NotAction"] != Value::Null || s["NotResource"] != Value::Null
+        })
+        .count();
+    let (allows, denies) = (allowed(existing_document), denied(existing_document));
+    let covers = |entry: &Access, action: &str, resource: &str| {
         glob(
             &entry.action.to_ascii_lowercase(),
-            &target.action.to_ascii_lowercase(),
-        ) && resource_matches(&entry.resource, &target.resource)
+            &action.to_ascii_lowercase(),
+        ) && covers_resource(&entry.resource, resource)
     };
-    let mut unique_needed: Vec<Access> = needed.to_vec();
-    unique_needed.sort();
-    unique_needed.dedup();
+    let named = |need: &Need| match need.exact.is_empty() {
+        true => vec![need.access.resource.clone()],
+        false => need.exact.clone(),
+    };
 
     let mut missing = Vec::new();
-    for need in &unique_needed {
-        let is_allowed = allows.iter().any(|a| covers(a, need));
-        let is_denied = denies.iter().any(|d| covers(d, need));
-        if !is_allowed || is_denied {
-            missing.push(need.clone());
+    for need in needs {
+        let action = &need.access.action;
+        let mut exact = named(need);
+        exact.retain(|resource| {
+            !allows.iter().any(|a| covers(a, action, resource))
+                || denies.iter().any(|d| covers(d, action, resource))
+        });
+        if !exact.is_empty() {
+            missing.push(Need {
+                access: need.access.clone(),
+                exact,
+            });
         }
     }
     let mut unused = Vec::new();
     for allow in &allows {
-        if !unique_needed.iter().any(|need| covers(allow, need)) && !unused.contains(allow) {
+        let used = needs.iter().any(|need| {
+            let mut named = named(need).into_iter();
+            named.any(|resource| covers(allow, &need.access.action, &resource))
+        });
+        if !used && !unused.contains(allow) {
             unused.push(allow.clone());
         }
     }
-    Ok(PolicyDiff { missing, unused })
+    Ok(PolicyDiff {
+        missing,
+        unused,
+        not_compared,
+    })
 }
 
 /// Which fields of a service's ARNs are empty in AWS (region, account).
@@ -428,14 +454,34 @@ mod tests {
             denied(existing),
             vec![Access::new("s3:DeleteObject", "arn:aws:s3:::prod/*")]
         );
+        let need = |action: &str, resource: &str, exact: &str| Need {
+            access: Access::new(action, resource),
+            exact: vec![exact.to_string()],
+        };
         let needed = vec![
-            Access::new("s3:GetObject", "arn:aws:s3:::prod/*"),
-            Access::new("s3:DeleteObject", "arn:aws:s3:::prod/*"),
-            Access::new("dynamodb:PutItem", "arn:aws:dynamodb:*:*:table/orders"),
+            need(
+                "dynamodb:PutItem",
+                "arn:aws:dynamodb:*:*:table/orders",
+                "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
+            ),
+            need(
+                "s3:DeleteObject",
+                "arn:aws:s3:::prod/*",
+                "arn:aws:s3:::prod/a.txt",
+            ),
+            need(
+                "s3:GetObject",
+                "arn:aws:s3:::prod/*",
+                "arn:aws:s3:::prod/a.txt",
+            ),
         ];
         let result = diff(&needed, existing).unwrap();
         assert_eq!(
-            result.missing,
+            result
+                .missing
+                .iter()
+                .map(|m| m.access.clone())
+                .collect::<Vec<_>>(),
             vec![
                 Access::new("dynamodb:PutItem", "arn:aws:dynamodb:*:*:table/orders"),
                 Access::new("s3:DeleteObject", "arn:aws:s3:::prod/*"),
@@ -445,6 +491,35 @@ mod tests {
             "sqs:SendMessage",
             "arn:aws:sqs:us-east-1:000000000000:unused-q"
         )));
+    }
+
+    /// A policy narrower than `bucket/*` that allows all the code named is
+    /// neither short of anything nor too wide.
+    #[test]
+    fn diff_compares_the_resources_the_calls_named() {
+        let policy = r#"{"Statement":[
+            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod/in/*"},
+            {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:aws:dynamodb:eu-west-1:123456789012:table/orders"},
+            {"Effect":"Allow","NotAction":"iam:*","Resource":"*"}]}"#;
+        let need = |exact: &[&str]| Need {
+            access: Access::new("s3:GetObject", "arn:aws:s3:::prod/*"),
+            exact: exact
+                .iter()
+                .map(|e| format!("arn:aws:s3:::prod/{e}"))
+                .collect(),
+        };
+        let table = Need {
+            access: Access::new("dynamodb:GetItem", "arn:aws:dynamodb:*:*:table/orders"),
+            exact: vec!["arn:aws:dynamodb:us-east-1:000000000000:table/orders".into()],
+        };
+        let same = diff(&[need(&["in/a", "in/b"]), table.clone()], policy).unwrap();
+        assert_eq!(
+            (same.missing, same.unused, same.not_compared),
+            (vec![], vec![], 1)
+        );
+        let more = diff(&[need(&["in/a", "out/b"]), table], policy).unwrap();
+        assert_eq!(more.missing, vec![need(&["out/b"])]);
+        assert!(diff(&[], r#"{"hello":1}"#).is_err());
     }
 
     #[test]

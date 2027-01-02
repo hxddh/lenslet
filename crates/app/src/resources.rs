@@ -853,6 +853,7 @@ pub async fn contents(emulator: &Emulator, service: &str, resource: &Resource) -
                                 .push((name.clone(), value.as_str().unwrap_or_default().into()));
                         }
                     }
+                    out.fields[1..].sort();
                     let count = |name: &str| {
                         attributes
                             .get(name)
@@ -1898,7 +1899,11 @@ impl<'a> Ask<'a> {
         request: http::request::Builder,
         body: String,
     ) -> Option<String> {
-        let request = Self::request_in(service, self.region, request, body)?;
+        let mut request = Self::request_in(service, self.region, request, body)?;
+        // (Asked where your code asks: a queue's URL is then one it can use.)
+        let (_, at) = self.emulator.endpoint().split_once("://")?;
+        let at = http::HeaderValue::from_str(at).ok()?;
+        request.headers_mut().insert(http::header::HOST, at);
         let response = self.emulator.handle(request).await;
         if !response.status().is_success() {
             return None;

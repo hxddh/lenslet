@@ -34,21 +34,23 @@ impl Place {
         format!("{}:{}", file.display(), self.line)
     }
 
-    /// The file, where it is there to be read inside the project folder.
+    /// The file, where it is there to be read: your code is not always under
+    /// the folder its tests ran in (`cd tests && pytest`).
     pub fn path(&self, dir: Option<&Path>) -> Option<PathBuf> {
-        let dir = dir?;
-        let base = std::fs::canonicalize(dir).ok()?;
         let file = Path::new(&self.file);
-        let within_base = |candidate: PathBuf| {
-            let canon = std::fs::canonicalize(candidate).ok()?;
-            (canon.is_file() && canon.starts_with(&base)).then_some(canon)
+        let path = match dir {
+            Some(dir) => dir.join(file),
+            None if file.is_absolute() => file.to_path_buf(),
+            None => return None,
         };
-        within_base(dir.join(file)).or_else(|| {
-            // (A JVM names the package's folder, not where the sources are.)
-            SOURCES
+        // (A JVM names the package's folder, not where the sources are.)
+        let within = || {
+            let mut each = SOURCES
                 .iter()
-                .find_map(|from| within_base(dir.join(from).join(file)))
-        })
+                .map(|from| dir.map(|d| d.join(from).join(file)));
+            each.find_map(|p| p.filter(|p| p.is_file()))
+        };
+        path.is_file().then_some(path).or_else(within)
     }
 }
 
@@ -885,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn hardening_rejects_traversal_line_zero_and_handles_unicode_ws() {
+    fn odd_lines_and_places_outside_the_folder() {
         // Multi-byte whitespace before file path must never panic on UTF-8 slicing.
         assert_eq!(
             place("at\u{00A0}shop.js:12:3")
@@ -910,7 +912,7 @@ mod tests {
                 .as_deref(),
             Some("internal/orders/store.go:42")
         );
-        // Place::path rejects escapes outside project dir and None dir.
+        // A relative file is found in the folder the command ran in, or not at all.
         let dir = std::env::temp_dir().join(format!("lenslet-place-{}", std::process::id()));
         let outside =
             std::env::temp_dir().join(format!("lenslet-place-out-{}.py", std::process::id()));
@@ -924,16 +926,11 @@ mod tests {
         };
         assert!(inside.path(Some(&dir)).is_some());
         assert!(inside.path(None).is_none());
-        let abs_escape = Place {
-            file: outside.to_string_lossy().into_owned(),
-            line: 1,
-        };
-        assert!(abs_escape.path(Some(&dir)).is_none());
-        let rel_escape = Place {
-            file: format!("../{}", outside.file_name().unwrap().to_string_lossy()),
-            line: 1,
-        };
-        assert!(rel_escape.path(Some(&dir)).is_none());
+        // `cd tests && pytest`: the code is beside the folder, not in it.
+        let beside = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+        for file in [outside.to_string_lossy().into_owned(), beside] {
+            assert!(Place { file, line: 1 }.path(Some(&dir)).is_some());
+        }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);
 

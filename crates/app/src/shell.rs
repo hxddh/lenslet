@@ -40,7 +40,7 @@ pub type OnMark = Arc<dyn Fn(Mark) + Send + Sync>;
 /// The variables a shell must not keep: the user's own credentials and
 /// profiles must not reach a request that leaves for real AWS (the AWS CLI v1
 /// sends SQS commands to AWS whatever the endpoint says).
-const DROPPED: &[&str] = &[
+pub(crate) const DROPPED: &[&str] = &[
     "AWS_SESSION_TOKEN",
     "AWS_SECURITY_TOKEN",
     "AWS_PROFILE",

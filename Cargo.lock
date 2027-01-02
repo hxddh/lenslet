@@ -5725,7 +5725,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lenslet"
-version = "33.0.0"
+version = "34.0.0"
 dependencies = [
  "aws-emulator-engine",
  "aws-emulator-server",
@@ -5738,6 +5738,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "lenslet-core",
+ "libc",
  "nsh-base",
  "nsh-core",
  "nsh-platform-linux",
@@ -5772,7 +5773,7 @@ dependencies = [
 
 [[package]]
 name = "lenslet-core"
-version = "33.0.0"
+version = "34.0.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -9574,10 +9575,12 @@ dependencies = [
  "aws-emulator-smithy-server-runtime",
  "aws-lc-rs",
  "aws-sdk-s3",
+ "aws-smithy-cbor 0.62.2",
  "aws-smithy-runtime-api",
  "aws-smithy-schema 0.2.1",
  "aws-smithy-types",
  "bytes",
+ "der 0.7.10",
  "hex",
  "http",
  "num-bigint 0.4.8",
@@ -11109,6 +11112,7 @@ dependencies = [
  "service-com-amazonaws-iam-awsidentitymanagementv20100508",
  "service-com-amazonaws-sts-awssecuritytokenservicev20110615",
  "service-common",
+ "smithy-model-embed",
  "tokio",
  "tracing",
 ]
@@ -11131,6 +11135,9 @@ dependencies = [
  "bytes",
  "html-escape",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "percent-encoding",
  "quick-xml",
  "serde_json",
@@ -11138,6 +11145,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tracing",
+ "x509-cert",
 ]
 
 [[package]]
@@ -11440,7 +11448,6 @@ dependencies = [
  "aws-smithy-types",
  "bytes",
  "http",
- "psl",
  "serde_json",
  "service-com-amazonaws-billing-awsbilling",
  "service-common",
