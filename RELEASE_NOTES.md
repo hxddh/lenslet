@@ -30,6 +30,7 @@ broke works again. Nothing new to learn.
   (`cd tests && pytest`).
 - **`lenslet` in a shell or a `.env` that outlives the window**: the variables
   Lenslet copies hold no token, and an old one is not used.
+- **A queue's URL** in `lenslet diagnosis` is one your code can use.
 
 AWS Emulator 1.0.1633: refusals of S3, DynamoDB, SQS and Cognito closer to
 AWS's own, and queue URLs at the address they were asked at.

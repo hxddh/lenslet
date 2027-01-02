@@ -343,11 +343,14 @@ mod tests {
     use super::*;
 
     fn ok_stub(path: &str) -> Result<(u16, String), String> {
-        if path.starts_with("/_lenslet/v1/policy") {
+        if path == "/_lenslet/v1/policy?exact=true" {
             Ok((
                 200,
-                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","dynamodb:PutItem"],"Resource":"*"}]}"#
-                    .to_string(),
+                json!({ "needs": [
+                    { "action": "dynamodb:PutItem", "resource": "*", "exact": [] },
+                    { "action": "s3:GetObject", "resource": "*", "exact": [] },
+                ] })
+                .to_string(),
             ))
         } else {
             Ok((200, json!({ "path": path }).to_string()))

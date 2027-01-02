@@ -3169,6 +3169,7 @@ mod tests {
             access: resource
                 .map(|r| vec![Access::new(format!("{service}:Op"), r)])
                 .unwrap_or_default(),
+            exact: vec![],
             client: None,
             attempt: None,
             max_attempts: None,

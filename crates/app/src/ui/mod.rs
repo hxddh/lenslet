@@ -1043,10 +1043,7 @@ pub fn legible(value: &str) -> String {
 /// The value of the field `name` as it reads: a time, a length of time, a
 /// size, a state in words. What is not known is as it came.
 pub fn field_value(name: &str, value: &str) -> String {
-    match name {
-        "URL" => address(value),
-        _ => field_said(name, value, lang().get() == Lang::Zh),
-    }
+    field_said(name, value, lang().get() == Lang::Zh)
 }
 
 fn field_said(name: &str, value: &str, zh: bool) -> String {
@@ -1117,18 +1114,6 @@ fn redrive(policy: &str, zh: bool) -> Option<String> {
         (false, 1) => format!("To {to} after 1 receive"),
         (false, _) => format!("To {to} after {after} receives"),
     })
-}
-
-/// A resource's address as your code is given it: the account answers
-/// itself with a host of its own.
-pub fn address(id: &str) -> String {
-    // (`localhost`, or a queue's `sqs.us-east-1.localhost`.)
-    let own = |(host, _): &(&str, &str)| *host == "localhost" || host.ends_with(".localhost");
-    let parts = id.strip_prefix("https://").and_then(|r| r.split_once('/'));
-    match parts.filter(own) {
-        Some((_, path)) => format!("{}/{path}", engine().endpoint()),
-        None => id.to_string(),
-    }
 }
 
 fn stamp(at: chrono::DateTime<chrono::Local>) -> String {

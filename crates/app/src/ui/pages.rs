@@ -461,7 +461,7 @@ pub fn resource(ui: Ui) -> AnyElement {
             move || {
                 if let Some((s, r)) = holder.get_untracked() {
                     let what = if s == "monitoring" { r.name } else { r.id };
-                    ui.copy(super::address(&what), "Copied", "已复制");
+                    ui.copy(what, "Copied", "已复制");
                 }
             },
         ))
