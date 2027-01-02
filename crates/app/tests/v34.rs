@@ -174,6 +174,10 @@ fn a_policy_is_compared_with_what_the_code_named() {
     roles.sort();
     assert_eq!(roles, ["arn:aws:iam::000000000000:role/resize", "caller"]);
 
+    // What was made a moment ago is there.
+    let listed = answered(&mut lenslet(&engine, &["resources", "--json"]));
+    assert!(listed.to_string().contains("resize"), "{listed}");
+
     // Narrower than the bucket, and enough; and one that is not.
     let file = std::env::temp_dir().join(format!("lenslet-v34-{}.json", std::process::id()));
     let compared = |key: &str| {

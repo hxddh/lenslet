@@ -789,7 +789,7 @@ impl Seen<'_> {
             );
         }
         let name = name_of(self.call)?;
-        if message.contains("parameter MessageGroupId") {
+        if message.contains("parameter MessageGroupId") && name.ends_with(".fifo") {
             return say(
                 "group",
                 [

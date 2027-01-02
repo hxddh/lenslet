@@ -163,6 +163,17 @@ pub async fn handle(
         );
     }
 
+    // What was made a moment ago is there.
+    if ["resource", "resources", "diagnosis"]
+        .iter()
+        .any(|p| path.ends_with(p))
+    {
+        let generation = session.generation();
+        let groups = crate::resources::inventory_in(emulator, &session.regions()).await;
+        if session.generation() == generation {
+            session.set_resources(groups);
+        }
+    }
     let snap = session.snapshot();
     let run_param = lenslet_core::wire::query_param(full_path, "run");
     let selected_run = match resolve_run(&snap, run_param.as_deref()) {
@@ -1110,7 +1121,16 @@ pub fn run_cli(args: &[String]) -> Option<i32> {
             println!("lenslet {}", env!("CARGO_PKG_VERSION"));
             Some(0)
         }
-        _ if SUBCOMMANDS.contains(&first) => Some(exec_subcommand(first, &args[1..])),
+        _ if SUBCOMMANDS.contains(&first) => {
+            // `lenslet calls | head` ends when `head` does. (A run is still to
+            // be told of its end.)
+            #[cfg(unix)]
+            if first != "run" {
+                // SAFETY: nothing else runs yet.
+                unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            }
+            Some(exec_subcommand(first, &args[1..]))
+        }
         other if !other.starts_with('-') => {
             let path = Path::new(other);
             if path.is_dir() {
