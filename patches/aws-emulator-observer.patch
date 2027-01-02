@@ -1034,6 +1034,181 @@ index 32f266d976..2c648bf88a 100644
          &self,
          request: http::Request<bytes::Bytes>,
      ) -> http::Response<bytes::Bytes> {
+diff --git a/vendor/smithy-server-runtime/src/observer.rs b/vendor/smithy-server-runtime/src/observer.rs
+new file mode 100644
+index 0000000000..c98f8c16e8
+--- /dev/null
++++ b/vendor/smithy-server-runtime/src/observer.rs
+@@ -0,0 +1,169 @@
++//! A host's view of every call the router serves, including the calls one
++//! service makes to another in-process (an S3 notification invoking a
++//! function, a function's own SDK calls, a topic delivering to a queue).
++//!
++//! A host that embeds the router sets one observer for the process. It hears
++//! each call begin (with its callback depth, 0 for a call from outside) and
++//! end, with the request and the response, and returns from `begin` the token
++//! `end` is given back. The observer must be quick: it runs on the request's
++//! task, before and after the call.
++
++use std::sync::{Arc, RwLock};
++
++/// One call the router served.
++pub struct ObservedCall<'a> {
++    pub method: &'a http::Method,
++    pub uri: &'a http::Uri,
++    pub headers: &'a http::HeaderMap,
++    pub body: &'a [u8],
++    pub response: &'a http::Response<bytes::Bytes>,
++}
++
++pub trait CallObserver: Send + Sync {
++    /// A call begins at `depth` (0 from outside, 1 and more for a callback) in
++    /// the emulator `router` names ([`MultiServiceRouter::identity`]), with
++    /// these headers (its tracing header names the chain it is on; a call on none may be
++    /// given one) and this body.
++    ///
++    /// [`MultiServiceRouter::identity`]: crate::MultiServiceRouter::identity
++    fn begin(&self, depth: u8, router: u64, headers: &mut http::HeaderMap, body: &[u8]) -> u64;
++    /// The call `token` ended.
++    fn end(&self, token: u64, depth: u8, call: &ObservedCall<'_>);
++    /// The call `token` ended without a response (it panicked or was dropped).
++    fn abort(&self, _token: u64, _depth: u8) {}
++    /// A service decided not to deliver something, so it made no call to hear of: in the
++    /// emulator `router` names, on the tracing chain `trace` names (else inside the call its
++    /// task is serving).
++    fn undelivered(&self, _router: u64, _trace: Option<&str>, _what: Undelivered) {}
++    /// The same of `record`, which a poller took from a queue or a stream and handed to no
++    /// function: what the function would have been given says which call sent it.
++    fn unhanded(&self, _router: u64, _record: &serde_json::Value, _what: Undelivered) {}
++    /// `work`, about to go to a task of its own, as part of the call this task is serving.
++    fn carry(&self, work: Work) -> Work {
++        work
++    }
++}
++
++/// Work for a task of its own.
++pub type Work = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
++
++/// `work`, which a service hands to a task of its own: the calls it makes are still the ones
++/// of the call this task is serving.
++pub fn carried(work: impl std::future::Future<Output = ()> + Send + 'static) -> Work {
++    match current() {
++        Some(observer) => observer.carry(Box::pin(work)),
++        None => Box::pin(work),
++    }
++}
++
++/// Something a service was asked to pass on and did not.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Undelivered {
++    /// The ARN it came from: a topic's, a bus rule's, a bucket's.
++    pub from: String,
++    /// The ARN it would have gone to.
++    pub to: String,
++    pub why: Withheld,
++}
++
++/// Why a service passed nothing on.
++#[derive(Clone, Debug, PartialEq)]
++pub enum Withheld {
++    /// What was sent is not what the filter asks for: each part of it that did not match.
++    Filtered(Vec<Mismatch>),
++    /// The destination does not let the service in, or would not take it.
++    Refused { code: String, message: String },
++}
++
++/// One thing a filter asks for that was not so.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Mismatch {
++    /// Where the filter looks: `detail.total`, an attribute's name, `suffix`.
++    pub path: String,
++    /// What it takes there, as the filter writes it.
++    pub wanted: String,
++    /// What was there, as JSON; `None` for nothing.
++    pub got: Option<String>,
++}
++
++/// Whether anyone listens: what is only for the observer need not be worked out otherwise.
++pub fn listening() -> bool {
++    current().is_some()
++}
++
++/// The parts of `pattern` that `holds` says are not so: each condition list in it judged on
++/// its own, by the matcher that judged the whole, and what `event` has there.
++pub fn mismatches(
++    pattern: &serde_json::Map<String, serde_json::Value>,
++    event: impl Fn(&[&str]) -> Option<serde_json::Value>,
++    mut holds: impl FnMut(&serde_json::Map<String, serde_json::Value>) -> bool,
++) -> Vec<Mismatch> {
++    use serde_json::{Map, Value};
++    fn leaves<'a>(at: &mut Vec<&'a str>, node: &'a Map<String, Value>, out: &mut Vec<(Vec<&'a str>, &'a Value)>) {
++        for (name, value) in node {
++            at.push(name);
++            match value {
++                Value::Object(inner) if at.len() < 32 => leaves(at, inner, out),
++                _ => out.push((at.clone(), value)),
++            }
++            at.pop();
++        }
++    }
++    let mut all = Vec::new();
++    leaves(&mut Vec::new(), pattern, &mut all);
++    let mut out = Vec::new();
++    for (path, wanted) in all.into_iter().take(64) {
++        // That one condition as a pattern of its own.
++        let mut alone = wanted.clone();
++        for name in path.iter().rev() {
++            alone = Value::Object(Map::from_iter([(name.to_string(), alone)]));
++        }
++        let Value::Object(alone) = alone else { continue };
++        if !holds(&alone) {
++            let cut = |v: String| v.chars().take(300).collect::<String>();
++            out.push(Mismatch {
++                path: path.join("."),
++                wanted: cut(wanted.to_string()),
++                got: event(&path).map(|v| cut(v.to_string())),
++            });
++        }
++    }
++    out
++}
++
++/// Calls `abort` if dropped before `disarm`.
++pub(crate) struct Guard {
++    observer: Arc<dyn CallObserver>,
++    token: u64,
++    depth: u8,
++    armed: bool,
++}
++
++impl Guard {
++    pub(crate) fn new(observer: Arc<dyn CallObserver>, token: u64, depth: u8) -> Self {
++        Self { observer, token, depth, armed: true }
++    }
++
++    pub(crate) fn disarm(&mut self) {
++        self.armed = false;
++    }
++}
++
++impl Drop for Guard {
++    fn drop(&mut self) {
++        if self.armed {
++            self.observer.abort(self.token, self.depth);
++        }
++    }
++}
++
++static OBSERVER: RwLock<Option<Arc<dyn CallObserver>>> = RwLock::new(None);
++
++/// Set (or clear) the process's observer.
++pub fn set_call_observer(observer: Option<Arc<dyn CallObserver>>) {
++    *OBSERVER.write().unwrap_or_else(|e| e.into_inner()) = observer;
++}
++
++pub(crate) fn current() -> Option<Arc<dyn CallObserver>> {
++    OBSERVER.read().unwrap_or_else(|e| e.into_inner()).clone()
++}
 diff --git a/vendor/smithy-server-runtime/src/operation.rs b/vendor/smithy-server-runtime/src/operation.rs
 index 931b05de57..e8fa6e28e2 100644
 --- a/vendor/smithy-server-runtime/src/operation.rs
