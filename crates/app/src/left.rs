@@ -245,18 +245,49 @@ pub fn met(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Left> {
             past.left(Kind::NotEmpty { key }, name, by)
         }
         ("dynamodb", "ConditionalCheckFailedException") => {
-            let (_, key) = call.target.as_deref()?.split_once(" · ")?;
-            let by = past.before().find(|c| {
-                matches!(
-                    c.operation.as_str(),
-                    "PutItem" | "UpdateItem" | "DeleteItem"
-                ) && c.region == call.region
-                    && c.target == call.target
-            })?;
-            if by.operation == "DeleteItem" {
+            let req = json(&call.request.body);
+            let expr = req["ConditionExpression"].as_str()?;
+            if !expr.to_ascii_lowercase().contains("attribute_not_exists") {
                 return None;
             }
-            past.left(Kind::Item { key: key.into() }, name, by)
+            let item_val = if req["Key"].is_object() {
+                &req["Key"]
+            } else {
+                &req["Item"]
+            };
+            let key_names = crate::empty::schema(&name, call, calls, runs)
+                .map(|s| crate::empty::keys(&s))
+                .filter(|k| !k.is_empty());
+            let (key, by) = if let Some(names) = key_names
+                && let Some(key) = crate::quiet::key_of(item_val, &names)
+            {
+                let id = ResourceId::of_call(call, &name);
+                let by = past
+                    .to(&id)
+                    .find(|c| changes(c, &name, &names).into_iter().any(|(k, _)| k == key))?;
+                if changes(by, &name, &names)
+                    .into_iter()
+                    .find(|(k, _)| k == &key)
+                    .is_some_and(|(_, put)| !put)
+                {
+                    return None;
+                }
+                (key, by)
+            } else {
+                let (_, key) = call.target.as_deref()?.split_once(" · ")?;
+                let by = past.before().find(|c| {
+                    matches!(
+                        c.operation.as_str(),
+                        "PutItem" | "UpdateItem" | "DeleteItem"
+                    ) && c.region == call.region
+                        && c.target == call.target
+                })?;
+                if by.operation == "DeleteItem" {
+                    return None;
+                }
+                (key.to_string(), by)
+            };
+            past.left(Kind::Item { key }, name, by)
         }
         _ => None,
     }

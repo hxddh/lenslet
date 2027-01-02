@@ -395,6 +395,7 @@ pub fn finder(ui: Ui) -> impl IntoElement {
         if ui.focus_search.get() == 0 {
             return;
         }
+        ui.focus_search.set(0);
         // With no room for the field, the palette looks in the calls too.
         if ui.narrow.get_untracked() {
             ui.palette.set(true);

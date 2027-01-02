@@ -175,9 +175,22 @@ fn apigateway_ses_multiregion_and_local_inspect() {
         "{jp_page:?}"
     );
 
-    // 4. Local read-only inspection API (`/_lenslet/v1/...`).
+    // 4. Local inspection API (`/_lenslet/v1/...`) with Bearer authentication.
     let calls_before = engine.call_count();
-    let (status_code, status_body) = raw_http(engine.port, "GET", "/_lenslet/v1/status", &[]);
+    let bearer = format!("Bearer {}", engine.inspect_token());
+    let auth = [("Authorization", bearer.as_str())];
+
+    let (unauth_code, _) = raw_http(engine.port, "GET", "/_lenslet/v1/status", &[]);
+    assert_eq!(unauth_code, 401);
+    let (wrong_code, _) = raw_http(
+        engine.port,
+        "GET",
+        "/_lenslet/v1/status",
+        &[("Authorization", "Bearer wrong-token")],
+    );
+    assert_eq!(wrong_code, 401);
+
+    let (status_code, status_body) = raw_http(engine.port, "GET", "/_lenslet/v1/status", &auth);
     assert_eq!(status_code, 200);
     let status_json: Value = serde_json::from_str(&status_body).unwrap();
     let regions: Vec<&str> = status_json["regions"]
@@ -188,12 +201,12 @@ fn apigateway_ses_multiregion_and_local_inspect() {
         .collect();
     assert!(regions.contains(&"us-east-1") && regions.contains(&"ap-northeast-1"));
 
-    let (diag_code, diag_body) = raw_http(engine.port, "GET", "/_lenslet/v1/diagnosis", &[]);
+    let (diag_code, diag_body) = raw_http(engine.port, "GET", "/_lenslet/v1/diagnosis", &auth);
     assert_eq!(diag_code, 200);
     let diag_json: Value = serde_json::from_str(&diag_body).unwrap();
     assert_eq!(diag_json["failed"], Value::Bool(false));
 
-    let (pol_code, pol_body) = raw_http(engine.port, "GET", "/_lenslet/v1/policy", &[]);
+    let (pol_code, pol_body) = raw_http(engine.port, "GET", "/_lenslet/v1/policy", &auth);
     assert_eq!(pol_code, 200);
     assert!(pol_body.contains("dynamodb:PutItem"), "{pol_body}");
 
@@ -202,10 +215,13 @@ fn apigateway_ses_multiregion_and_local_inspect() {
         engine.port,
         "GET",
         "/_lenslet/v1/status",
-        &[("Origin", "https://evil.example")],
+        &[
+            ("Origin", "https://evil.example"),
+            ("Authorization", bearer.as_str()),
+        ],
     );
     assert_eq!(cors_code, 403);
-    let (post_code, _) = raw_http(engine.port, "POST", "/_lenslet/v1/status", &[]);
+    let (post_code, _) = raw_http(engine.port, "POST", "/_lenslet/v1/status", &auth);
     assert_eq!(post_code, 405);
     assert_eq!(
         engine.call_count(),

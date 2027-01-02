@@ -65,17 +65,18 @@ fn undo<'a>(headers: &HeaderMap, body: &'a [u8], limit: u64) -> Decoded<'a> {
         truncated: false,
     };
     if (streaming || encodings.iter().any(|e| e == "aws-chunked"))
-        && let Some(payload) = unchunk(&decoded.bytes)
+        && let Some((payload, whole)) = unchunk_within(&decoded.bytes, limit as usize)
     {
         decoded.bytes = Cow::Owned(payload);
         decoded.encoding.push("aws-chunked");
+        decoded.truncated |= !whole;
     }
     if encodings.iter().any(|e| e == "gzip" || e == "x-gzip")
         && let Some((payload, whole)) = inflate(&decoded.bytes, limit)
     {
         decoded.bytes = Cow::Owned(payload);
         decoded.encoding.push("gzip");
-        decoded.truncated = !whole;
+        decoded.truncated |= !whole;
     }
     decoded
 }
@@ -84,18 +85,32 @@ fn undo<'a>(headers: &HeaderMap, body: &'a [u8], limit: u64) -> Decoded<'a> {
 /// and the data, chunk after chunk, to a chunk of size 0 and the trailing
 /// headers (`x-amz-checksum-crc32:…`) after it.
 pub fn unchunk(body: &[u8]) -> Option<Vec<u8>> {
-    let mut payload = Vec::with_capacity(body.len());
+    unchunk_within(body, usize::MAX).map(|(payload, _)| payload)
+}
+
+fn unchunk_within(body: &[u8], limit: usize) -> Option<(Vec<u8>, bool)> {
+    let mut payload = Vec::with_capacity(body.len().min(limit).min(64 * 1024));
     let mut rest = body;
     loop {
         let end = rest.windows(2).position(|w| w == b"\r\n")?;
         let line = std::str::from_utf8(&rest[..end]).ok()?;
         let size = line.split(';').next()?.trim();
+        if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let size = usize::from_str_radix(size, 16).ok()?;
         rest = &rest[end + 2..];
         if size == 0 {
-            return Some(payload);
+            return Some((payload, true));
         }
-        payload.extend_from_slice(rest.get(..size)?);
+        let chunk = rest.get(..size)?;
+        let room = limit.saturating_sub(payload.len());
+        if room > 0 {
+            payload.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        if chunk.len() > room {
+            return Some((payload, false));
+        }
         rest = rest.get(size..)?.strip_prefix(b"\r\n")?;
     }
 }
@@ -108,6 +123,9 @@ pub fn gunzip(body: &[u8]) -> Option<Vec<u8>> {
 /// A gzip body inflated to at most `limit` bytes, and whether that is all
 /// of it. A body cut short stops inflating there.
 fn inflate(body: &[u8], limit: u64) -> Option<(Vec<u8>, bool)> {
+    if body.is_empty() {
+        return None;
+    }
     let mut out = Vec::new();
     let mut reader = flate2::read::MultiGzDecoder::new(body).take(limit + 1);
     match reader.read_to_end(&mut out) {

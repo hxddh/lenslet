@@ -64,7 +64,8 @@ impl Report {
 
     /// It used nine tenths of its memory or more.
     pub fn near_memory(&self) -> bool {
-        self.memory_mb > 0 && self.max_memory_mb * 10 >= self.memory_mb * 9
+        self.memory_mb > 0
+            && self.max_memory_mb.saturating_mul(10) >= self.memory_mb.saturating_mul(9)
     }
 
     /// `812 ms (billed 813 ms) · cold start 240 ms · 92 of 128 MB`.
@@ -468,7 +469,11 @@ pub fn thrown(call: &Call) -> Option<Thrown> {
     let text = |name: &str| logged[name].as_str().filter(|s| !s.is_empty());
     let (kind, said, stack) = match (text("errorType"), text("errorMessage")) {
         (Some(kind), said) => {
-            let stack = logged["stack"].as_array().into_iter().flatten();
+            let stack = logged["stack"]
+                .as_array()
+                .or_else(|| logged["stackTrace"].as_array())
+                .into_iter()
+                .flatten();
             let stack = stack.filter_map(Value::as_str).collect::<Vec<_>>();
             (kind, said.unwrap_or_default().to_string(), stack.join("\n"))
         }
@@ -487,13 +492,14 @@ pub fn thrown(call: &Call) -> Option<Thrown> {
         }
     };
     // (`Sandbox.Timedout`, `Runtime.ExitError`: no line of code's.)
-    if kind.contains('.') || kind == "Unhandled" {
+    if kind.starts_with("Sandbox.") || kind.starts_with("Runtime.") || kind == "Unhandled" {
         return None;
     }
+    let has_task = stack.contains(TASK);
     let (mut place, mut code) = (None, None);
     let mut lines = stack.lines().map(str::trim).peekable();
     while let Some(line) = lines.next() {
-        if !line.contains(TASK) {
+        if has_task && !line.contains(TASK) {
             continue;
         }
         let before = place.clone();
@@ -534,6 +540,9 @@ pub async fn watch(emulator: Emulator, session: Session) {
         request_id: String,
         at_ms: u64,
         generation: u64,
+        /// A synchronous HTTP 200 invocation that already succeeded without
+        /// `X-Amz-Function-Error`: log `[ERROR]` lines are grumbles, not crashes.
+        sync_ok: bool,
     }
     let mut pending: HashMap<(String, String), Vec<Pending>> = HashMap::new();
     let mut seen = 0usize;
@@ -550,6 +559,13 @@ pub async fn watch(emulator: Emulator, session: Session) {
                 && call.function.is_none()
                 && let Some((function, request_id)) = invoked(&call)
             {
+                let async_invoke = call.operation == "InvokeAsync"
+                    || call.status == 202
+                    || call.request.headers.iter().any(|(n, v)| {
+                        n.eq_ignore_ascii_case("x-amz-invocation-type")
+                            && v.eq_ignore_ascii_case("Event")
+                    });
+                let sync_ok = !async_invoke && call.status == 200 && !call.failed();
                 let region = call
                     .region
                     .clone()
@@ -562,6 +578,7 @@ pub async fn watch(emulator: Emulator, session: Session) {
                         request_id,
                         at_ms: call.at_ms,
                         generation: call.generation,
+                        sync_ok,
                     });
             }
         }
@@ -584,6 +601,9 @@ pub async fn watch(emulator: Emulator, session: Session) {
             runs.retain(|p| match read(&events, &p.request_id) {
                 Some(run) if run.ended => {
                     let mut run = with_timeout(run, timeout_ms);
+                    if p.sync_ok {
+                        run.failure = None;
+                    }
                     if run.failure.is_none()
                         && let Some(report) = &mut run.report
                     {

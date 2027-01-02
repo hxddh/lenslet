@@ -84,8 +84,18 @@ pub fn caller(message: &str) -> Option<String> {
 }
 
 /// What a policy document allows: each action of an `Allow` statement on
-/// each of its resources. A document that is not one allows nothing.
+/// each of its resources (ignoring statements with `Condition` or `NotAction`/`NotResource`).
+/// A document that is not valid JSON allows nothing.
 pub fn allowed(document: &str) -> Vec<Access> {
+    statements_with_effect(document, "Allow")
+}
+
+/// What a policy document explicitly denies (ignoring conditional `Deny` statements).
+pub fn denied(document: &str) -> Vec<Access> {
+    statements_with_effect(document, "Deny")
+}
+
+fn statements_with_effect(document: &str, effect: &str) -> Vec<Access> {
     let Ok(value) = serde_json::from_str::<Value>(document) else {
         return Vec::new();
     };
@@ -107,7 +117,7 @@ pub fn allowed(document: &str) -> Vec<Access> {
     statements
         .iter()
         .filter(|s| {
-            s["Effect"] == "Allow"
+            s["Effect"] == effect
                 && !s
                     .get("Condition")
                     .and_then(Value::as_object)
@@ -125,9 +135,110 @@ pub fn allowed(document: &str) -> Vec<Access> {
         .collect()
 }
 
+/// Difference between the permissions code needed and an existing IAM policy document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyDiff {
+    /// Permissions needed by the observed calls that are not allowed (or are explicitly denied)
+    /// by the existing policy.
+    pub missing: Vec<Access>,
+    /// `Allow` entries in the existing policy that matched none of the observed calls.
+    pub unused: Vec<Access>,
+}
+
+/// Wildcard glob matching (`*` matches any sequence, `?` matches one character).
+pub fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut back) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            back = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            back += 1;
+            ti = back;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Whether policy resource pattern `has` covers observed Footprint/Concrete ARN `need`.
+pub fn resource_matches(has: &str, need: &str) -> bool {
+    if glob(has, need) {
+        return true;
+    }
+    fn split(s: &str) -> Option<[&str; 6]> {
+        let mut parts = s.splitn(6, ':');
+        let arn = [
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+            parts.next()?,
+        ];
+        (arn[0] == "arn").then_some(arn)
+    }
+    let (Some(h), Some(n)) = (split(has), split(need)) else {
+        return false;
+    };
+    let field_ok = |hp: &str, np: &str| glob(hp, np) || np == "*";
+    glob(h[1], n[1])
+        && glob(h[2], n[2])
+        && field_ok(h[3], n[3])
+        && field_ok(h[4], n[4])
+        && glob(h[5], n[5])
+}
+
+/// Compare observed `needed` accesses against an existing IAM policy JSON document.
+pub fn diff(needed: &[Access], existing_document: &str) -> Result<PolicyDiff, String> {
+    let _: Value = serde_json::from_str(existing_document)
+        .map_err(|e| format!("invalid IAM policy JSON: {e}"))?;
+    let allows = allowed(existing_document);
+    let denies = denied(existing_document);
+    let covers = |entry: &Access, target: &Access| {
+        glob(
+            &entry.action.to_ascii_lowercase(),
+            &target.action.to_ascii_lowercase(),
+        ) && resource_matches(&entry.resource, &target.resource)
+    };
+    let mut unique_needed: Vec<Access> = needed.to_vec();
+    unique_needed.sort();
+    unique_needed.dedup();
+
+    let mut missing = Vec::new();
+    for need in &unique_needed {
+        let is_allowed = allows.iter().any(|a| covers(a, need));
+        let is_denied = denies.iter().any(|d| covers(d, need));
+        if !is_allowed || is_denied {
+            missing.push(need.clone());
+        }
+    }
+    let mut unused = Vec::new();
+    for allow in &allows {
+        if !unique_needed.iter().any(|need| covers(allow, need)) && !unused.contains(allow) {
+            unused.push(allow.clone());
+        }
+    }
+    Ok(PolicyDiff { missing, unused })
+}
+
 /// Which fields of a service's ARNs are empty in AWS (region, account).
 fn empty_fields(service: &str, resource: &str) -> (bool, bool) {
     match service {
+        "s3" if resource.starts_with("accesspoint/") || resource.starts_with("outpost/") => {
+            (false, false)
+        }
         "s3" | "route53" => (true, true),
         "iam" | "sts" | "cloudfront" => (true, false),
         "apigateway" => (false, true),
@@ -302,5 +413,46 @@ mod tests {
             Some("arn:aws:iam::000000000000:user/ci")
         );
         assert!(caller("Access Denied").is_none());
+    }
+
+    #[test]
+    fn diff_respects_explicit_deny_and_reports_missing_and_unused() {
+        let existing = r#"{
+            "Version": "2012-10-17",
+            "Statement": [
+                {"Effect": "Allow", "Action": ["s3:GetObject", "s3:DeleteObject", "sqs:SendMessage"], "Resource": ["arn:aws:s3:::prod/*", "arn:aws:sqs:us-east-1:000000000000:unused-q"]},
+                {"Effect": "Deny", "Action": "s3:DeleteObject", "Resource": "arn:aws:s3:::prod/*"}
+            ]
+        }"#;
+        assert_eq!(
+            denied(existing),
+            vec![Access::new("s3:DeleteObject", "arn:aws:s3:::prod/*")]
+        );
+        let needed = vec![
+            Access::new("s3:GetObject", "arn:aws:s3:::prod/*"),
+            Access::new("s3:DeleteObject", "arn:aws:s3:::prod/*"),
+            Access::new("dynamodb:PutItem", "arn:aws:dynamodb:*:*:table/orders"),
+        ];
+        let result = diff(&needed, existing).unwrap();
+        assert_eq!(
+            result.missing,
+            vec![
+                Access::new("dynamodb:PutItem", "arn:aws:dynamodb:*:*:table/orders"),
+                Access::new("s3:DeleteObject", "arn:aws:s3:::prod/*"),
+            ]
+        );
+        assert!(result.unused.contains(&Access::new(
+            "sqs:SendMessage",
+            "arn:aws:sqs:us-east-1:000000000000:unused-q"
+        )));
+    }
+
+    #[test]
+    fn keeps_region_and_account_on_s3_access_point_arns() {
+        let compiled = compile(&[Access::new(
+            "s3:GetObject",
+            "arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object/*",
+        )]);
+        assert!(compiled.contains("arn:aws:s3:us-east-1:123456789012:accesspoint/my-ap/object/*"));
     }
 }

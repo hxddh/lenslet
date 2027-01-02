@@ -1740,17 +1740,25 @@ pub async fn own_policies_allow(
         .iter()
         .flat_map(|d| lenslet_core::policy::allowed(d))
         .collect();
-    let allowed_in = |need: &lenslet_core::access::Access, region: &str| {
-        own.iter().any(|has| {
+    let denied: Vec<lenslet_core::access::Access> = documents
+        .iter()
+        .flat_map(|d| lenslet_core::policy::denied(d))
+        .collect();
+    let matches_in = |list: &[lenslet_core::access::Access],
+                      need: &lenslet_core::access::Access,
+                      region: &str| {
+        list.iter().any(|has| {
             glob(
                 &has.action.to_ascii_lowercase(),
                 &need.action.to_ascii_lowercase(),
             ) && arn_allows(&has.resource, &need.resource, region)
         })
     };
-    accesses
-        .iter()
-        .all(|need| regions.iter().all(|region| allowed_in(need, region)))
+    accesses.iter().all(|need| {
+        regions
+            .iter()
+            .all(|region| matches_in(&own, need, region) && !matches_in(&denied, need, region))
+    })
 }
 
 /// Whether a policy statement's `Resource` (`has`) covers a Footprint ARN

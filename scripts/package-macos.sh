@@ -4,6 +4,7 @@
 set -euo pipefail
 version="$1"; dist="$2"
 work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
 app="$work/Lenslet.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$dist"
 bin="target/aarch64-apple-darwin/release/lenslet"
@@ -44,18 +45,21 @@ cat > "$app/Contents/Resources/install-cli.sh" <<'CLI'
 set -eu
 app="$(cd "$(dirname "$0")/../.." && pwd -P)"
 bin="${1:-/usr/local/bin}"
-new="$(mktemp)"
-trap 'rm -f "$new"' EXIT
-printf '#!/bin/sh\nexec "%s/Contents/MacOS/lenslet" "$@"\n' "$app" > "$new"
-if mkdir -p "$bin" 2>/dev/null && [ -w "$bin" ]; then
-  install -m 755 "$new" "$bin/lenslet"
+quoted_app="$(printf '%s' "$app" | sed "s/'/'\\\\''/g")"
+tmp_dir="$(mktemp -d)"
+chmod 700 "$tmp_dir"
+new="$tmp_dir/lenslet"
+trap 'rm -rf "$tmp_dir"' EXIT
+printf "#!/bin/sh\nexec '%s/Contents/MacOS/lenslet' \"\$@\"\n" "$quoted_app" > "$new"
+if mkdir -p -- "$bin" 2>/dev/null && [ -w "$bin" ]; then
+  install -m 755 -- "$new" "$bin/lenslet"
 elif [ -t 0 ]; then
-  sudo sh -c 'mkdir -p "$1" && install -m 755 "$2" "$1/lenslet"' sh "$bin" "$new"
+  sudo sh -c 'mkdir -p -- "$1" && install -m 755 -- "$2" "$1/lenslet"' sh "$bin" "$new"
 else
   # From a menu: macOS asks for the password.
   osascript - "$bin" "$new" <<'ASK'
 on run {bin, new}
-  do shell script "mkdir -p " & quoted form of bin & " && install -m 755 " & quoted form of new & " " & quoted form of (bin & "/lenslet") with administrator privileges
+  do shell script "mkdir -p -- " & quoted form of bin & " && install -m 755 -- " & quoted form of new & " " & quoted form of (bin & "/lenslet") with administrator privileges
 end run
 ASK
 fi

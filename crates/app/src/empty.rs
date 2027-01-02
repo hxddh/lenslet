@@ -522,24 +522,36 @@ impl Condition {
     /// `None` when that is not known.
     pub fn met(&self, item: &Item) -> Option<bool> {
         let Some(value) = item.has.get(&self.attribute) else {
-            return item.whole.then_some(self.op == Op::Absent);
+            return item
+                .whole
+                .then_some(matches!(self.op, Op::Absent | Op::Is("<>")));
         };
         let first = self.values.first();
         let order = |other: &Value| compare(value, other);
+        let both_binary = |other: &Value| value["B"].is_string() && other["B"].is_string();
         Some(match self.op {
             Op::Exists => true,
             Op::Absent => false,
             Op::Is("=") => value == first? || order(first?) == Some(std::cmp::Ordering::Equal),
             Op::Is("<>") => !(value == first? || order(first?) == Some(std::cmp::Ordering::Equal)),
-            Op::Is(op) => order(first?).is_some_and(|o| match op {
-                "<" => o.is_lt(),
-                "<=" => o.is_le(),
-                ">" => o.is_gt(),
-                _ => o.is_ge(),
-            }),
+            Op::Is(op) => {
+                let other = first?;
+                if both_binary(other) {
+                    return None;
+                }
+                order(other).is_some_and(|o| match op {
+                    "<" => o.is_lt(),
+                    "<=" => o.is_le(),
+                    ">" => o.is_gt(),
+                    _ => o.is_ge(),
+                })
+            }
             Op::Between => {
-                order(first?).is_some_and(|o| o.is_ge())
-                    && order(self.values.get(1)?).is_some_and(|o| o.is_le())
+                let (lo, hi) = (first?, self.values.get(1)?);
+                if both_binary(lo) || both_binary(hi) {
+                    return None;
+                }
+                order(lo).is_some_and(|o| o.is_ge()) && order(hi).is_some_and(|o| o.is_le())
             }
             Op::In => self
                 .values
@@ -572,8 +584,11 @@ fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     if let (Some(a), Some(b)) = (a["S"].as_str(), b["S"].as_str()) {
         return Some(a.cmp(b));
     }
-    let number = |v: &Value| v["N"].as_str()?.parse::<f64>().ok();
-    number(a)?.partial_cmp(&number(b)?)
+    let (a, b) = (a["N"].as_str()?, b["N"].as_str()?);
+    if let (Ok(ai), Ok(bi)) = (a.parse::<i128>(), b.parse::<i128>()) {
+        return Some(ai.cmp(&bi));
+    }
+    a.parse::<f64>().ok()?.partial_cmp(&b.parse::<f64>().ok()?)
 }
 
 pub(crate) fn kind(value: &Value) -> Option<&'static str> {
@@ -840,22 +855,26 @@ fn records(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Option<Empty> {
 
 /// The parameters put and not deleted since.
 fn put_parameters(call: &Call, calls: &[Arc<Call>], runs: &[Run]) -> Vec<String> {
-    let (mut gone, mut there) = (Vec::new(), Vec::new());
+    let mut seen = std::collections::HashSet::new();
+    let mut there = Vec::new();
     for c in past(call, calls, runs) {
         let body = json(&c.request.body);
-        let list = match c.operation.as_str() {
-            "PutParameter" => &mut there,
-            "DeleteParameter" | "DeleteParameters" => &mut gone,
+        let put = match c.operation.as_str() {
+            "PutParameter" => true,
+            "DeleteParameter" | "DeleteParameters" => false,
             _ => continue,
         };
         let many = body["Names"].as_array().into_iter().flatten();
-        for name in many.chain(std::iter::once(&body["Name"])) {
-            list.extend(name.as_str().map(String::from));
+        for name in many
+            .chain(std::iter::once(&body["Name"]))
+            .filter_map(Value::as_str)
+        {
+            if seen.insert(name.to_string()) && put {
+                there.push(name.to_string());
+            }
         }
     }
     there.sort();
-    there.dedup();
-    there.retain(|name| !gone.contains(name));
     there
 }
 

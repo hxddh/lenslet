@@ -301,6 +301,7 @@ fn own_access(
 ) -> Vec<Access> {
     match (prefix, operation) {
         ("apigateway", _) => return apigateway_management(mode, trace),
+        ("s3", "DeleteObjects") => return s3_delete_objects(mode, trace),
         ("dynamodb", op) if op.starts_with("Transact") => return transaction(mode, trace, body),
         ("dynamodb", op) if is_partiql(op) => return partiql(mode, trace, body),
         ("kms", "ReEncrypt") => return kms_reencrypt(mode, trace, body),
@@ -486,6 +487,7 @@ fn iam_prefix(service: &str) -> &str {
     match service {
         "monitoring" => "cloudwatch",
         "email" | "sesv2" => "ses",
+        "apigatewayv2" => "apigateway",
         "bedrock-runtime" => "bedrock",
         "streams.dynamodb" | "dynamodbstreams" => "dynamodb",
         "appconfigdata" => "appconfig",
@@ -696,8 +698,12 @@ fn partiql(mode: Mode, trace: &Trace, body: &Body) -> Vec<Access> {
 /// The IAM action and target (table, index) of one PartiQL statement.
 #[allow(clippy::type_complexity)]
 fn partiql_statement(statement: &str) -> Option<(&'static str, Option<(String, Option<String>)>)> {
-    let mut words = statement.split_whitespace();
-    let verb = words.next()?.to_ascii_uppercase();
+    let cleaned = strip_sql_comments(statement);
+    let trimmed = cleaned.trim_start();
+    let verb_end = trimmed
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(trimmed.len());
+    let verb = trimmed[..verb_end].to_ascii_uppercase();
     let (action, keyword) = match verb.as_str() {
         "SELECT" => ("PartiQLSelect", Some("FROM")),
         "INSERT" => ("PartiQLInsert", Some("INTO")),
@@ -706,27 +712,96 @@ fn partiql_statement(statement: &str) -> Option<(&'static str, Option<(String, O
         _ => return None,
     };
     let target_start = match keyword {
-        None => statement.trim_start()[verb.len()..].trim_start(),
-        Some(keyword) => after_keyword(statement, keyword)?,
+        None => trimmed[verb_end..].trim_start(),
+        Some(keyword) => after_keyword(&cleaned, keyword)?,
     };
     Some((action, partiql_target(target_start)))
 }
 
-/// The text after the first whitespace-delimited `keyword` (ASCII, any case).
+/// Replace `-- …\n` and `/* … */` SQL comments outside string/identifier quotes with spaces.
+fn strip_sql_comments(statement: &str) -> String {
+    let bytes = statement.as_bytes();
+    let mut out = String::with_capacity(statement.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = statement[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if b == q {
+                if bytes.get(i) == Some(&q) {
+                    out.push(q as char);
+                    i += 1;
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+        } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            out.push(' ');
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push(' ');
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            let ch = statement[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// The text after the first `keyword` outside string/identifier quotes (ASCII, any case).
 fn after_keyword<'a>(statement: &'a str, keyword: &str) -> Option<&'a str> {
-    let upper = statement.to_ascii_uppercase();
-    let bytes = upper.as_bytes();
-    let mut from = 0;
-    while let Some(found) = upper[from..].find(keyword) {
-        let at = from + found;
-        let end = at + keyword.len();
-        if at > 0
-            && bytes[at - 1].is_ascii_whitespace()
-            && bytes.get(end).is_some_and(u8::is_ascii_whitespace)
+    let bytes = statement.as_bytes();
+    let kw = keyword.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            i += 1;
+            if b == q {
+                if bytes.get(i) == Some(&q) {
+                    i += 1;
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let end = i + kw.len();
+        if end <= bytes.len()
+            && bytes[i..end].eq_ignore_ascii_case(kw)
+            && (i == 0 || !is_word(bytes[i - 1]))
+            && bytes
+                .get(end)
+                .is_some_and(|&next| next.is_ascii_whitespace() || next == b'"')
         {
             return Some(statement[end..].trim_start());
         }
-        from = end;
+        i += 1;
     }
     None
 }
@@ -735,8 +810,21 @@ fn after_keyword<'a>(statement: &'a str, keyword: &str) -> Option<&'a str> {
 fn partiql_target(text: &str) -> Option<(String, Option<String>)> {
     fn ident(text: &str) -> Option<(String, &str)> {
         if let Some(rest) = text.strip_prefix('"') {
-            let end = rest.find('"')?;
-            Some((rest[..end].to_string(), &rest[end + 1..]))
+            let mut out = String::new();
+            let mut chars = rest.char_indices().peekable();
+            while let Some((i, ch)) = chars.next() {
+                if ch == '"' {
+                    if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                        chars.next();
+                        out.push('"');
+                    } else {
+                        return (!out.is_empty()).then_some((out, &rest[i + 1..]));
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            None
         } else {
             let end = text
                 .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
@@ -774,20 +862,19 @@ impl Body {
                 Err(_) => Body::None,
             };
         }
-        if trace
-            .request
-            .content_type
-            .as_deref()
-            .is_some_and(|t| t.starts_with("application/x-www-form-urlencoded"))
-            || trimmed.starts_with("Action=")
+        if trace.request.content_type.as_deref().is_some_and(|t| {
+            t.to_ascii_lowercase()
+                .starts_with("application/x-www-form-urlencoded")
+        }) || trimmed.starts_with("Action=")
+            || trimmed.contains("&Action=")
         {
             let fields = text
                 .split('&')
                 .filter_map(|pair| pair.split_once('='))
                 .map(|(key, value)| {
                     (
-                        key.to_string(),
-                        wire::query_param(&format!("?v={value}"), "v").unwrap_or_default(),
+                        wire::percent_decode_query(key.trim()),
+                        wire::percent_decode_query(value),
                     )
                 })
                 .collect();
@@ -1121,11 +1208,12 @@ fn strip_uuids(name: &str) -> String {
 
 /// Last path segment of a URL or ARN-ish name: queue URLs, ARNs, plain names.
 fn last_segment(value: &str) -> &str {
-    value
+    let trimmed = value.trim_end_matches('/');
+    trimmed
         .rsplit(['/', ':'])
         .next()
         .filter(|segment| !segment.is_empty())
-        .unwrap_or(value)
+        .unwrap_or(trimmed)
 }
 
 /// The resources an action applies to: usually one; one per table for a
@@ -1186,6 +1274,7 @@ fn single_resource(
     match prefix {
         "sqs" => sqs_resource(mode, trace, body),
         "sns" => sns_resource(mode, operation, trace, body),
+        "lambda" if operation == "CreateEventSourceMapping" => None,
         "lambda" => lambda_target(trace, body).map(|target| target.arn(mode, trace)),
         "secretsmanager" => body
             .field("SecretId")
@@ -1461,13 +1550,14 @@ fn log_group_arn(mode: Mode, trace: &Trace, group: &str) -> String {
         return if group.ends_with(":*") {
             group.to_string()
         } else {
-            format!("{group}:*")
+            format!("{}:*", group.trim_end_matches(':'))
         };
     }
     let raw = group
         .split_once(":log-group:")
         .map_or(group, |(_, rest)| rest)
-        .trim_end_matches(":*");
+        .trim_end_matches(":*")
+        .trim_end_matches(':');
     arn_for(
         mode,
         trace,
@@ -1719,6 +1809,15 @@ fn event_bus_arn(mode: Mode, trace: &Trace, bus: &str) -> String {
 fn states_execution_arn(mode: Mode, trace: &Trace, exec: &str) -> String {
     if mode == Mode::Concrete && exec.starts_with("arn:") {
         return exec.to_string();
+    }
+    if let Some((_, rest)) = exec.split_once(":express:") {
+        let machine = rest.split(':').next().unwrap_or(rest);
+        return arn_for(
+            mode,
+            trace,
+            "states",
+            &format!("express:{}:*", norm(mode, machine)),
+        );
     }
     if let Some((_, rest)) = exec.split_once(":execution:") {
         let machine = rest.split(':').next().unwrap_or(rest);
@@ -1986,6 +2085,7 @@ impl LambdaTarget {
                 rest.first().copied(),
             ),
             [_account, "function", name, rest @ ..] => (None, *name, rest.first().copied()),
+            ["function", name, rest @ ..] => (None, *name, rest.first().copied()),
             [name, qualifier] => (None, *name, Some(*qualifier)),
             [name] => (None, *name, None),
             _ => return None,
@@ -2048,7 +2148,7 @@ fn is_foundation_model_id(id: &str) -> bool {
         && provider.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
-fn s3_resources(mode: Mode, operation: &str, trace: &Trace) -> Vec<String> {
+fn s3_bucket_and_key(trace: &Trace) -> (Option<String>, String) {
     let bare = trace.path.split('?').next().unwrap_or(&trace.path);
     let host = wire::strip_port(&trace.host);
     let host_bucket = wire::s3_host_bucket(host);
@@ -2068,7 +2168,61 @@ fn s3_resources(mode: Mode, operation: &str, trace: &Trace) -> Vec<String> {
             }
         }
     };
-    let decoded_key = wire::percent_decode_path(raw_key);
+    (raw_bucket, wire::percent_decode_path(raw_key))
+}
+
+/// `DeleteObjects` needs `s3:DeleteObjectVersion` for entries that specify a
+/// `<VersionId>` and `s3:DeleteObject` for entries that do not.
+fn s3_delete_objects(mode: Mode, trace: &Trace) -> Vec<Access> {
+    let (Some(raw_bucket), _) = s3_bucket_and_key(trace) else {
+        return vec![Access::new("s3:DeleteObject", "*")];
+    };
+    let bucket = norm(mode, &raw_bucket);
+    let xml = trace
+        .request
+        .body
+        .as_ref()
+        .filter(|b| !b.truncated)
+        .and_then(|b| b.text.as_deref())
+        .unwrap_or("");
+    let parsed = parse_s3_delete_objects(xml);
+    match (mode, parsed) {
+        (Mode::Concrete, Ok(items)) => {
+            let mut out: Vec<Access> = Vec::with_capacity(items.len());
+            for (key, versioned) in items {
+                let action = if versioned {
+                    "s3:DeleteObjectVersion"
+                } else {
+                    "s3:DeleteObject"
+                };
+                let access = Access::new(action, format!("arn:aws:s3:::{bucket}/{key}"));
+                if !out.contains(&access) {
+                    out.push(access);
+                }
+            }
+            out
+        }
+        (Mode::Footprint, Ok(items)) => {
+            let mut out = Vec::new();
+            let res = format!("arn:aws:s3:::{bucket}/*");
+            if items.iter().any(|(_, versioned)| !versioned) {
+                out.push(Access::new("s3:DeleteObject", res.clone()));
+            }
+            if items.iter().any(|(_, versioned)| *versioned) {
+                out.push(Access::new("s3:DeleteObjectVersion", res));
+            }
+            out
+        }
+        // Fail closed when XML is missing, truncated, or malformed.
+        (_, Err(())) => vec![Access::new(
+            "s3:DeleteObject",
+            format!("arn:aws:s3:::{bucket}/*"),
+        )],
+    }
+}
+
+fn s3_resources(mode: Mode, operation: &str, trace: &Trace) -> Vec<String> {
+    let (raw_bucket, decoded_key) = s3_bucket_and_key(trace);
     let has_key = !decoded_key.is_empty();
     let Some(raw_bucket) = raw_bucket else {
         return vec!["*".to_string()];
@@ -2084,6 +2238,9 @@ fn s3_resources(mode: Mode, operation: &str, trace: &Trace) -> Vec<String> {
             | "ListObjectVersions"
             | "ListMultipartUploads"
     );
+    if operation == "PostObject" {
+        return vec![format!("arn:aws:s3:::{bucket}/*")];
+    }
     if operation == "DeleteObjects" && !bucket_level {
         return match mode {
             Mode::Footprint => vec![format!("arn:aws:s3:::{bucket}/*")],
@@ -2095,10 +2252,10 @@ fn s3_resources(mode: Mode, operation: &str, trace: &Trace) -> Vec<String> {
                     .filter(|b| !b.truncated)
                     .and_then(|b| b.text.as_deref())
                     .unwrap_or("");
-                match parse_s3_delete_keys(xml) {
-                    Ok(keys) => keys
+                match parse_s3_delete_objects(xml) {
+                    Ok(items) => items
                         .into_iter()
-                        .map(|key| format!("arn:aws:s3:::{bucket}/{key}"))
+                        .map(|(key, _)| format!("arn:aws:s3:::{bucket}/{key}"))
                         .collect(),
                     // Keys that cannot be read (truncated or malformed XML,
                     // DTD/entity declarations, unknown references) stand as
@@ -2119,17 +2276,20 @@ fn s3_resources(mode: Mode, operation: &str, trace: &Trace) -> Vec<String> {
     }
 }
 
-/// Strictly parse `<Delete><Object><Key>...</Key></Object>...</Delete>` payloads,
-/// resolving all XML 1.0 named entities, decimal (`&#47;`) and hex (`&#x2f;`)
+/// Strictly parse `<Delete><Object><Key>...</Key>[<VersionId>...</VersionId>]</Object>...</Delete>`
+/// payloads, resolving all XML 1.0 named entities, decimal (`&#47;`) and hex (`&#x2f;`)
 /// character references, and `<![CDATA[...]]>` sections while failing closed
 /// (`Err(())`) on DTD/`<!ENTITY` declarations, unknown entities, or malformed markup.
-fn parse_s3_delete_keys(raw_xml: &str) -> Result<Vec<String>, ()> {
+fn parse_s3_delete_objects(raw_xml: &str) -> Result<Vec<(String, bool)>, ()> {
     let xml = raw_xml.strip_prefix('\u{FEFF}').unwrap_or(raw_xml);
     let mut pos = 0usize;
     let mut stack: Vec<&str> = Vec::new();
     let mut saw_root = false;
     let mut in_key: Option<String> = None;
-    let mut keys: Vec<String> = Vec::new();
+    let mut in_version: Option<String> = None;
+    let mut cur_key: Option<String> = None;
+    let mut cur_versioned = false;
+    let mut items: Vec<(String, bool)> = Vec::new();
 
     fn local_name(tag: &str) -> &str {
         tag.rsplit_once(':').map_or(tag, |(_, local)| local)
@@ -2160,6 +2320,8 @@ fn parse_s3_delete_keys(raw_xml: &str) -> Result<Vec<String>, ()> {
             let end = after.find("]]>").ok_or(())?;
             if let Some(buf) = in_key.as_mut() {
                 buf.push_str(&after[..end]);
+            } else if let Some(buf) = in_version.as_mut() {
+                buf.push_str(&after[..end]);
             }
             pos += 9 + end + 3;
         } else if let Some(after) = rest.strip_prefix("<?") {
@@ -2179,16 +2341,30 @@ fn parse_s3_delete_keys(raw_xml: &str) -> Result<Vec<String>, ()> {
             if expected != raw_name {
                 return Err(());
             }
-            if local_name(raw_name) == "Key" {
-                let val = in_key.take().ok_or(())?;
-                if val.is_empty() {
-                    return Err(());
+            match local_name(raw_name) {
+                "Key" => {
+                    let val = in_key.take().ok_or(())?;
+                    if val.is_empty() {
+                        return Err(());
+                    }
+                    cur_key = Some(val);
                 }
-                keys.push(val);
+                "VersionId" => {
+                    let val = in_version.take().ok_or(())?;
+                    if !val.trim().is_empty() {
+                        cur_versioned = true;
+                    }
+                }
+                "Object" => {
+                    let key = cur_key.take().ok_or(())?;
+                    items.push((key, cur_versioned));
+                    cur_versioned = false;
+                }
+                _ => {}
             }
             pos += 2 + end + 1;
         } else if let Some(after) = rest.strip_prefix('<') {
-            if in_key.is_some() {
+            if in_key.is_some() || in_version.is_some() {
                 return Err(());
             }
             let end = find_tag_end(after)?;
@@ -2211,12 +2387,25 @@ fn parse_s3_delete_keys(raw_xml: &str) -> Result<Vec<String>, ()> {
                 }
                 saw_root = true;
             }
-            if local_name(raw_name) == "Key" {
-                let under_object = stack.last().is_some_and(|p| local_name(p) == "Object");
-                if !under_object || self_closing {
-                    return Err(());
+            match local_name(raw_name) {
+                "Object" if !self_closing => {
+                    cur_key = None;
+                    cur_versioned = false;
                 }
-                in_key = Some(String::new());
+                "Key" => {
+                    let under_object = stack.last().is_some_and(|p| local_name(p) == "Object");
+                    if !under_object || self_closing {
+                        return Err(());
+                    }
+                    in_key = Some(String::new());
+                }
+                "VersionId" if !self_closing => {
+                    let under_object = stack.last().is_some_and(|p| local_name(p) == "Object");
+                    if under_object {
+                        in_version = Some(String::new());
+                    }
+                }
+                _ => {}
             }
             if !self_closing {
                 stack.push(raw_name);
@@ -2236,16 +2425,23 @@ fn parse_s3_delete_keys(raw_xml: &str) -> Result<Vec<String>, ()> {
                 let decoded = decode_xml_text(chunk)?;
                 if let Some(buf) = in_key.as_mut() {
                     buf.push_str(&decoded);
+                } else if let Some(buf) = in_version.as_mut() {
+                    buf.push_str(&decoded);
                 }
             }
             pos += next_lt;
         }
     }
 
-    if !saw_root || !stack.is_empty() || in_key.is_some() || keys.is_empty() {
+    if !saw_root
+        || !stack.is_empty()
+        || in_key.is_some()
+        || in_version.is_some()
+        || items.is_empty()
+    {
         return Err(());
     }
-    Ok(keys)
+    Ok(items)
 }
 
 fn find_tag_end(s: &str) -> Result<usize, ()> {
@@ -3166,7 +3362,7 @@ mod tests {
                 "PostObject",
                 "/uploads",
                 "s3:PutObject",
-                "arn:aws:s3:::uploads",
+                "arn:aws:s3:::uploads/*",
             ),
             (
                 "SelectObjectContent",
@@ -3589,5 +3785,131 @@ mod tests {
         let mut put = call("s3", "PutObject", "PUT", "/b/k", None);
         put.request.body = cbor.request.body.clone();
         assert!(derive_call(&put).unverified.is_empty());
+    }
+
+    #[test]
+    fn v33_iam_derivation_hardening_cases() {
+        // PartiQL with SQL comments, string literals containing "from", and unspaced quotes.
+        for stmt in [
+            r#"/* read */ SELECT * FROM "orders""#,
+            "-- comment\nSELECT 'a from bogus' FROM \"orders\"",
+            r#"SELECT * FROM"orders""#,
+        ] {
+            let c = call(
+                "dynamodb",
+                "ExecuteStatement",
+                "POST",
+                "/",
+                Some(&serde_json::json!({ "Statement": stmt }).to_string()),
+            );
+            assert_eq!(
+                derive(&c).0,
+                vec![Access::new(
+                    "dynamodb:PartiQLSelect",
+                    "arn:aws:dynamodb:*:*:table/orders"
+                )],
+                "{stmt}"
+            );
+        }
+
+        // DeleteObjects with VersionId needs s3:DeleteObjectVersion.
+        let del = call(
+            "s3",
+            "DeleteObjects",
+            "POST",
+            "/ver-b?delete",
+            Some(
+                "<Delete><Object><Key>a.txt</Key><VersionId>v1</VersionId></Object><Object><Key>b.txt</Key></Object></Delete>",
+            ),
+        );
+        assert_eq!(
+            derive(&del).0,
+            vec![
+                Access::new("s3:DeleteObject", "arn:aws:s3:::ver-b/*"),
+                Access::new("s3:DeleteObjectVersion", "arn:aws:s3:::ver-b/*"),
+            ]
+        );
+        assert_eq!(
+            derive_call(&del).concrete_own,
+            vec![
+                Access::new("s3:DeleteObjectVersion", "arn:aws:s3:::ver-b/a.txt"),
+                Access::new("s3:DeleteObject", "arn:aws:s3:::ver-b/b.txt"),
+            ]
+        );
+
+        // lambda:CreateEventSourceMapping only supports Resource "*".
+        let esm = call(
+            "lambda",
+            "CreateEventSourceMapping",
+            "POST",
+            "/2015-03-31/event-source-mappings/",
+            Some(
+                r#"{"FunctionName":"worker","EventSourceArn":"arn:aws:sqs:us-east-1:000000000000:jobs"}"#,
+            ),
+        );
+        assert_eq!(
+            derive(&esm).0,
+            vec![Access::new("lambda:CreateEventSourceMapping", "*")]
+        );
+
+        // Trailing slash on SQS QueueUrl, trailing colon on CloudWatch log group ARN, Express SFN ARN, partial Lambda ARN.
+        let sqs = call(
+            "sqs",
+            "SendMessage",
+            "POST",
+            "/",
+            Some(r#"{"QueueUrl":"http://127.0.0.1:4510/000000000000/jobs/"}"#),
+        );
+        assert_eq!(
+            derive(&sqs).0,
+            vec![Access::new("sqs:SendMessage", "arn:aws:sqs:*:*:jobs")]
+        );
+
+        let logs = call(
+            "logs",
+            "FilterLogEvents",
+            "POST",
+            "/",
+            Some(r#"{"logGroupIdentifier":"arn:aws:logs:us-east-1:000000000000:log-group:/app:"}"#),
+        );
+        assert_eq!(
+            derive(&logs).0,
+            vec![Access::new(
+                "logs:FilterLogEvents",
+                "arn:aws:logs:*:*:log-group:/app:*"
+            )]
+        );
+
+        let express = call(
+            "states",
+            "DescribeExecution",
+            "POST",
+            "/",
+            Some(
+                r#"{"executionArn":"arn:aws:states:us-east-1:000000000000:express:my-sm:exec:uuid"}"#,
+            ),
+        );
+        assert_eq!(
+            derive(&express).0,
+            vec![Access::new(
+                "states:DescribeExecution",
+                "arn:aws:states:*:*:express:my-sm:*"
+            )]
+        );
+
+        let partial = call(
+            "lambda",
+            "Invoke",
+            "POST",
+            "/2015-03-31/functions/function%3Amy-fn%3Aprod/invocations",
+            None,
+        );
+        assert_eq!(
+            derive(&partial).0,
+            vec![Access::new(
+                "lambda:InvokeFunction",
+                "arn:aws:lambda:*:*:function:my-fn:prod"
+            )]
+        );
     }
 }

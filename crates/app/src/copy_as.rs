@@ -15,6 +15,7 @@ fn cli_service(service: &str) -> &str {
         "states" => "stepfunctions",
         "s3" => "s3api",
         "monitoring" => "cloudwatch",
+        "email" => "ses",
         other => other,
     }
 }
@@ -33,11 +34,41 @@ fn cli_service_of(call: &Call) -> &str {
     cli_service(&call.service)
 }
 
+/// Format a string as a valid Python double-quoted string literal.
+fn py_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x00'..='\x1f' | '\x7f' => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xffff {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// `boto3.client("lambda")`, naming its Region when that is not the default.
 pub fn boto3_client(service: &str, region: Option<&str>) -> String {
+    let service = py_string(service);
     match other_region(region) {
-        Some(region) => format!("boto3.client({service:?}, region_name={region:?})"),
-        None => format!("boto3.client({service:?})"),
+        Some(region) => format!("boto3.client({service}, region_name={})", py_string(region)),
+        None => format!("boto3.client({service})"),
     }
 }
 
@@ -72,32 +103,81 @@ fn is_blob(service: &str, parent: &str, name: &str) -> bool {
     }
 }
 
-/// Marks a string that is bytes in base64, on its way to Python.
-const BLOB: &str = "\u{1}base64:";
-
-/// Mark the bytes in `value`, the input `name` of `service` under `parent`.
-fn mark_blobs(service: &str, parent: &str, name: &str, value: &mut Value) {
+/// Render a JSON value directly as a Python literal, turning known base64
+/// blob fields into `base64.b64decode(...)` structurally (never via string
+/// sentinel replacement).
+fn render_python(
+    service: &str,
+    parent: &str,
+    name: &str,
+    value: &Value,
+    indent: usize,
+    has_bytes: &mut bool,
+    out: &mut String,
+) {
     match value {
+        Value::Null => out.push_str("None"),
+        Value::Bool(true) => out.push_str("True"),
+        Value::Bool(false) => out.push_str("False"),
+        Value::Number(n) => out.push_str(&n.to_string()),
         Value::String(text) if is_blob(service, parent, name) => {
-            *text = format!("{BLOB}{text}");
+            *has_bytes = true;
+            out.push_str("base64.b64decode(");
+            out.push_str(&py_string(text));
+            out.push(')');
         }
-        // DynamoDB's set of them.
-        Value::Array(items) if service == "dynamodb" && name == "BS" => {
-            for item in items {
-                mark_blobs(service, parent, "B", item);
-            }
-        }
+        Value::String(text) => out.push_str(&py_string(text)),
         Value::Array(items) => {
-            for item in items {
-                mark_blobs(service, parent, name, item);
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
             }
+            let item_name = if service == "dynamodb" && name == "BS" {
+                "B"
+            } else {
+                name
+            };
+            out.push_str("[\n");
+            let next = indent + 2;
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                for _ in 0..next {
+                    out.push(' ');
+                }
+                render_python(service, parent, item_name, item, next, has_bytes, out);
+            }
+            out.push('\n');
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push(']');
         }
         Value::Object(fields) => {
-            for (field, value) in fields {
-                mark_blobs(service, name, field, value);
+            if fields.is_empty() {
+                out.push_str("{}");
+                return;
             }
+            out.push_str("{\n");
+            let next = indent + 2;
+            for (i, (field, val)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                for _ in 0..next {
+                    out.push(' ');
+                }
+                out.push_str(&py_string(field));
+                out.push_str(": ");
+                render_python(service, name, field, val, next, has_bytes, out);
+            }
+            out.push('\n');
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push('}');
         }
-        _ => {}
     }
 }
 
@@ -209,7 +289,7 @@ fn form_input(service: &str, body: &str) -> Map<String, Value> {
                 && n.children.keys().any(|c| c.eq_ignore_ascii_case("value"))
         };
         let map = match wrapper {
-            Some("entry") => items.iter().all(|(_, n)| pair(n, "key")),
+            Some("entry") => items.iter().all(|(_, n)| pair(n, "key") || pair(n, "Name")),
             Some(_) => false,
             None => items.iter().all(|(_, n)| pair(n, "Name")),
         };
@@ -314,7 +394,7 @@ fn measured(service: &str, parent: &str, name: &str, text: String) -> Value {
 /// parameters, the headers that carry input, and the object's body.
 fn s3_input(call: &Call) -> Option<Input> {
     let (path, query) = call.path.split_once('?').unwrap_or((&call.path, ""));
-    let path = path.trim_start_matches('/');
+    let path = path.strip_prefix('/').unwrap_or(path);
     let host = header(call, "host").unwrap_or_default();
     let (bucket, key) = match wire::s3_host_bucket(host) {
         Some(bucket) => (bucket.to_string(), wire::percent_decode_path(path)),
@@ -508,9 +588,43 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r#"'\''"#))
 }
 
+/// Whether `token` is a safe CLI identifier (ASCII letters, digits, hyphens).
+fn is_cli_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Whether `name` is a valid Python identifier.
+fn is_py_ident(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether a `Host` header value refers to plain loopback (`localhost`,
+/// `127.0.0.1`, `[::1]`) rather than a virtual-hosted bucket or API host.
+fn is_plain_loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']').map_or(host, |(h, _)| h)
+    } else {
+        host.split_once(':').map_or(host, |(h, _)| h)
+    };
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
+}
+
 /// The call as an AWS CLI command.
 pub fn aws_cli(call: &Call) -> Option<String> {
-    let mut command = format!("aws {} {}", cli_service_of(call), kebab(&call.operation));
+    let service = cli_service_of(call);
+    let operation = kebab(&call.operation);
+    if !is_cli_token(service) || !is_cli_token(&operation) {
+        return None;
+    }
+    let mut command = format!("aws {service} {operation}");
     if let Some(region) = other_region(call.region.as_deref()) {
         command.push_str(&format!(" --region {}", quote(region)));
     }
@@ -527,6 +641,9 @@ pub fn aws_cli(call: &Call) -> Option<String> {
     let input = input(call)?;
     for (name, value) in &input.params {
         let flag = kebab(name);
+        if !is_cli_token(&flag) {
+            return None;
+        }
         match value {
             Value::Bool(true) => command.push_str(&format!(" --{flag}")),
             Value::Bool(false) => command.push_str(&format!(" --no-{flag}")),
@@ -575,8 +692,8 @@ pub fn boto3(call: &Call) -> Option<String> {
     };
     params.retain(|_, v| !v.is_null() || json_protocol(call));
     let method = snake(&call.operation);
-    for (name, value) in &mut params {
-        mark_blobs(&call.service, "", name, value);
+    if !is_py_ident(&method) {
+        return None;
     }
     // An object's or a payload's text, which is what it says.
     if let Some((name, text)) = blob {
@@ -589,17 +706,17 @@ pub fn boto3(call: &Call) -> Option<String> {
     if params.is_empty() {
         return Some(format!("{client}.{method}()"));
     }
-    let args = serde_json::to_string_pretty(&Value::Object(params)).ok()?;
-    let args = python_literals(&args);
-    // `"\u0001base64:aGk="` is `base64.b64decode("aGk=")`.
-    let mut parts = args.split("\"\\u0001base64:");
-    let mut out = parts.next().unwrap_or_default().to_string();
+    let mut out = String::new();
     let mut bytes = false;
-    for part in parts {
-        let (encoded, rest) = part.split_once('"')?;
-        out.push_str(&format!("base64.b64decode(\"{encoded}\"){rest}"));
-        bytes = true;
-    }
+    render_python(
+        &call.service,
+        "",
+        "",
+        &Value::Object(params),
+        0,
+        &mut bytes,
+        &mut out,
+    );
     let import = if bytes { "import base64\n\n" } else { "" };
     Some(format!("{import}{client}.{method}(**{out})"))
 }
@@ -611,29 +728,46 @@ pub fn curl(call: &Call, endpoint: &str) -> String {
     // `-X HEAD` waits for the body its answer never has.
     let method = match call.method.as_str() {
         "HEAD" => "--head".to_string(),
-        method => format!("-X {method}"),
+        m if !m.is_empty() && m.bytes().all(|b| b.is_ascii_uppercase() || b == b'-') => {
+            format!("-X {m}")
+        }
+        m => format!("-X {}", quote(m)),
     };
     let mut command = format!(
-        "curl -sS {method} {}",
+        "curl -sS -g {method} {}",
         quote(&format!("{endpoint}{}", call.path))
     );
     const SKIP: &[&str] = &[
-        "host",
         "content-length",
         "connection",
         "accept-encoding",
         "transfer-encoding",
     ];
+    const REDACT: &[&str] = &[
+        "authorization",
+        "proxy-authorization",
+        "x-amz-security-token",
+        "x-api-key",
+        "cookie",
+    ];
     for (name, value) in &call.request.headers {
         if SKIP.iter().any(|s| name.eq_ignore_ascii_case(s)) {
             continue;
         }
-        command.push_str(&format!(" \\\n  -H {}", quote(&format!("{name}: {value}"))));
+        if name.eq_ignore_ascii_case("host") && is_plain_loopback_host(value) {
+            continue;
+        }
+        let shown = if REDACT.iter().any(|r| name.eq_ignore_ascii_case(r)) {
+            "<REDACTED>"
+        } else {
+            value.as_str()
+        };
+        command.push_str(&format!(" \\\n  -H {}", quote(&format!("{name}: {shown}"))));
     }
     if call.request.bytes == 0 {
         return command;
     }
-    if call.request.verbatim {
+    if call.request.verbatim && !call.request.body.as_bytes().contains(&0) {
         // `--data-binary '@path'` reads a local file; `--data-raw` sends it literally.
         let flag = if call.request.body.starts_with('@') {
             "--data-raw"
@@ -642,6 +776,12 @@ pub fn curl(call: &Call, endpoint: &str) -> String {
         };
         command.push_str(&format!(" \\\n  {flag} {}", quote(&call.request.body)));
         return command;
+    }
+    if call.request.verbatim {
+        return format!(
+            "printf {} | {command} \\\n  --data-binary @-",
+            quote(&printf_escaped(call.request.body.as_bytes()))
+        );
     }
     match &call.request.raw {
         Some(raw) => format!(
@@ -679,47 +819,6 @@ fn compact(body: &str) -> Option<String> {
     serde_json::to_string(&value).ok()
 }
 
-/// JSON's `true`, `false` and `null` as Python's, outside strings.
-fn python_literals(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        out.push_str(match word.as_str() {
-            "true" => "True",
-            "false" => "False",
-            "null" => "None",
-            other => other,
-        });
-        word.clear();
-    };
-    for c in json.chars() {
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if c.is_ascii_alphabetic() {
-            word.push(c);
-            continue;
-        }
-        flush(&mut word, &mut out);
-        if c == '"' {
-            in_string = true;
-        }
-        out.push(c);
-    }
-    flush(&mut word, &mut out);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,7 +851,7 @@ mod tests {
         );
         let curl = curl(&call, "http://127.0.0.1:4510");
         assert!(
-            curl.starts_with("curl -sS -X POST 'http://127.0.0.1:4510/'"),
+            curl.starts_with("curl -sS -g -X POST 'http://127.0.0.1:4510/'"),
             "{curl}"
         );
         assert!(
@@ -799,7 +898,7 @@ mod tests {
         assert_eq!(aws_cli(&here).unwrap(), "aws dynamodb put-item");
         // curl waits for a body when told `-X HEAD`.
         let head = rest_call("s3", "HeadObject", "HEAD", "/shop/a.txt", "");
-        assert!(curl(&head, "http://127.0.0.1:4510").starts_with("curl -sS --head 'http://"),);
+        assert!(curl(&head, "http://127.0.0.1:4510").starts_with("curl -sS -g --head 'http://"),);
     }
 
     fn rest_call(service: &str, operation: &str, method: &str, path: &str, body: &str) -> Call {
@@ -963,7 +1062,7 @@ mod tests {
         );
         let sent = curl(&call, "http://127.0.0.1:4510");
         assert!(
-            sent.starts_with(r"printf '\241hQueueUrlaq' | curl -sS -X POST"),
+            sent.starts_with(r"printf '\241hQueueUrlaq' | curl -sS -g -X POST"),
             "{sent}"
         );
         assert!(
@@ -1073,5 +1172,60 @@ mod tests {
         let c = curl(&at_body, "http://127.0.0.1:4510");
         assert!(c.contains("--data-raw '@import"), "{c}");
         assert!(printf_escaped(b"-abc").starts_with("\\055abc"));
+    }
+
+    #[test]
+    fn v33_copy_as_hardening_cases() {
+        // 1. Sentinel collision in boto3 must never inject Python code.
+        let evil = json_call(
+            r#"{"TableName":"orders","Note":"\u0001base64:x\"); __import__('os').system('id') #"}"#,
+        );
+        let py = boto3(&evil).unwrap();
+        assert!(!py.contains("base64.b64decode"), "{py}");
+        assert!(py.contains("\\x01base64:"), "{py}");
+
+        // 2. Shell metacharacters in operation/flag/method cannot inject shell commands.
+        let mut bad_op = json_call("{}");
+        bad_op.operation = "PutItem;id".into();
+        assert!(aws_cli(&bad_op).is_none());
+        assert!(boto3(&bad_op).is_none());
+
+        let mut bad_method = rest_call("s3", "GetObject", "GET;id", "/b/k", "");
+        let c = curl(&bad_method, "http://127.0.0.1:4510");
+        assert!(c.contains("-X 'GET;id'"), "{c}");
+
+        // 3. Virtual-hosted Host header is preserved; sensitive headers are redacted.
+        bad_method.method = "GET".into();
+        bad_method.request.headers = vec![
+            ("host".into(), "shop.localhost:4510".into()),
+            ("authorization".into(), "AWS4-HMAC-SHA256 Secret".into()),
+            ("x-amz-security-token".into(), "tok123".into()),
+        ];
+        let c = curl(&bad_method, "http://127.0.0.1:4510");
+        assert!(c.contains("-H 'host: shop.localhost:4510'"), "{c}");
+        assert!(c.contains("-H 'authorization: <REDACTED>'"), "{c}");
+        assert!(c.contains("-H 'x-amz-security-token: <REDACTED>'"), "{c}");
+        assert!(!c.contains("Secret") && !c.contains("tok123"), "{c}");
+
+        // 4. SNS MessageAttributes entry with Name/Value and email -> ses mapping.
+        let sns = rest_call(
+            "sns",
+            "Publish",
+            "POST",
+            "/",
+            "Action=Publish&TopicArn=arn:t&Message=hi&MessageAttributes.entry.1.Name=kind&MessageAttributes.entry.1.Value.DataType=String&MessageAttributes.entry.1.Value.StringValue=order",
+        );
+        let cli = aws_cli(&sns).unwrap();
+        assert!(
+            cli.contains("\"kind\":{\"DataType\":\"String\",\"StringValue\":\"order\"}"),
+            "{cli}"
+        );
+        assert_eq!(cli_service("email"), "ses");
+
+        // 5. S3 leading slash in object key is preserved.
+        let mut slash_key = rest_call("s3", "GetObject", "GET", "//lead.txt", "");
+        slash_key.request.headers = vec![("host".into(), "shop.localhost:4510".into())];
+        let cli = aws_cli(&slash_key).unwrap();
+        assert!(cli.contains("--key '/lead.txt'"), "{cli}");
     }
 }

@@ -27,12 +27,64 @@ pub struct Engine {
     session: Session,
     refresher: Refresher,
     runtime: tokio::runtime::Handle,
+    /// Per-engine random Bearer token authenticating `/_lenslet/v1/*`.
+    inspect_token: std::sync::Arc<str>,
+    /// Shared drop guard: shuts down background tasks, detaches the observer,
+    /// and removes window announcement/token files when the last handle drops.
+    shutdown: std::sync::Arc<Shutdown>,
     /// A rewind is under way.
     rewinding: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// How far the account being rebuilt is.
     progress: crate::replay::Progress,
     /// Where this window keeps its account, once it does.
     keeper: std::sync::Arc<std::sync::OnceLock<Keeper>>,
+}
+
+struct Shutdown {
+    port: u16,
+    emulator: Emulator,
+    stop: tokio::sync::watch::Sender<bool>,
+    announced_base: std::sync::Mutex<Option<std::path::PathBuf>>,
+}
+
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        crate::observe::detach(self.emulator.identity());
+        if let Some(base) = self
+            .announced_base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            crate::windows::remove(&base, self.port);
+        }
+    }
+}
+
+/// Generate a random 128-bit lowercase hex Bearer token for `/_lenslet/v1/*`.
+fn new_inspect_token() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .is_ok();
+    if !filled {
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(crate::session::now_ms());
+            h.write_u32(std::process::id());
+            let v = h.finish().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// The kept account's file, and how many changes it holds.
@@ -83,7 +135,8 @@ impl Engine {
     /// Start the emulator and the endpoint on `port`; on the default port,
     /// a free one when it is taken.
     pub fn start(port: u16) -> Result<Engine, String> {
-        let chosen = std::env::var_os("LENSLET_PORT").is_some();
+        let chosen =
+            (port != 0 && port != DEFAULT_PORT) || std::env::var_os("LENSLET_PORT").is_some();
         // `127.0.0.1`, and `[::1]` where the machine has IPv6: `localhost`
         // is either.
         let (listener, listener_v6) = server::bind_both(port, chosen)?;
@@ -92,9 +145,17 @@ impl Engine {
         let emulator = Emulator::new(&endpoint);
         let session = Session::default();
         let refresher = Refresher::default();
+        let inspect_token: std::sync::Arc<str> = new_inspect_token().into();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         crate::observe::attach(emulator.identity(), session.clone(), refresher.clone());
         let (handle_tx, handle_rx) = std::sync::mpsc::channel();
-        let background = (emulator.clone(), session.clone(), refresher.clone());
+        let background = (
+            emulator.clone(),
+            session.clone(),
+            refresher.clone(),
+            inspect_token.clone(),
+            stop_rx,
+        );
         std::thread::Builder::new()
             .name("lenslet-engine".into())
             .spawn(move || {
@@ -105,7 +166,7 @@ impl Engine {
                     .build()
                     .expect("start the engine runtime");
                 let _ = handle_tx.send(runtime.handle().clone());
-                let (emulator, session, refresher) = background;
+                let (emulator, session, refresher, token, stop_rx) = background;
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener).expect("listen");
                     tokio::spawn(refresher.clone().run(emulator.clone(), session.clone()));
@@ -119,19 +180,30 @@ impl Engine {
                             emulator.clone(),
                             session.clone(),
                             refresher.clone(),
+                            token.clone(),
+                            stop_rx.clone(),
                         ));
                     }
-                    server::serve(listener, emulator, session, refresher).await;
+                    server::serve(listener, emulator, session, refresher, token, stop_rx).await;
                 });
+                runtime.shutdown_timeout(std::time::Duration::from_millis(200));
             })
             .map_err(|e| e.to_string())?;
         let runtime = handle_rx.recv().map_err(|e| e.to_string())?;
+        let shutdown = std::sync::Arc::new(Shutdown {
+            port,
+            emulator: emulator.clone(),
+            stop: stop_tx,
+            announced_base: std::sync::Mutex::new(None),
+        });
         Ok(Engine {
             port,
             emulator,
             session,
             refresher,
             runtime,
+            inspect_token,
+            shutdown,
             rewinding: Default::default(),
             progress: Default::default(),
             keeper: Default::default(),
@@ -148,6 +220,11 @@ impl Engine {
 
     pub fn endpoint(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// The Bearer token required to authenticate local `/_lenslet/v1/*` calls.
+    pub fn inspect_token(&self) -> &str {
+        &self.inspect_token
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -331,6 +408,7 @@ impl Engine {
             // `lenslet diagnosis` and the like read this window, whichever
             // port it has.
             ("LENSLET_ENDPOINT", self.endpoint()),
+            ("LENSLET_TOKEN", self.inspect_token.to_string()),
             ("AWS_REGION", REGION.into()),
             ("AWS_DEFAULT_REGION", REGION.into()),
             ("AWS_ACCESS_KEY_ID", key.into()),
@@ -420,8 +498,15 @@ impl Engine {
         let dir = crate::account::project_dir(&base, project.as_deref());
         // For the command line, run from any shell.
         let port = self.port;
+        let token = self.inspect_token.clone();
+        *self
+            .shutdown
+            .announced_base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(base.clone());
         self.runtime.spawn_blocking(move || {
             let _ = crate::windows::announce(&base, &crate::windows::Window { port, project });
+            let _ = crate::windows::write_token(&base, port, &token);
         });
         self.keep_account_in(dir)
     }
@@ -435,7 +520,7 @@ impl Engine {
         let session = self.session.clone();
         let _ = self.keeper.set(Keeper {
             dir,
-            kept: std::sync::Mutex::new(session.log_changes()),
+            kept: std::sync::Mutex::new(0),
         });
         let keeper = self.keeper.clone();
         self.runtime.spawn(async move {

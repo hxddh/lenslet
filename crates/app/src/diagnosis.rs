@@ -721,25 +721,46 @@ fn finish(
 /// The calls of a run, each under the one that caused it.
 struct Tree<'a> {
     scope: &'a [&'a Arc<Call>],
+    by_id: HashMap<u64, &'a Arc<Call>>,
     children: HashMap<u64, Vec<&'a Arc<Call>>>,
     ids: std::collections::HashSet<u64>,
     /// The last success of each kind of call, by who made it and to what.
     fine: HashMap<Kind<'a>, usize>,
+    /// Memoized `fails()` results by `call.seq`.
+    fails_memo: std::cell::RefCell<HashMap<usize, bool>>,
     /// Leave out the failures that were handled.
     strict: bool,
 }
 
 /// Who made a call, and what it is: a retry is another of the same kind.
-type Kind<'a> = (Option<u64>, &'a str, &'a str, Option<&'a str>);
+type Kind<'a> = (
+    Option<u64>,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+);
 
 fn kind(c: &Call) -> Kind<'_> {
-    (c.parent, &c.service, &c.operation, c.target.as_deref())
+    (
+        c.parent,
+        &c.service,
+        &c.operation,
+        c.target.as_deref(),
+        c.region.as_deref(),
+    )
 }
 
 impl<'a> Tree<'a> {
     fn of(scope: &'a [&'a Arc<Call>], strict: bool) -> Self {
-        let ids: std::collections::HashSet<u64> =
-            scope.iter().filter(|c| c.id != 0).map(|c| c.id).collect();
+        let mut ids = std::collections::HashSet::with_capacity(scope.len());
+        let mut by_id = HashMap::with_capacity(scope.len());
+        for &c in scope {
+            if c.id != 0 {
+                ids.insert(c.id);
+                by_id.insert(c.id, c);
+            }
+        }
         let mut children: HashMap<u64, Vec<&Arc<Call>>> = HashMap::new();
         let mut fine = HashMap::new();
         for c in scope.iter().copied() {
@@ -752,9 +773,11 @@ impl<'a> Tree<'a> {
         }
         Tree {
             scope,
+            by_id,
             children,
             ids,
             fine,
+            fails_memo: std::cell::RefCell::new(HashMap::new()),
             strict,
         }
     }
@@ -781,20 +804,27 @@ impl<'a> Tree<'a> {
             && c.failure
                 .as_ref()
                 .is_some_and(|f| MISSING.contains(&f.code.as_str()))
-            && self.scope.iter().any(|p| {
-                Some(p.id) == c.parent
-                    && !p.failed()
-                    && p.service != "states"
-                    && crate::functions::invoked(p).is_none()
-            })
+            && c.parent
+                .and_then(|id| self.by_id.get(&id))
+                .is_some_and(|p| {
+                    !p.failed() && p.service != "states" && crate::functions::invoked(p).is_none()
+                })
     }
 
     /// Whether a call, or anything it caused, failed.
     fn fails(&self, c: &Call, depth: usize) -> bool {
-        if c.failed() || c.unsupported {
-            return !(self.strict && (self.recovered(c) || self.looked(c)));
+        if let Some(&cached) = self.fails_memo.borrow().get(&c.seq) {
+            return cached;
         }
-        depth < 32 && self.next(c, depth + 1).is_some()
+        let result = if c.failed() || c.unsupported {
+            !(self.strict && (self.recovered(c) || self.looked(c)))
+        } else {
+            depth < 32 && self.next(c, depth + 1).is_some()
+        };
+        if depth == 0 || result {
+            self.fails_memo.borrow_mut().insert(c.seq, result);
+        }
+        result
     }
 
     /// The call under `c` to blame for its failure.
@@ -842,10 +872,9 @@ impl<'a> Tree<'a> {
         // Else the last call it made, when it gave up right after with an
         // error of its own making (or an answer that says so).
         let gave_up = (c.failed() && !own)
-            || self
-                .scope
-                .iter()
-                .any(|p| Some(p.id) == c.parent && p.service == "execute-api" && p.failed());
+            || c.parent
+                .and_then(|id| self.by_id.get(&id))
+                .is_some_and(|p| p.service == "execute-api" && p.failed());
         failing().find(denied).or_else(|| {
             kids.iter()
                 .copied()
@@ -1033,6 +1062,13 @@ const MISSING: &[&str] = &[
 /// What the failure of `call` says.
 pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]) -> Cause {
     if call.unsupported {
+        let code = call.failure.as_ref().map_or("", |f| f.code.as_str());
+        if let Some(known) = crate::gaps::known(&call.service, &call.operation, code) {
+            return Cause::KnownGap {
+                title: known.title,
+                url: known.url,
+            };
+        }
         return Cause::NotEmulated;
     }
     if let Some(what) = &call.undelivered {
@@ -1062,9 +1098,15 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
                 accesses: call.access.clone(),
             },
             Denial::Resource => Cause::ResourcePolicy {
-                statement: lenslet_core::policy::caller(message)
-                    .filter(|_| !call.access.is_empty())
-                    .map(|who| lenslet_core::policy::resource_statement(&who, &call.access)),
+                statement: message
+                    .to_ascii_lowercase()
+                    .contains("resource-based policy")
+                    .then(|| {
+                        lenslet_core::policy::caller(message)
+                            .filter(|_| !call.access.is_empty())
+                            .map(|who| lenslet_core::policy::resource_statement(&who, &call.access))
+                    })
+                    .flatten(),
             },
             denial => Cause::KeptFromRole { role, denial },
         };
@@ -1077,11 +1119,23 @@ pub fn cause(call: &Call, calls: &[Arc<Call>], runs: &[Run], resources: &[Group]
             .headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("x-amzn-errortype"));
-        // The function ran and did not fail: it is what it returned.
-        let ran = calls.iter().find(|c| {
-            call.id != 0 && c.parent == Some(call.id) && c.operation == "Invoke" && !c.failed()
+        // The function ran and did not fail: it is what it returned (skipping
+        // Lambda authorizer invocations whose payload is a policy/auth answer).
+        let ran = calls.iter().rfind(|c| {
+            call.id != 0
+                && c.parent == Some(call.id)
+                && c.operation == "Invoke"
+                && !c.failed()
+                && !c.response.body.contains("\"policyDocument\"")
+                && !c.response.body.contains("\"isAuthorized\"")
         });
-        if let (true, 500 | 502, Some(ran)) = (named, status, ran)
+        let looks_valid_same_status = ran.is_some_and(|r| {
+            let v: serde_json::Value = serde_json::from_str(&r.response.body).unwrap_or_default();
+            v["statusCode"].as_u64() == Some(u64::from(status))
+                && (v["body"].is_string() || v["body"].is_null())
+        });
+        if let (500 | 502, Some(ran)) = (status, ran)
+            && (named || (message == "Internal Server Error" && !looks_valid_same_status))
             && let Some(function) = name_of(ran)
         {
             return Cause::BadAnswer {
@@ -1175,11 +1229,14 @@ pub fn name_of(call: &Call) -> Option<String> {
     let first = |rest: &str, end: char| rest.split(end).next().unwrap_or(rest).to_string();
     let name = if let Some(rest) = target.strip_prefix("s3://") {
         first(rest, '/')
-    } else if target.starts_with('/') {
-        // A log group, which is its own name (`/aws/lambda/resize`).
+    } else if target.starts_with('/') || call.service == "logs" {
+        // A log group, which is its own name (`/aws/lambda/resize` or `my-group`).
         target.to_string()
     } else {
         match target.split_once('/') {
+            Some(("table" | "stream", rest)) if rest.starts_with("arn:") => {
+                delivery::name(rest).to_string()
+            }
             Some(("table" | "stream", rest)) => first(rest, '/'),
             Some(("fn", rest)) => first(rest, ':'),
             // A name with a path begins with a slash the target leaves out.
@@ -1193,12 +1250,14 @@ pub fn name_of(call: &Call) -> Option<String> {
 
 /// The bucket and key of the object a call named.
 pub(crate) fn object_of(call: &Call) -> Option<(String, String)> {
-    let (bucket, key) = call
+    let target = call
         .target
         .as_deref()
         .filter(|_| call.service == "s3")?
-        .strip_prefix("s3://")?
-        .split_once('/')?;
+        .split(" · ")
+        .next()?
+        .trim();
+    let (bucket, key) = target.strip_prefix("s3://")?.split_once('/')?;
     (!key.is_empty()).then(|| (bucket.to_string(), key.to_string()))
 }
 
@@ -1477,7 +1536,8 @@ fn visibility(call: &Call, message: &str, calls: &[Arc<Call>], resources: &[Grou
     Some(Fix::Visibility {
         queue,
         url,
-        seconds: (function_timeout * 6).min(43_200),
+        region: id.region,
+        seconds: function_timeout.saturating_mul(6).min(43_200),
     })
 }
 

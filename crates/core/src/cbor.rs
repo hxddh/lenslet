@@ -411,6 +411,10 @@ impl Rewrite<'_, '_> {
             (3, None) => {
                 let mut read = String::new();
                 while !self.at_break() {
+                    self.items += 1;
+                    if self.items > MAX_ITEMS {
+                        return None;
+                    }
                     let chunk = self.head()?;
                     let (3, Some(len)) = (chunk.major, chunk.argument) else {
                         return None;
@@ -423,6 +427,10 @@ impl Rewrite<'_, '_> {
             }
             (2, None) => {
                 while !self.at_break() {
+                    self.items += 1;
+                    if self.items > MAX_ITEMS {
+                        return None;
+                    }
                     let chunk = self.head()?;
                     let (2, Some(len)) = (chunk.major, chunk.argument) else {
                         return None;

@@ -328,6 +328,9 @@ impl CallObserver for Observer {
         recorded.internal = true;
         // The emulator's own requests carry no client of yours.
         recorded.client = None;
+        if let Some(failure) = crate::executions::sync_failure(&recorded) {
+            recorded.failure = Some(failure);
+        }
         if changes_resources(&recorded) {
             engine.refresher.poke();
         }

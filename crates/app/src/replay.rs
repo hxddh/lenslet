@@ -641,24 +641,47 @@ impl Replay {
     async fn follow(&mut self, sent: &Sent, appear: std::time::Duration) {
         if let Some(target) = sent.created() {
             // If the code's own create call already satisfies a standing fix,
-            // do not overwrite it with Lenslet's old fix.
+            // do not overwrite it with Lenslet's old fix, and drop it from
+            // history so a future rewind does not resurrect it.
+            let mut retired_keys: Vec<(ResourceId, &'static str)> = Vec::new();
             self.fixes.retain(|((t, setting), fix)| {
-                *t != target
-                    || !fix
+                let retired = *t == target
+                    && fix
                         .setting_value(setting)
-                        .is_some_and(|value| sent.created_satisfies(setting, &value))
+                        .is_some_and(|value| sent.created_satisfies(setting, &value));
+                if retired {
+                    retired_keys.push((t.clone(), *setting));
+                }
+                !retired
             });
+            if !retired_keys.is_empty() {
+                self.history.retain(|h| {
+                    h.fix_key()
+                        .is_none_or(|k| !retired_keys.iter().any(|r| *r == k))
+                });
+            }
             for (_, fix) in self.fixes.iter().filter(|((t, _), _)| *t == target) {
                 when_ready(&self.built, &self.issued.apply(fix)).await;
             }
             self.made.insert(target);
         } else if let Some(target) = sent.changed() {
+            let mut retired_keys: Vec<(ResourceId, &'static str)> = Vec::new();
             self.fixes.retain(|((t, setting), fix)| {
-                *t != target
-                    || !fix
+                let retired = *t == target
+                    && fix
                         .setting_value(setting)
-                        .is_some_and(|value| sent.takes_over(setting, &value))
+                        .is_some_and(|value| sent.takes_over(setting, &value));
+                if retired {
+                    retired_keys.push((t.clone(), *setting));
+                }
+                !retired
             });
+            if !retired_keys.is_empty() {
+                self.history.retain(|h| {
+                    h.fix_key()
+                        .is_none_or(|k| !retired_keys.iter().any(|r| *r == k))
+                });
+            }
             // The policy that was there before the fix: the fix adds to it.
             if sent.sets_setting("Policy") {
                 for (_, fix) in self
