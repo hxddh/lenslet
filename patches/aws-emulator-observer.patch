@@ -372,10 +372,10 @@ index 952e5ca433..8833d03bdb 100644
      ///
      /// "The collection of event patterns used to filter events"
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller.rs
-index 8142f3d8ad..4169d0248b 100644
+index 9fabf03f8a..af66693fd4 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/event_source_poller.rs
-@@ -1348,7 +1348,7 @@ async fn move_batches(
+@@ -1453,7 +1453,7 @@ async fn move_batches(
          // What the mapping's criteria admit of the records it did not discard, decided
          // before anything is handed over: a record no pattern matches is not handed to the
          // function at all, and the shard still reads on past it ([`admitted_of`]).
@@ -418,7 +418,7 @@ index 78abdca5b4..0c910d837c 100644
      }
      if rejected.is_empty() {
 diff --git a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/sqs_poller.rs b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/sqs_poller.rs
-index 583e265b5f..b328ece065 100644
+index f1d6af0922..bb994cceab 100644
 --- a/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/sqs_poller.rs
 +++ b/services/service-com-amazonaws-lambda-awsgirapiservice/src/state/sqs_poller.rs
 @@ -720,7 +720,7 @@ async fn poll_mapping_due<Eng: Send + Sync + 'static>(
@@ -608,7 +608,7 @@ index 9ec1e5b889..110e1401b4 100644
                  super::refused_destination_name(destination, &target.arn),
                  rejection.detail(destination, &target.arn),
 diff --git a/services/service-com-amazonaws-sfn-awsstepfunctions/src/state/integration.rs b/services/service-com-amazonaws-sfn-awsstepfunctions/src/state/integration.rs
-index 912c9e08b1..2adeefe34d 100644
+index b6b185ef2e..6f157ac712 100644
 --- a/services/service-com-amazonaws-sfn-awsstepfunctions/src/state/integration.rs
 +++ b/services/service-com-amazonaws-sfn-awsstepfunctions/src/state/integration.rs
 @@ -3775,7 +3775,7 @@ where
@@ -898,7 +898,7 @@ index 605cff3c69..2981771949 100644
                  md5_of_message_body: Some(md5_of_body),
                  md5_of_message_attributes,
 diff --git a/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message_batch.rs b/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message_batch.rs
-index c592c4cb3d..3581767749 100644
+index bc19f4d734..d3e218b21f 100644
 --- a/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message_batch.rs
 +++ b/services/service-com-amazonaws-sqs-amazonsqs/src/ops/send_message_batch.rs
 @@ -511,6 +511,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run

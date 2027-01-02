@@ -54,6 +54,9 @@ service-com-amazonaws-apigatewayv2-apigatewayv2 = { path = "../../third_party/aw
 service-com-amazonaws-ses-simpleemailservice = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-ses-simpleemailservice" }
 service-com-amazonaws-sesv2-simpleemailservice-v2 = { path = "../../third_party/aws-emulator/services/service-com-amazonaws-sesv2-simpleemailservice-v2" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "=0.12.0", default-features = false, features = ["highlight", "svg"] }
 

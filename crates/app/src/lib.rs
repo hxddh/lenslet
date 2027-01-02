@@ -18,6 +18,7 @@ pub mod inspect;
 pub mod left;
 pub mod mcp;
 pub mod observe;
+pub mod outside;
 pub mod printed;
 pub mod project;
 pub mod quiet;

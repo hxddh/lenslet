@@ -8,8 +8,6 @@ use std::{
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -113,12 +111,15 @@ pub async fn handle(
             .as_str()
             .filter(|d| !d.is_empty())
             .map(PathBuf::from);
-        let (run_id, access_key) = session.start_external_run(command, dir);
+        let pid = v["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
+        let here = v["here"] == true;
+        let (run_id, access_key) = session.start_external_run(command, dir, pid.unwrap_or(0), here);
         return json_response(
             StatusCode::OK,
             json!({
                 "runId": run_id,
                 "accessKeyId": access_key,
+                "appId": crate::session::app_id(run_id),
             }),
         );
     }
@@ -351,6 +352,26 @@ pub async fn handle(
                 let roles = policy_by_role(&snap, selected_run.map(|r| r.id));
                 return json_response(StatusCode::OK, json!({ "roles": roles }));
             }
+            // With the exact resources, to compare with a policy.
+            if lenslet_core::wire::query_param(full_path, "exact").is_some_and(|v| v == "true") {
+                let calls: Vec<&Call> = match selected_run {
+                    Some(run) => {
+                        let of = snap.calls.iter().filter(|c| c.run == Some(run.id));
+                        of.map(|c| c.as_ref()).collect()
+                    }
+                    // (Not those of an account that is no more.)
+                    None => {
+                        let standing = session.permissions();
+                        let of: std::collections::HashSet<usize> = standing
+                            .iter()
+                            .flat_map(|p| p.calls.iter().copied())
+                            .collect();
+                        let of = snap.calls.iter().filter(|c| of.contains(&c.seq));
+                        of.map(|c| c.as_ref()).collect()
+                    }
+                };
+                return json_response(StatusCode::OK, json!({ "needs": needs(&calls) }));
+            }
             let accesses: Vec<lenslet_core::access::Access> = if let Some(run) = selected_run {
                 snap.calls
                     .iter()
@@ -545,6 +566,63 @@ async fn root_resource_state(
     }))
 }
 
+/// What `calls` need, each permission with the exact resources they named.
+fn needs(calls: &[&Call]) -> Vec<Value> {
+    let mut all: BTreeMap<lenslet_core::access::Access, std::collections::BTreeSet<String>> =
+        BTreeMap::new();
+    for call in calls {
+        for need in &call.access {
+            let exact = all.entry(need.clone()).or_default();
+            let of = call.exact.iter().filter(|e| {
+                e.action == need.action && lenslet_core::policy::glob(&need.resource, &e.resource)
+            });
+            exact.extend(of.map(|e| e.resource.clone()));
+        }
+    }
+    all.into_iter()
+        .map(|(need, exact)| {
+            json!({ "action": need.action, "resource": need.resource, "exact": exact })
+        })
+        .collect()
+}
+
+/// The policy in `existing` compared with `needs`, as `/policy?exact=true`
+/// answers them: for the command line and for MCP.
+pub(crate) fn policy_diff(needs: &str, existing: &str) -> Result<Value, String> {
+    use lenslet_core::{access::Access, policy};
+    let needs: Value = serde_json::from_str(needs).map_err(|e| e.to_string())?;
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let needs: Vec<policy::Need> = needs["needs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|n| policy::Need {
+            access: Access::new(text(&n["action"]), text(&n["resource"])),
+            exact: n["exact"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(text)
+                .collect(),
+        })
+        .collect();
+    let diff = policy::diff(&needs, existing)?;
+    let missing: Vec<Access> = diff.missing.iter().map(|m| m.access.clone()).collect();
+    Ok(json!({
+        "missing": diff.missing.iter().map(|m| json!({
+            "action": m.access.action,
+            "resource": m.access.resource,
+            "exact": m.exact,
+        })).collect::<Vec<_>>(),
+        "unused": diff.unused.iter().map(|a| json!({
+            "action": a.action,
+            "resource": a.resource,
+        })).collect::<Vec<_>>(),
+        "notCompared": diff.not_compared,
+        "missingPolicy": policy::compile_value(&missing),
+    }))
+}
+
 /// Group compiled least-privilege IAM policies by assumed role / Lambda role / caller.
 fn policy_by_role(snap: &Snapshot, run_id: Option<u64>) -> serde_json::Map<String, Value> {
     let mut key_to_role: HashMap<String, String> = HashMap::new();
@@ -576,10 +654,10 @@ fn policy_by_role(snap: &Snapshot, run_id: Option<u64>) -> serde_json::Map<Strin
             && let Ok(v) = serde_json::from_str::<Value>(&c.request.body)
             && let Some(role) = v["Role"].as_str()
         {
-            if let Some(name) = v["FunctionName"].as_str().or_else(|| c.target.as_deref())
-                && !name.is_empty()
-            {
-                fn_to_role.insert(name.to_string(), role.to_string());
+            // (An update names it in its path.)
+            let named = v["FunctionName"].as_str().map(str::to_string);
+            if let Some(name) = named.or_else(|| crate::diagnosis::name_of(c)) {
+                fn_to_role.insert(crate::delivery::name(&name).to_string(), role.to_string());
             }
         }
     }
@@ -633,11 +711,10 @@ fn principal_of(
         };
         if parent.service == "lambda"
             && parent.operation == "Invoke"
-            && let Some(fname) = parent.target.as_deref()
-            && !fname.is_empty()
+            && let Some(fname) = crate::diagnosis::name_of(parent)
         {
             return fn_to_role
-                .get(fname)
+                .get(&fname)
                 .cloned()
                 .unwrap_or_else(|| format!("lambda:{fname}"));
         }
@@ -1095,21 +1172,23 @@ fn endpoint_addr(url: &str) -> Option<(String, u16)> {
     (!host.is_empty()).then_some((host.to_string(), port.parse().ok()?))
 }
 
+/// The token of the window on `port`: the one it wrote down, which is the one
+/// open now. The environment's may be an earlier window's.
 fn token_for_port(port: u16) -> Option<String> {
-    if let Ok(tok) = std::env::var("LENSLET_TOKEN") {
-        let trimmed = tok.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    crate::account::kept_dir().and_then(|base| crate::windows::read_token(&base, port))
+    let kept = crate::account::kept_dir();
+    kept.and_then(|base| crate::windows::read_token(&base, port))
+        .or_else(|| {
+            let said = std::env::var("LENSLET_TOKEN").ok()?;
+            let said = said.trim();
+            (!said.is_empty()).then(|| said.to_string())
+        })
 }
 
 /// The window to ask and its local Bearer token: the one named (by
 /// `LENSLET_ENDPOINT`, which its own terminal sets, or `LENSLET_PORT`), else
 /// the first that answers of the ones open, this folder's project's before
 /// others'.
-fn resolve_window() -> Result<((String, u16), Option<String>), String> {
+pub(crate) fn resolve_window() -> Result<((String, u16), Option<String>), String> {
     if let Ok(url) = std::env::var("LENSLET_ENDPOINT") {
         let addr = endpoint_addr(&url)
             .ok_or_else(|| format!("LENSLET_ENDPOINT is not an endpoint: '{url}'"))?;
@@ -1133,14 +1212,7 @@ fn resolve_window() -> Result<((String, u16), Option<String>), String> {
         .unwrap_or_default();
     for port in crate::windows::ports(&windows, &here) {
         let addr = local(port);
-        let token = base
-            .as_deref()
-            .and_then(|b| crate::windows::read_token(b, port))
-            .or_else(|| {
-                std::env::var("LENSLET_TOKEN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let token = token_for_port(port);
         // Another program can have the default port, or a closed window's.
         if http_request(
             &addr,
@@ -1173,7 +1245,7 @@ pub(crate) fn query_window(path: &str) -> Result<(u16, String), String> {
     )
 }
 
-fn http_request(
+pub(crate) fn http_request(
     (host, port): &(String, u16),
     method: &str,
     path: &str,
@@ -1286,7 +1358,7 @@ fn is_valid_seq(seq: &str) -> bool {
 
 fn exec_subcommand(cmd: &str, args: &[String]) -> i32 {
     if cmd == "run" {
-        return exec_run(args);
+        return crate::outside::exec(args);
     }
     if cmd == "mcp" {
         return crate::mcp::run();
@@ -1393,7 +1465,9 @@ fn exec_subcommand(cmd: &str, args: &[String]) -> i32 {
             if let Some(r) = run {
                 q.push(format!("run={r}"));
             }
-            if by_role && diff_path.is_none() {
+            if diff_path.is_some() {
+                q.push("exact=true".to_string());
+            } else if by_role {
                 q.push("by_role=true".to_string());
             }
             if q.is_empty() {
@@ -1446,7 +1520,7 @@ fn exec_subcommand(cmd: &str, args: &[String]) -> i32 {
     0
 }
 
-fn print_policy_diff(compiled_policy: &str, existing_file: &str, as_json: bool) -> i32 {
+fn print_policy_diff(needs: &str, existing_file: &str, as_json: bool) -> i32 {
     let existing = match std::fs::read_to_string(existing_file) {
         Ok(s) => s,
         Err(e) => {
@@ -1454,259 +1528,53 @@ fn print_policy_diff(compiled_policy: &str, existing_file: &str, as_json: bool) 
             return 1;
         }
     };
-    let needed = lenslet_core::policy::allowed(compiled_policy);
-    let diff = match lenslet_core::policy::diff(&needed, &existing) {
+    let diff = match policy_diff(needs, &existing) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("lenslet policy --diff: {e}");
+            eprintln!("lenslet policy --diff: {existing_file}: {e}");
             return 1;
         }
     };
     if as_json {
-        let payload = json!({
-            "missing": diff.missing.iter().map(|a| json!({
-                "action": a.action,
-                "resource": a.resource,
-            })).collect::<Vec<_>>(),
-            "unused": diff.unused.iter().map(|a| json!({
-                "action": a.action,
-                "resource": a.resource,
-            })).collect::<Vec<_>>(),
-            "missingPolicy": lenslet_core::policy::compile_value(&diff.missing),
-        });
         println!(
             "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+            serde_json::to_string_pretty(&diff).unwrap_or_else(|_| "{}".into())
         );
         return 0;
     }
-    if diff.missing.is_empty() && diff.unused.is_empty() {
-        println!("Policy matches observed permissions (0 missing, 0 unused).");
-        return 0;
+    let list = |name: &str| diff[name].as_array().map_or(&[][..], |l| l);
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let (missing, unused) = (list("missing"), list("unused"));
+    if missing.is_empty() && unused.is_empty() {
+        println!("The policy allows what your code needed, and no more.");
     }
-    if !diff.missing.is_empty() {
-        println!("Missing (needed by code, not allowed or explicitly denied):");
-        for a in &diff.missing {
-            println!("  + {} on {}", a.action, a.resource);
+    if !missing.is_empty() {
+        println!("Missing (your code needed it; not allowed, or denied):");
+        for m in missing {
+            println!("  + {} on {}", text(&m["action"]), text(&m["resource"]));
+            let exact = m["exact"].as_array().map_or(&[][..], |l| l);
+            for resource in exact.iter().filter(|e| **e != m["resource"]).take(3) {
+                println!("      {}", text(resource));
+            }
+            if exact.len() > 3 {
+                println!("      … {} in all", exact.len());
+            }
         }
     }
-    if !diff.unused.is_empty() {
-        println!("Unused (allowed in policy, not observed):");
-        for a in &diff.unused {
-            println!("  - {} on {}", a.action, a.resource);
+    if !unused.is_empty() {
+        println!("Unused (allowed; your code did not need it):");
+        for a in unused {
+            println!("  - {} on {}", text(&a["action"]), text(&a["resource"]));
         }
+    }
+    match diff["notCompared"].as_u64().unwrap_or(0) {
+        0 => {}
+        n => println!(
+            "Not compared: {n} {} with a Condition, NotAction or NotResource.",
+            if n == 1 { "statement" } else { "statements" }
+        ),
     }
     0
-}
-
-const RUN_OUTPUT_CAP: usize = 64 * 1024;
-
-/// Run an arbitrary command against the running Lenslet window with an
-/// isolated run ID & access key, printing concise diagnosis on failure.
-fn exec_run(args: &[String]) -> i32 {
-    let mut as_json = false;
-    let mut idx = 0;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--json" => {
-                as_json = true;
-                idx += 1;
-            }
-            "--" => {
-                idx += 1;
-                break;
-            }
-            _ => break,
-        }
-    }
-    let Some(program) = args.get(idx) else {
-        eprintln!("lenslet run: expected a command (e.g. `lenslet run -- pytest`)");
-        return 2;
-    };
-    let cmd_args = &args[idx + 1..];
-    let display_cmd = std::iter::once(program.as_str())
-        .chain(cmd_args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let (addr, token) = match resolve_window() {
-        Ok(found) => found,
-        Err(e) => {
-            eprintln!("lenslet run: {e}");
-            return 1;
-        }
-    };
-    let endpoint = format!("http://{}:{}", addr.0, addr.1);
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let start_body = serde_json::to_vec(&json!({
-        "command": display_cmd,
-        "dir": cwd,
-    }))
-    .unwrap_or_default();
-    let (status, body) = match http_request(
-        &addr,
-        "POST",
-        "/_lenslet/v1/runs/start",
-        Some(&start_body),
-        token.as_deref(),
-        Duration::from_secs(5),
-    ) {
-        Ok(res) => res,
-        Err(e) => {
-            eprintln!("lenslet run: {e}");
-            return 1;
-        }
-    };
-    if status >= 400 {
-        eprintln!("lenslet run: failed to start run ({status}): {body}");
-        return 1;
-    }
-    let Ok(started) = serde_json::from_str::<Value>(&body) else {
-        eprintln!("lenslet run: invalid start response from Lenslet");
-        return 1;
-    };
-    let (Some(run_id), Some(access_key)) =
-        (started["runId"].as_u64(), started["accessKeyId"].as_str())
-    else {
-        eprintln!("lenslet run: missing runId/accessKeyId from Lenslet");
-        return 1;
-    };
-
-    let mut command = Command::new(program);
-    command
-        .args(cmd_args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("AWS_ENDPOINT_URL", &endpoint)
-        .env("LENSLET_ENDPOINT", &endpoint)
-        .env("AWS_ACCESS_KEY_ID", access_key)
-        .env("AWS_SECRET_ACCESS_KEY", "lenslet")
-        .env("AWS_REGION", crate::engine::REGION)
-        .env("AWS_DEFAULT_REGION", crate::engine::REGION)
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .env("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
-        .env("AWS_PAGER", "");
-    if let Some(tok) = token.as_deref() {
-        command.env("LENSLET_TOKEN", tok);
-    }
-
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let end_body = serde_json::to_vec(&json!({
-                "exit": 127,
-                "printed": format!("failed to spawn {program}: {e}"),
-            }))
-            .unwrap_or_default();
-            let _ = http_request(
-                &addr,
-                "POST",
-                &format!("/_lenslet/v1/runs/{run_id}/end"),
-                Some(&end_body),
-                token.as_deref(),
-                Duration::from_secs(5),
-            );
-            eprintln!("lenslet run: failed to start '{program}': {e}");
-            return 127;
-        }
-    };
-
-    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let pump = |mut reader: Box<dyn Read + Send>, to_stderr: bool, buf: Arc<Mutex<Vec<u8>>>| {
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let slice = &chunk[..n];
-                        if to_stderr {
-                            let _ = std::io::stderr().write_all(slice);
-                            let _ = std::io::stderr().flush();
-                        } else {
-                            let _ = std::io::stdout().write_all(slice);
-                            let _ = std::io::stdout().flush();
-                        }
-                        if let Ok(mut guard) = buf.lock() {
-                            guard.extend_from_slice(slice);
-                            if guard.len() > RUN_OUTPUT_CAP {
-                                let drop_n = guard.len() - RUN_OUTPUT_CAP;
-                                guard.drain(..drop_n);
-                            }
-                        }
-                    }
-                }
-            }
-        })
-    };
-    let t_out = child
-        .stdout
-        .take()
-        .map(|s| pump(Box::new(s), as_json, Arc::clone(&captured)));
-    let t_err = child
-        .stderr
-        .take()
-        .map(|s| pump(Box::new(s), true, Arc::clone(&captured)));
-
-    let exit_code = match child.wait() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(e) => {
-            eprintln!("lenslet run: wait error: {e}");
-            1
-        }
-    };
-    if let Some(t) = t_out {
-        let _ = t.join();
-    }
-    if let Some(t) = t_err {
-        let _ = t.join();
-    }
-
-    let printed = captured
-        .lock()
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
-    let end_body = serde_json::to_vec(&json!({
-        "exit": exit_code,
-        "printed": printed,
-    }))
-    .unwrap_or_default();
-    let _ = http_request(
-        &addr,
-        "POST",
-        &format!("/_lenslet/v1/runs/{run_id}/end"),
-        Some(&end_body),
-        token.as_deref(),
-        Duration::from_secs(5),
-    );
-
-    if as_json || exit_code != 0 {
-        if let Ok((200, diag_body)) = http_request(
-            &addr,
-            "GET",
-            &format!("/_lenslet/v1/diagnosis?run={run_id}"),
-            None,
-            token.as_deref(),
-            Duration::from_secs(10),
-        ) {
-            if as_json {
-                println!("{diag_body}");
-            } else if let Ok(v) = serde_json::from_str::<Value>(&diag_body) {
-                let has_signal = !v["cause"].is_null()
-                    || v["tests"].as_array().is_some_and(|t| !t.is_empty())
-                    || v["run"]["reachedAws"] == true;
-                if has_signal {
-                    eprintln!("\n--- Lenslet diagnosis (run #{run_id}) ---");
-                    print_diagnosis_to(&v, &mut std::io::stderr());
-                }
-            }
-        }
-    }
-
-    exit_code
 }
 
 fn print_status(v: &Value) {
@@ -1752,7 +1620,7 @@ fn print_diagnosis(v: &Value) {
     print_diagnosis_to(v, &mut std::io::stdout());
 }
 
-fn print_diagnosis_to(v: &Value, out: &mut dyn Write) {
+pub(crate) fn print_diagnosis_to(v: &Value, out: &mut dyn Write) {
     if let Some(run) = v["run"].as_object() {
         let _ = writeln!(
             out,

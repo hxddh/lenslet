@@ -47,6 +47,9 @@ pub struct Call {
     pub unsupported: bool,
     /// The IAM permissions it needs (own, then implied).
     pub access: Vec<Access>,
+    /// The same with the exact resources it named (`…:::shop/in/a.txt`, not
+    /// `…:::shop/*`): what a policy is compared with.
+    pub exact: Vec<Access>,
     /// What sent it: `boto3 1.35.0`, `AWS CLI 2.17.0`, ...
     pub client: Option<String>,
     /// The SDK's attempt number (1 for the first try) and its maximum.
@@ -1016,6 +1019,8 @@ struct Inner {
     /// Isolated access keys owned by external `lenslet run` invocations,
     /// mapping access key id -> run id.
     external_runs: std::collections::HashMap<String, u64>,
+    /// The process of each `lenslet run` going on, by its run.
+    external_pids: std::collections::HashMap<u64, u32>,
     /// The keys the code of the command running now sets itself (`test`): no
     /// other program was using them when it began to.
     run_keys: std::collections::HashSet<String>,
@@ -1169,7 +1174,7 @@ impl Inner {
             return;
         }
         let active_external: std::collections::HashSet<u64> =
-            self.external_runs.values().copied().collect();
+            self.external_pids.keys().copied().collect();
         let current = self.current;
         let mut drop_n = self.runs.len() - MAX_RUNS;
         self.runs.retain(|r| {
@@ -1205,6 +1210,28 @@ impl Inner {
         }
     }
 
+    /// The `lenslet run` going on, when it is the only command that is.
+    fn only_outside(&self) -> Option<u64> {
+        let mut runs = self.external_pids.keys();
+        match (self.current, runs.next(), runs.next()) {
+            (None, Some(&run), None) => Some(run),
+            _ => None,
+        }
+    }
+
+    /// The `lenslet run` a call is of: it says so itself (`said`, the
+    /// application id its SDK sends, whatever key its code sets), its key was
+    /// given to that run, or it is an unsigned program's and no other command
+    /// is running.
+    fn outside(&self, key: Option<&str>, client: Option<&str>, said: Option<u64>) -> Option<u64> {
+        said.filter(|run| self.external_pids.contains_key(run))
+            .or_else(|| match key {
+                Some(key) => self.external_runs.get(key).copied(),
+                None if self.terminal(None, client) => self.only_outside(),
+                None => None,
+            })
+    }
+
     /// A call signed with `key` arrives. A command whose code sets a key of
     /// its own (tests that sign as `test`) makes its calls with it: a key
     /// first seen while a command runs is that command's. One that signed
@@ -1212,6 +1239,8 @@ impl Inner {
     fn meet(&mut self, key: &str) {
         /// How long a program may be quiet and still be thought to be there.
         const THERE_MS: u64 = 60_000;
+        // Alone, an outside run's code is told like a terminal command's.
+        let outside = self.only_outside();
         if key == TERMINAL_KEY
             || key == EXTERNAL_KEY
             || self.terminal_keys.contains(key)
@@ -1227,7 +1256,9 @@ impl Inner {
             .is_some_and(|&at| now.saturating_sub(at) < THERE_MS);
         if self.current.is_some() && !there {
             self.run_keys.insert(key.to_string());
-        } else if self.current.is_none() || !there {
+        } else if let (Some(run), false) = (outside, there) {
+            self.external_runs.insert(key.to_string(), run);
+        } else if (self.current.is_none() && outside.is_none()) || !there {
             if self.elsewhere.len() > 10_000 {
                 self.elsewhere.clear();
             }
@@ -1555,11 +1586,25 @@ impl Session {
     /// (named from its `User-Agent`): its run is the command running now
     /// when the terminal sent it, or the isolated `lenslet run` owning `key`.
     pub fn arrive(&self, id: u64, key: Option<&str>, client: Option<&str>) {
+        self.arrive_saying(id, key, client, None);
+    }
+
+    /// As [`Self::arrive`], for a call that says which `lenslet run` it is of
+    /// ([`run_said`]).
+    pub fn arrive_saying(
+        &self,
+        id: u64,
+        key: Option<&str>,
+        client: Option<&str>,
+        said: Option<u64>,
+    ) {
         let mut inner = self.lock();
-        if let Some(key) = key {
+        if let Some(key) = key
+            && inner.outside(None, None, said).is_none()
+        {
             inner.meet(key);
         }
-        let external = key.and_then(|k| inner.external_runs.get(k).copied());
+        let external = inner.outside(key, client, said);
         let run = if external.is_some() {
             external
         } else if inner.terminal(key, client) {
@@ -1567,7 +1612,8 @@ impl Session {
         } else {
             // Signed with a key another program is using: maybe the command's
             // own code all the same.
-            if let (Some(key), Some(current)) = (key, inner.current)
+            let running = inner.current.or_else(|| inner.only_outside());
+            if let (Some(key), Some(current)) = (key, running)
                 && let Some(run) = inner.runs.iter_mut().find(|r| r.id == current)
             {
                 match run.own_keys.iter().position(|(k, _)| k == key) {
@@ -1668,10 +1714,8 @@ impl Session {
         // A call belongs to the run of the call it happened inside, else to
         // an isolated external `lenslet run` owning its key, else to the
         // command running now when the terminal sent it.
-        let external = call
-            .key
-            .as_deref()
-            .and_then(|k| inner.external_runs.get(k).copied());
+        let arrived = inner.arriving.get(&call.id).and_then(|&(run, _)| run);
+        let external = inner.outside(call.key.as_deref(), None, arrived);
         let terminal =
             external.is_none() && inner.terminal(call.key.as_deref(), call.client.as_deref());
         if call.run.is_none() {
@@ -1778,14 +1822,24 @@ impl Session {
         inner.bump_calls();
     }
 
-    /// Start an isolated external run (for `lenslet run -- <cmd>`): returns
-    /// `(run_id, access_key)` without disturbing any built-in terminal run.
+    /// Start an isolated external run (for `lenslet run -- <cmd>`, process
+    /// `pid`): returns `(run_id, access_key)` without disturbing any built-in
+    /// terminal run. Typed in the built-in terminal (`here`), it is the run:
+    /// the line that started it is not one more.
     pub fn start_external_run(
         &self,
         command: String,
         dir: Option<std::path::PathBuf>,
+        pid: u32,
+        here: bool,
     ) -> (u64, String) {
         let mut inner = self.lock();
+        if here && let Some(line) = inner.current {
+            inner.leave(0);
+            if !inner.calls.iter().any(|c| c.run == Some(line)) {
+                inner.runs.retain(|r| r.id != line);
+            }
+        }
         inner.next_run += 1;
         let id = inner.next_run;
         let dead_letters = inner
@@ -1809,6 +1863,7 @@ impl Session {
         });
         let key = format!("lenslet-run-{id}-{:012x}", now_ms() ^ (id << 17));
         inner.external_runs.insert(key.clone(), id);
+        inner.external_pids.insert(id, pid);
         inner.trim_runs();
         inner.bump_calls();
         (id, key)
@@ -1818,6 +1873,7 @@ impl Session {
     pub fn end_external_run(&self, run_id: u64, exit: i32, printed: String) -> bool {
         let mut inner = self.lock();
         inner.external_runs.retain(|_, &mut id| id != run_id);
+        inner.external_pids.remove(&run_id);
         let Some(run) = inner.runs.iter_mut().find(|r| r.id == run_id) else {
             return false;
         };
@@ -1829,6 +1885,18 @@ impl Session {
         run.exit = Some(exit);
         inner.bump_calls();
         true
+    }
+
+    /// End the `lenslet run`s whose process is gone without a word (killed).
+    pub fn end_lost_runs(&self, there: impl Fn(u32) -> bool) {
+        let lost: Vec<u64> = {
+            let inner = self.lock();
+            let gone = inner.external_pids.iter().filter(|&(_, &pid)| !there(pid));
+            gone.map(|(&run, _)| run).collect()
+        };
+        for run in lost {
+            self.end_external_run(run, 137, String::new());
+        }
     }
 
     pub fn set_resources(&self, resources: Vec<Group>) {
@@ -2242,7 +2310,7 @@ impl Session {
         inner.stats = Arc::default();
         let current = inner.current;
         let active_external: std::collections::HashSet<u64> =
-            inner.external_runs.values().copied().collect();
+            inner.external_pids.keys().copied().collect();
         inner
             .runs
             .retain(|r| Some(r.id) == current || active_external.contains(&r.id));
@@ -2353,6 +2421,20 @@ impl Session {
     pub fn call_count(&self) -> usize {
         self.lock().calls.len()
     }
+}
+
+/// The application id a `lenslet run`'s programs give their SDK
+/// (`AWS_SDK_UA_APP_ID`), which every call then says in its `User-Agent`.
+pub fn app_id(run: u64) -> String {
+    format!("lenslet-run-{run}")
+}
+
+/// The `lenslet run` a `User-Agent` says it is of.
+pub fn run_said(user_agent: &str) -> Option<u64> {
+    let said = user_agent
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("app/lenslet-run-"))?;
+    said.parse().ok()
 }
 
 /// What sent a request, from its `User-Agent`: `boto3 1.35.0`.
@@ -3316,7 +3398,7 @@ mod tests {
     fn external_runs_are_isolated_and_calls_version_ignores_resource_ticks() {
         let session = Session::default();
         let term = session.start_run("pytest".into());
-        let (ext_id, ext_key) = session.start_external_run("pytest ext".into(), None);
+        let (ext_id, ext_key) = session.start_external_run("pytest ext".into(), None, 1, false);
 
         let mut ext_call = call("sqs", None);
         ext_call.key = Some(ext_key);

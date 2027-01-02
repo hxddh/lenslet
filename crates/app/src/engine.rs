@@ -172,6 +172,7 @@ impl Engine {
                     tokio::spawn(refresher.clone().run(emulator.clone(), session.clone()));
                     tokio::spawn(crate::functions::watch(emulator.clone(), session.clone()));
                     tokio::spawn(crate::executions::watch(emulator.clone(), session.clone()));
+                    tokio::spawn(crate::outside::watch(session.clone()));
                     if let Some(v6) =
                         listener_v6.and_then(|l| tokio::net::TcpListener::from_std(l).ok())
                     {
@@ -393,13 +394,17 @@ impl Engine {
     /// The variables that point SDKs and the AWS CLI at Lenslet, from any
     /// shell.
     pub fn env_vars(&self) -> Vec<(&'static str, String)> {
-        self.vars("lenslet")
+        self.vars(crate::session::EXTERNAL_KEY)
     }
 
     /// The variables of the built-in terminal: its own access key, so its
     /// commands' calls are told from everyone else's.
     pub fn terminal_vars(&self) -> Vec<(&'static str, String)> {
-        self.vars(crate::session::TERMINAL_KEY)
+        let mut vars = self.vars(crate::session::TERMINAL_KEY);
+        // (Not in what is copied: it is this window's alone, and what is
+        // pasted in a `.env` outlives it. The command line reads the file.)
+        vars.push(("LENSLET_TOKEN", self.inspect_token.to_string()));
+        vars
     }
 
     fn vars(&self, key: &str) -> Vec<(&'static str, String)> {
@@ -408,7 +413,6 @@ impl Engine {
             // `lenslet diagnosis` and the like read this window, whichever
             // port it has.
             ("LENSLET_ENDPOINT", self.endpoint()),
-            ("LENSLET_TOKEN", self.inspect_token.to_string()),
             ("AWS_REGION", REGION.into()),
             ("AWS_DEFAULT_REGION", REGION.into()),
             ("AWS_ACCESS_KEY_ID", key.into()),

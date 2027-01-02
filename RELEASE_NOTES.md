@@ -1,3 +1,39 @@
+# Lenslet 34.0.0
+
+`lenslet run` from any terminal is now as good as Lenslet's own, and what 33
+broke works again. Nothing new to learn.
+
+## `lenslet run`
+- **Its calls are its own**, whatever keys your code sets: tests that sign as
+  `test`, and several commands at once, are each explained. 33 said that no AWS
+  call explained them.
+- **It behaves as the command does**: live output and color in a terminal,
+  Ctrl+C left to the command to answer, its exit status (137 when it is killed),
+  and no wait for what it leaves running. A run whose command was killed is no
+  longer "Running" for ever.
+- **Your Region is kept.** Your own AWS credentials, profile and per-service
+  endpoints are not, as in Lenslet's terminal: no call leaves for AWS.
+- Typed in Lenslet's own terminal, it is one run, not two.
+
+## Permissions
+- **`lenslet policy --diff`** compares your policy with the very resources your
+  code named: `bucket/uploads/*` is no longer both missing and unused when
+  uploads are all it touches. It says which statements it does not compare
+  (`Condition`, `NotAction`, `NotResource`), and when a file is no policy.
+- **`--by-role`** lists what a function did under the function's role.
+
+## Works again
+- **Large uploads**: an object over 64 MB in one request.
+- **Copy as curl**: what is copied is the call. 33 took out the signature, which
+  names the service and the Region.
+- **The line that failed**, when your code is beside the folder the tests run in
+  (`cd tests && pytest`).
+- **`lenslet` in a shell or a `.env` that outlives the window**: the variables
+  Lenslet copies hold no token, and an old one is not used.
+
+AWS Emulator 1.0.1633: refusals of S3, DynamoDB, SQS and Cognito closer to
+AWS's own, and queue URLs at the address they were asked at.
+
 # Lenslet 33.0.0
 
 Run your code from any terminal or coding agent with the same isolated diagnosis
