@@ -408,16 +408,21 @@ fn trigger(scope: &[&Arc<Call>], calls: &[Arc<Call>], late: bool) -> Option<(usi
     struct Mapping {
         id: String,
         source: String,
+        region: Option<String>,
         function: String,
         on: bool,
         /// When it was made, if it starts at what comes next.
         latest: Option<usize>,
     }
-    let generation = scope.last()?.generation;
+    let last = scope.last()?;
+    let generation = last.generation;
+    let end = last.seq;
     let mut mappings: Vec<Mapping> = Vec::new();
     for c in calls
         .iter()
-        .filter(|c| c.service == "lambda" && c.generation == generation && !c.failed())
+        .filter(|c| {
+            c.seq <= end && c.service == "lambda" && c.generation == generation && !c.failed()
+        })
         .filter(|c| c.operation.ends_with("EventSourceMapping"))
     {
         let (asked, answer) = (json(&c.request.body), json(&c.response.body));
@@ -428,6 +433,7 @@ fn trigger(scope: &[&Arc<Call>], calls: &[Arc<Call>], late: bool) -> Option<(usi
             "CreateEventSourceMapping" => mappings.push(Mapping {
                 id,
                 source: said("EventSourceArn"),
+                region: c.region.clone(),
                 function: delivery::name(&said("FunctionArn")).to_string(),
                 on: on.unwrap_or(true),
                 latest: (asked["StartingPosition"] == "LATEST").then_some(c.seq),
@@ -445,8 +451,16 @@ fn trigger(scope: &[&Arc<Call>], calls: &[Arc<Call>], late: bool) -> Option<(usi
         let source = delivery::name(&m.source).to_string();
         let sent = scope.iter().rfind(|c| {
             c.service == delivery::service(&m.source)
+                && c.region == m.region
                 && c.undelivered.is_none()
                 && !c.failed()
+                && !matches!(
+                    c.operation.as_str(),
+                    "UpdateTable"
+                        | "UpdateShardCount"
+                        | "UpdateTimeToLive"
+                        | "UpdateContinuousBackups"
+                )
                 && ["Send", "Put", "Update", "BatchWrite", "TransactWrite"]
                     .iter()
                     .any(|verb| c.operation.starts_with(verb))

@@ -97,10 +97,13 @@ pub fn from_json(text: &str) -> Result<Vec<Sent>, String> {
                     headers.append(name, value);
                 }
             }
-            let body = match (c["body"].as_str(), c["bodyHex"].as_str()) {
-                (Some(text), _) => bytes::Bytes::from(text.to_string()),
-                (None, Some(h)) => bytes::Bytes::from(unhex(h).ok_or_else(not_one)?),
-                (None, None) => bytes::Bytes::new(),
+            let body = match (&c["body"], &c["bodyHex"]) {
+                (serde_json::Value::String(text), _) => bytes::Bytes::from(text.clone()),
+                (serde_json::Value::Null, serde_json::Value::String(h)) => {
+                    bytes::Bytes::from(unhex(h).ok_or_else(not_one)?)
+                }
+                (serde_json::Value::Null, serde_json::Value::Null) => bytes::Bytes::new(),
+                _ => return Err(not_one()),
             };
             let text = |name: &str| c[name].as_str().map(str::to_string);
             let mut sent = Sent {
@@ -128,7 +131,13 @@ pub fn from_json(text: &str) -> Result<Vec<Sent>, String> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(TABLE[(b >> 4) as usize] as char);
+        out.push(TABLE[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -147,7 +156,12 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 /// data (`~/Library/Application Support/Lenslet` on macOS, the XDG data
 /// folder on Linux, `%APPDATA%\Lenslet` on Windows).
 pub fn kept_dir() -> Option<std::path::PathBuf> {
-    let env = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+    let env = |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
     if cfg!(target_os = "macos") {
         Some(env("HOME")?.join("Library/Application Support/Lenslet"))
     } else if cfg!(windows) {
@@ -155,7 +169,6 @@ pub fn kept_dir() -> Option<std::path::PathBuf> {
     } else {
         Some(
             env("XDG_DATA_HOME")
-                .filter(|p| p.is_absolute())
                 .or_else(|| Some(env("HOME")?.join(".local/share")))?
                 .join("lenslet"),
         )
@@ -254,11 +267,13 @@ pub fn keep(dir: &std::path::Path, log: &[Sent]) -> std::io::Result<()> {
 /// all: written beside it, then moved into place (a saved account or an
 /// exported session holds what the calls sent).
 pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut part = name.to_os_string();
-    part.push(format!(".{}.part", std::process::id()));
+    part.push(format!(".{}.{}.part", std::process::id(), seq));
     let writing = path.with_file_name(part);
     let _ = std::fs::remove_file(&writing);
     let written = (|| {
@@ -275,11 +290,44 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
 }
 
 pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Collect ancestors that do not yet exist so newly created
+        // intermediate directories also receive 0o700 permissions.
+        let mut missing = Vec::new();
+        let mut cur = dir;
+        while !cur.exists() {
+            missing.push(cur.to_path_buf());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            cur = parent;
+        }
+        std::fs::create_dir_all(dir)?;
+        for path in missing.into_iter().rev() {
+            if std::fs::symlink_metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to use symlink as private directory",
+            ));
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
     }
     Ok(())
 }

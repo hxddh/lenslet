@@ -154,11 +154,12 @@ pub fn work(ui: Ui) -> AnyElement {
             }),
         })
     })
-    .key_at(move |i| match i {
-        0 => usize::MAX,
-        i => ui
+    .key_at(move |i| match (ui.view.get_untracked(), i) {
+        (_, 0) => usize::MAX,
+        (Tab::Calls, i) => ui
             .visible
             .with(|v| v.get(i - 1).map_or(usize::MAX - 1, |r| r.call.seq)),
+        (_, i) => usize::MAX.saturating_sub(1 + i),
     })
     .element_ref(&list_ref)
     .header(head(ui))
@@ -802,10 +803,35 @@ fn lines<'a>(ui: Ui, places: impl Iterator<Item = &'a Place>) -> Option<View> {
 /// The line of its own code a function died at: opens the file of the
 /// project it was made from, where that is known.
 fn in_function(ui: Ui, place: Place, code: Option<String>) -> View {
+    thread_local! {
+        static CACHE: std::cell::RefCell<
+            std::collections::HashMap<
+                (std::path::PathBuf, String, u32, Option<String>),
+                Option<std::path::PathBuf>,
+            >,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
     let (dir, ended) = ran(ui);
-    let path = dir
-        .as_deref()
-        .and_then(|dir| crate::project::source(dir, &place.file, place.line, code.as_deref()));
+    let path = dir.as_deref().and_then(|dir| {
+        let key = (
+            dir.to_path_buf(),
+            place.file.clone(),
+            place.line,
+            code.clone(),
+        );
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            let found = crate::project::source(dir, &place.file, place.line, code.as_deref());
+            cache.insert(key, found.clone());
+            found
+        })
+    });
     let label = match (&path, &dir) {
         (Some(path), Some(dir)) => Place {
             file: path.to_string_lossy().into_owned(),
@@ -877,7 +903,7 @@ fn line_of(path: &std::path::Path, line: u32, ended_ms: Option<u64>) -> Option<S
         return None;
     }
     let code = std::fs::read_to_string(path).ok()?;
-    let code = code.lines().nth(line as usize - 1)?.trim();
+    let code = code.lines().nth(line.saturating_sub(1) as usize)?.trim();
     (!code.is_empty()).then(|| code.chars().take(300).collect())
 }
 

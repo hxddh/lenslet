@@ -129,7 +129,8 @@ impl Call {
         let service = id.service.as_str();
         let service_matches = service.eq_ignore_ascii_case(&self.service)
             || (service.eq_ignore_ascii_case("apigateway")
-                && self.service.eq_ignore_ascii_case("execute-api"));
+                && (self.service.eq_ignore_ascii_case("execute-api")
+                    || self.service.eq_ignore_ascii_case("apigatewayv2")));
         if !service_matches || id.name.is_empty() {
             return false;
         }
@@ -140,9 +141,14 @@ impl Call {
             return false;
         }
         // A parameter's path (`/shop/db/url`) is named without its first `/`
-        // in targets and ARNs.
+        // in targets and ARNs; API Gateway resources may carry `v1:`/`v2:`.
         let name = match service {
             "ssm" => id.name.trim_start_matches('/'),
+            "apigateway" | "apigatewayv2" | "execute-api" => id
+                .name
+                .strip_prefix("v1:")
+                .or_else(|| id.name.strip_prefix("v2:"))
+                .unwrap_or(id.name.as_str()),
             _ => id.name.as_str(),
         };
         let s3 = self.service.eq_ignore_ascii_case("s3");
@@ -194,6 +200,7 @@ impl Call {
             .as_deref()
             .is_some_and(|t| t.split(" · ").any(named))
             || self.access.iter().any(|a| named(&a.resource))
+            || (self.service.eq_ignore_ascii_case("execute-api") && named(&self.path))
     }
 }
 
@@ -497,8 +504,10 @@ impl Sent {
                 .ok()
                 .zip(fix_value.parse::<u64>().ok())
                 .is_some_and(|(a, f)| a >= f),
-            // The policy the fix added to, as it was: the fix still adds to it.
-            "Policy" => !policy_within(&actual, fix_value),
+            // The policy the fix added to, as it was: the fix still adds to it;
+            // once the code adds the fix's own statement (or writes a different
+            // policy), the fix retires.
+            "Policy" => policy_takes_over(&actual, fix_value),
             _ => actual == fix_value,
         }
     }
@@ -515,7 +524,7 @@ impl Sent {
         match setting {
             "Policy" => self
                 .setting_value(setting)
-                .is_some_and(|theirs| !policy_within(&theirs, value)),
+                .is_some_and(|theirs| policy_takes_over(&theirs, value)),
             _ => self.sets_setting(setting),
         }
     }
@@ -709,17 +718,27 @@ impl Override {
 }
 
 /// Whether every statement of the policy `a` is one of `b`'s.
-fn policy_within(a: &str, b: &str) -> bool {
-    let statements = |p: &str| -> Option<Vec<serde_json::Value>> {
-        let mut p: serde_json::Value = serde_json::from_str(p).ok()?;
-        Some(match p["Statement"].take() {
-            serde_json::Value::Array(all) => all,
-            one => vec![one],
-        })
-    };
-    match (statements(a), statements(b)) {
-        (Some(a), Some(b)) => a.iter().all(|s| b.contains(s)),
-        _ => a.is_empty(),
+fn policy_statements(p: &str) -> Option<Vec<serde_json::Value>> {
+    let mut p: serde_json::Value = serde_json::from_str(p).ok()?;
+    Some(match p["Statement"].take() {
+        serde_json::Value::Array(all) => all,
+        serde_json::Value::Null => Vec::new(),
+        one => vec![one],
+    })
+}
+
+/// Whether user policy `theirs` replaces Lenslet's fixed policy `fix_value`:
+/// false only while `theirs` is a strict subset of `fix_value` (i.e. still the
+/// pre-fix policy without the statement Lenslet added).
+fn policy_takes_over(theirs: &str, fix_value: &str) -> bool {
+    match (policy_statements(theirs), policy_statements(fix_value)) {
+        (Some(theirs), Some(fix)) => {
+            if !theirs.iter().all(|s| fix.contains(s)) {
+                return true;
+            }
+            !fix.is_empty() && fix.iter().all(|s| theirs.contains(s))
+        }
+        _ => !theirs.is_empty(),
     }
 }
 
@@ -784,6 +803,8 @@ const MAX_LOG_CALLS: usize = 200_000;
 /// The access key the built-in terminal's programs sign with: their calls,
 /// and only theirs, make up a run.
 pub const TERMINAL_KEY: &str = "lenslet-terminal";
+/// Default external `env_vars()` access key: never hijacked into a built-in terminal run.
+pub const EXTERNAL_KEY: &str = "lenslet";
 
 /// The fixes that stand at the end of `log`, in order: the latest of each
 /// kind for each resource.
@@ -992,6 +1013,9 @@ struct Inner {
     /// The access keys the terminal's programs sign with: its own, and the
     /// ones AWS handed them (an assumed role's).
     terminal_keys: std::collections::HashSet<String>,
+    /// Isolated access keys owned by external `lenslet run` invocations,
+    /// mapping access key id -> run id.
+    external_runs: std::collections::HashMap<String, u64>,
     /// The keys the code of the command running now sets itself (`test`): no
     /// other program was using them when it began to.
     run_keys: std::collections::HashSet<String>,
@@ -1019,6 +1043,9 @@ struct Inner {
     regions: Vec<String>,
     generation: u64,
     version: u64,
+    /// Bumped whenever calls, runs, overrides, or generation change (never on
+    /// background resource count refreshes alone).
+    calls_version: u64,
 }
 
 /// The changes made to an account while it is built again.
@@ -1064,6 +1091,11 @@ pub struct Rebuilding {
 }
 
 impl Inner {
+    fn bump_calls(&mut self) {
+        self.version += 1;
+        self.calls_version += 1;
+    }
+
     fn active_regions(&self) -> Vec<String> {
         if self.regions.is_empty() {
             vec![crate::engine::REGION.to_string()]
@@ -1128,6 +1160,26 @@ impl Inner {
         for seqs in self.permissions.values_mut() {
             seqs.retain(|&seq| seq >= oldest);
         }
+        self.permissions.retain(|_, seqs| !seqs.is_empty());
+    }
+
+    fn trim_runs(&mut self) {
+        const MAX_RUNS: usize = 500;
+        if self.runs.len() <= MAX_RUNS {
+            return;
+        }
+        let active_external: std::collections::HashSet<u64> =
+            self.external_runs.values().copied().collect();
+        let current = self.current;
+        let mut drop_n = self.runs.len() - MAX_RUNS;
+        self.runs.retain(|r| {
+            if drop_n == 0 || Some(r.id) == current || active_external.contains(&r.id) {
+                true
+            } else {
+                drop_n -= 1;
+                false
+            }
+        });
     }
 
     fn find(&self, seq: usize) -> Option<&Arc<Call>> {
@@ -1160,7 +1212,12 @@ impl Inner {
     fn meet(&mut self, key: &str) {
         /// How long a program may be quiet and still be thought to be there.
         const THERE_MS: u64 = 60_000;
-        if key == TERMINAL_KEY || self.terminal_keys.contains(key) || self.run_keys.contains(key) {
+        if key == TERMINAL_KEY
+            || key == EXTERNAL_KEY
+            || self.terminal_keys.contains(key)
+            || self.run_keys.contains(key)
+            || self.external_runs.contains_key(key)
+        {
             return;
         }
         let now = now_ms();
@@ -1170,7 +1227,7 @@ impl Inner {
             .is_some_and(|&at| now.saturating_sub(at) < THERE_MS);
         if self.current.is_some() && !there {
             self.run_keys.insert(key.to_string());
-        } else {
+        } else if self.current.is_none() || !there {
             if self.elsewhere.len() > 10_000 {
                 self.elsewhere.clear();
             }
@@ -1205,6 +1262,7 @@ impl Inner {
                     *after = now;
                 }
             }
+            self.bump_calls();
         }
         self.output.extend_from_slice(text);
         if self.output.len() > 2 * MOST {
@@ -1268,7 +1326,8 @@ impl Inner {
             ..Run::default()
         });
         self.current = Some(id);
-        self.version += 1;
+        self.trim_runs();
+        self.bump_calls();
         id
     }
 
@@ -1440,6 +1499,8 @@ impl Stats {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub version: u64,
+    /// Bumped only when calls, runs, overrides, or generation change.
+    pub calls_version: u64,
     pub calls: Vec<Arc<Call>>,
     pub runs: Vec<Run>,
     pub resources: Arc<Vec<Group>>,
@@ -1492,13 +1553,16 @@ impl Session {
 
     /// A call from outside arrives, signed with `key` and sent by `client`
     /// (named from its `User-Agent`): its run is the command running now
-    /// when the terminal sent it.
+    /// when the terminal sent it, or the isolated `lenslet run` owning `key`.
     pub fn arrive(&self, id: u64, key: Option<&str>, client: Option<&str>) {
         let mut inner = self.lock();
         if let Some(key) = key {
             inner.meet(key);
         }
-        let run = if inner.terminal(key, client) {
+        let external = key.and_then(|k| inner.external_runs.get(k).copied());
+        let run = if external.is_some() {
+            external
+        } else if inner.terminal(key, client) {
             inner.current
         } else {
             // Signed with a key another program is using: maybe the command's
@@ -1516,7 +1580,11 @@ impl Session {
         if inner.arriving.len() > 100_000 {
             inner.arriving.clear();
         }
-        let after = inner.suite.total;
+        let after = if external.is_some() {
+            0
+        } else {
+            inner.suite.total
+        };
         inner.arriving.insert(id, (run, after));
     }
 
@@ -1598,8 +1666,14 @@ impl Session {
             inner.note_region(region);
         }
         // A call belongs to the run of the call it happened inside, else to
-        // the command running now when the terminal sent it.
-        let terminal = inner.terminal(call.key.as_deref(), call.client.as_deref());
+        // an isolated external `lenslet run` owning its key, else to the
+        // command running now when the terminal sent it.
+        let external = call
+            .key
+            .as_deref()
+            .and_then(|k| inner.external_runs.get(k).copied());
+        let terminal =
+            external.is_none() && inner.terminal(call.key.as_deref(), call.client.as_deref());
         if call.run.is_none() {
             call.run = match (call.internal, call.parent) {
                 // Inside another call: that call's run, recorded or not yet.
@@ -1608,6 +1682,7 @@ impl Session {
                 // From outside: as it was when it arrived.
                 (false, _) => match inner.arriving.get(&call.id) {
                     Some(&(run, _)) => run,
+                    None if external.is_some() => external,
                     None if terminal => inner.current,
                     None => None,
                 },
@@ -1618,11 +1693,15 @@ impl Session {
             None => inner.suite.total,
         };
         inner.callers.remove(&call.id);
-        // Keys AWS hands the terminal's programs are the terminal's too, and
-        // the ones it hands another program are that program's.
-        if call.key.is_some() && call.status < 400 && vends_keys(&call) {
+        // Keys AWS hands the terminal's or an external run's programs belong
+        // to that run too; keys handed to other programs are marked elsewhere.
+        if call.status < 400 && vends_keys(&call) {
             for key in vended_keys(&call.response.body) {
-                if !terminal {
+                if let Some(run_id) = external {
+                    if inner.external_runs.len() < 10_000 {
+                        inner.external_runs.insert(key, run_id);
+                    }
+                } else if !terminal {
                     inner.elsewhere.insert(key, now_ms());
                 } else if inner.terminal_keys.len() < 10_000 {
                     inner.terminal_keys.insert(key);
@@ -1646,7 +1725,7 @@ impl Session {
         inner.call_bytes += call.size();
         inner.calls.push(Arc::new(call));
         inner.trim_calls();
-        inner.version += 1;
+        inner.bump_calls();
     }
 
     /// The command running now printed `text`. Where that says it runs its
@@ -1669,7 +1748,7 @@ impl Session {
                         run.ended_ms = Some(now_ms());
                         run.exit = Some(i32::from(!well));
                         (run.round, run.waits) = (true, true);
-                        inner.version += 1;
+                        inner.bump_calls();
                     }
                 }
                 Turn::Again => inner.next_round(),
@@ -1696,7 +1775,60 @@ impl Session {
     pub fn end_run(&self, exit: i32) {
         let mut inner = self.lock();
         inner.leave(exit);
-        inner.version += 1;
+        inner.bump_calls();
+    }
+
+    /// Start an isolated external run (for `lenslet run -- <cmd>`): returns
+    /// `(run_id, access_key)` without disturbing any built-in terminal run.
+    pub fn start_external_run(
+        &self,
+        command: String,
+        dir: Option<std::path::PathBuf>,
+    ) -> (u64, String) {
+        let mut inner = self.lock();
+        inner.next_run += 1;
+        let id = inner.next_run;
+        let dead_letters = inner
+            .resources
+            .iter()
+            .filter(|g| g.service == "sqs")
+            .flat_map(|g| g.items.iter())
+            .filter(|q| q.dead_letter)
+            .map(|q| (q.key("sqs"), q.count.unwrap_or(0)))
+            .collect();
+        let dir = dir.map(|d| crate::project::folder(d, &command));
+        let generation = inner.generation;
+        inner.runs.push(Run {
+            id,
+            command,
+            dir,
+            started_ms: now_ms(),
+            generation,
+            dead_letters,
+            ..Run::default()
+        });
+        let key = format!("lenslet-run-{id}-{:012x}", now_ms() ^ (id << 17));
+        inner.external_runs.insert(key.clone(), id);
+        inner.trim_runs();
+        inner.bump_calls();
+        (id, key)
+    }
+
+    /// Finish an isolated external run started by [`Self::start_external_run`].
+    pub fn end_external_run(&self, run_id: u64, exit: i32, printed: String) -> bool {
+        let mut inner = self.lock();
+        inner.external_runs.retain(|_, &mut id| id != run_id);
+        let Some(run) = inner.runs.iter_mut().find(|r| r.id == run_id) else {
+            return false;
+        };
+        let mut suite = crate::suite::Suite::default();
+        suite.read(printed.as_bytes());
+        run.printed = plain(printed.as_bytes()).into();
+        run.tests = Arc::new(suite.tests());
+        run.ended_ms = Some(now_ms());
+        run.exit = Some(exit);
+        inner.bump_calls();
+        true
     }
 
     pub fn set_resources(&self, resources: Vec<Group>) {
@@ -1717,7 +1849,7 @@ impl Session {
         }
         inner.generation += 1;
         inner.carried_on = false;
-        inner.version += 1;
+        inner.bump_calls();
     }
 
     /// Keep a call that changed the account, to send it again on a rewind;
@@ -1753,7 +1885,7 @@ impl Session {
         }
         // What Lenslet itself changed shows at once (its active fixes).
         if own || deletes_policy {
-            inner.version += 1;
+            inner.bump_calls();
         }
         inner.log_bytes += sent.size();
         if inner.log_bytes > MAX_LOG_BYTES || inner.log.len() >= MAX_LOG_CALLS {
@@ -1765,7 +1897,7 @@ impl Session {
             for run in &mut inner.runs {
                 run.undone = true;
             }
-            inner.version += 1;
+            inner.bump_calls();
             return true;
         }
         inner.log.push(sent);
@@ -1871,7 +2003,7 @@ impl Session {
             }
         }
         inner.resources = Arc::default();
-        inner.version += 1;
+        inner.bump_calls();
         true
     }
 
@@ -1976,7 +2108,7 @@ impl Session {
         }
         if n > 0 {
             inner.log_changes += 1;
-            inner.version += 1;
+            inner.bump_calls();
         }
         n
     }
@@ -1991,7 +2123,7 @@ impl Session {
         inner.drop_override(key);
         inner.push_retired(o);
         inner.log_changes += 1;
-        inner.version += 1;
+        inner.bump_calls();
     }
 
     /// Retire `key` only if the session is still on `generation` and `key`
@@ -2012,7 +2144,7 @@ impl Session {
         inner.drop_override(key);
         inner.push_retired(o);
         inner.log_changes += 1;
-        inner.version += 1;
+        inner.bump_calls();
         true
     }
 
@@ -2105,10 +2237,16 @@ impl Session {
         inner.call_bytes = 0;
         inner.by_id.clear();
         inner.permissions.clear();
+        inner.late.clear();
+        inner.callers.clear();
         inner.stats = Arc::default();
         let current = inner.current;
-        inner.runs.retain(|r| Some(r.id) == current);
-        inner.version += 1;
+        let active_external: std::collections::HashSet<u64> =
+            inner.external_runs.values().copied().collect();
+        inner
+            .runs
+            .retain(|r| Some(r.id) == current || active_external.contains(&r.id));
+        inner.bump_calls();
     }
 
     /// The session, when it changed since `version`.
@@ -2120,6 +2258,7 @@ impl Session {
         inner.read_output();
         Some(Snapshot {
             version: inner.version,
+            calls_version: inner.calls_version,
             calls: inner.calls.clone(),
             runs: inner.runs.clone(),
             resources: inner.resources.clone(),
@@ -2197,7 +2336,7 @@ impl Session {
         if refailed {
             inner.stats = Arc::new(Stats::of(&inner.calls));
         }
-        inner.version += 1;
+        inner.bump_calls();
     }
 
     /// The calls found failed after their run ended since this was last
@@ -3171,5 +3310,46 @@ mod tests {
         );
         session.fresh();
         assert_eq!(session.regions(), vec!["us-east-1".to_string()]);
+    }
+
+    #[test]
+    fn external_runs_are_isolated_and_calls_version_ignores_resource_ticks() {
+        let session = Session::default();
+        let term = session.start_run("pytest".into());
+        let (ext_id, ext_key) = session.start_external_run("pytest ext".into(), None);
+
+        let mut ext_call = call("sqs", None);
+        ext_call.key = Some(ext_key);
+        ext_call.operation = "CreateQueue".into();
+        session.record(ext_call);
+
+        // External default key ("lenslet") is not hijacked into the terminal run.
+        let mut other_call = call("s3", None);
+        other_call.key = Some(EXTERNAL_KEY.into());
+        session.record(other_call);
+
+        assert!(session.end_external_run(ext_id, 0, "ok".into()));
+        session.end_run(0);
+
+        let snap = session.snapshot();
+        assert_eq!(snap.calls.len(), 2);
+        assert_eq!(snap.calls[0].run, Some(ext_id));
+        assert_ne!(snap.calls[1].run, Some(term));
+        assert_ne!(snap.calls[1].run, Some(ext_id));
+
+        // set_resources bumps version but NOT calls_version.
+        let v_before = snap.version;
+        let cv_before = snap.calls_version;
+        session.set_resources(vec![Group {
+            service: "sqs",
+            items: vec![Resource {
+                name: "q".into(),
+                id: "q".into(),
+                ..Default::default()
+            }],
+        }]);
+        let snap2 = session.snapshot();
+        assert!(snap2.version > v_before);
+        assert_eq!(snap2.calls_version, cv_before);
     }
 }

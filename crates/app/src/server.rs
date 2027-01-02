@@ -27,19 +27,42 @@ const MAX_TEXT: usize = 32 * 1024 * 1024;
 /// The most body text a call keeps for the window.
 const MAX_BODY: usize = 256 * 1024;
 
+/// Maximum request body accepted by the local AWS endpoint (64 MiB).
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum request body accepted by `/_lenslet/v1/*` endpoints (1 MiB).
+const MAX_INSPECT_BYTES: usize = 1024 * 1024;
+
 pub async fn serve(
     listener: tokio::net::TcpListener,
     emulator: Emulator,
     session: Session,
     refresher: Refresher,
+    token: std::sync::Arc<str>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            // Out of file descriptors, say: wait instead of spinning.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            continue;
+        let stream = tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => {
+                    // Out of file descriptors, say: wait instead of spinning.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            }
         };
-        let (emulator, session, refresher) = (emulator.clone(), session.clone(), refresher.clone());
+        let (emulator, session, refresher, token) = (
+            emulator.clone(),
+            session.clone(),
+            refresher.clone(),
+            token.clone(),
+        );
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 handle(
@@ -47,6 +70,7 @@ pub async fn serve(
                     emulator.clone(),
                     session.clone(),
                     refresher.clone(),
+                    token.clone(),
                 )
             });
             let _ = http1::Builder::new()
@@ -127,11 +151,12 @@ async fn handle(
     emulator: Emulator,
     session: Session,
     refresher: Refresher,
+    token: std::sync::Arc<str>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     use hyper::body::Body;
     let unasked =
         request.headers().contains_key(http::header::EXPECT) && request.body().is_end_stream();
-    let mut response = answered(request, emulator, session, refresher).await?;
+    let mut response = answered(request, emulator, session, refresher, token).await?;
     if unasked {
         response.headers_mut().insert(
             http::header::CONNECTION,
@@ -141,11 +166,31 @@ async fn handle(
     Ok(response)
 }
 
+async fn read_body_limited(
+    body: hyper::body::Incoming,
+    limit: usize,
+) -> Result<Bytes, http::StatusCode> {
+    match http_body_util::Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) => {
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                Err(http::StatusCode::PAYLOAD_TOO_LARGE)
+            } else {
+                Err(http::StatusCode::BAD_REQUEST)
+            }
+        }
+    }
+}
+
 async fn answered(
     request: Request<hyper::body::Incoming>,
     emulator: Emulator,
     session: Session,
     refresher: Refresher,
+    token: std::sync::Arc<str>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     // Only this machine's names: a web page whose name was made to point at
     // 127.0.0.1 (DNS rebinding) must not reach the account.
@@ -158,13 +203,25 @@ async fn answered(
             )))
             .expect("static response"));
     }
-    // Local read-only inspection API (`/_lenslet/v1/...`), never forwarded to
-    // the emulator and never recorded as an AWS call.
+    // Local inspection API (`/_lenslet/v1/...`), never forwarded to the
+    // emulator and never recorded as an AWS call.
     if crate::inspect::is_inspect_path(request.uri().path()) {
+        let (parts, body) = request.into_parts();
+        let body = match read_body_limited(body, MAX_INSPECT_BYTES).await {
+            Ok(b) => b,
+            Err(status) => {
+                return Ok(Response::builder()
+                    .status(status)
+                    .body(Full::new(Bytes::new()))
+                    .expect("static response"));
+            }
+        };
         return Ok(crate::inspect::handle(
-            request.method(),
-            request.uri(),
-            request.headers(),
+            &parts.method,
+            &parts.uri,
+            &parts.headers,
+            &body,
+            &token,
             &emulator,
             &session,
         )
@@ -194,12 +251,12 @@ async fn answered(
     let started = Instant::now();
     let at_ms = now_ms();
     let (parts, body) = request.into_parts();
-    let body = match body.collect().await {
-        Ok(body) => body.to_bytes(),
-        // The client went away mid-request: nothing was sent to AWS.
-        Err(_) => {
+    let body = match read_body_limited(body, MAX_REQUEST_BYTES).await {
+        Ok(body) => body,
+        // The client went away mid-request or exceeded the cap: nothing was sent to AWS.
+        Err(status) => {
             return Ok(Response::builder()
-                .status(400)
+                .status(status)
                 .body(Full::new(Bytes::new()))
                 .expect("static response"));
         }
@@ -227,27 +284,28 @@ async fn answer(
     session: Session,
     refresher: Refresher,
 ) -> Response<Full<Bytes>> {
-    // The calls this one causes inside the emulator hang under its id: on its
-    // task, and through the tracing header AWS carries onto its deliveries.
-    let id = crate::observe::next_id();
-    let mut sent = parts.clone();
-    if !sent.headers.contains_key("x-amzn-trace-id")
-        && let Ok(value) = http::HeaderValue::from_str(&crate::observe::trace_header(id))
-    {
-        sent.headers.insert("x-amzn-trace-id", value);
-    }
-    crate::observe::chain_started(&sent.headers, id);
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let key = lenslet_core::wire::wire_info(&parts.headers, path).access_key_id;
     let client = header(&parts.headers, "user-agent").and_then(|ua| crate::session::client_of(&ua));
-    session.arrive(id, key.as_deref(), client.as_deref());
+    let has_caller_trace = parts.headers.contains_key("x-amzn-trace-id");
     // Asked again of the account that took over while this one answered: what
     // your code changed must be in the one it goes on with.
     let mut asked = 0;
     let (rparts, rbody, call) = loop {
         asked += 1;
+        // Fresh call id on each attempt so retries after an account swap do not
+        // collide with the previous attempt's tracing chain or arriving entry.
+        let id = crate::observe::next_id();
+        let mut sent = parts.clone();
+        if !has_caller_trace
+            && let Ok(value) = http::HeaderValue::from_str(&crate::observe::trace_header(id))
+        {
+            sent.headers.insert("x-amzn-trace-id", value);
+        }
+        crate::observe::chain_started(&sent.headers, id);
+        session.arrive(id, key.as_deref(), client.as_deref());
         session.admitted().await;
-        let request = http::Request::from_parts(sent.clone(), body.clone());
+        let request = http::Request::from_parts(sent, body.clone());
         // The account this call goes to, told as it takes the engine: an account
         // that takes its place meanwhile does not get it in its log.
         let (response, generation) = emulator
@@ -274,7 +332,7 @@ async fn answer(
         // is the code's own, not one the emulator made up.
         let issued = crate::replay::issued_ids(
             &call.operation,
-            &lenslet_core::body::decode(&parts.headers, &body).bytes,
+            &lenslet_core::body::decode_within(&parts.headers, &body, MAX_DOCUMENT).bytes,
             &rbody,
         );
         // A receive that took messages changed the queue, and the handles it got
@@ -293,102 +351,107 @@ async fn answer(
                     grant: None,
                     fix: None,
                 };
-                // A role created again gets what Lenslet allowed it before.
-                if let Some(role) = sent.created_role() {
-                    for grant in session.grants_for(&role) {
-                        emulator.handle(grant.request()).await;
-                    }
+                // Check account generation ownership BEFORE mutating fixes/grants
+                // so a call racing an account swap never corrupts the new account.
+                if !session.keep(sent.clone(), generation) && asked < 3 {
+                    continue;
                 }
-                // A function, table or queue created again gets Lenslet's fixes
-                // to it back (unless the create call already satisfies the fix,
-                // or your code changes that setting meanwhile).
-                if call.status < 300
-                    && let Some(target) = sent.created()
-                {
-                    session.retire_fixes(&sent);
-                    let fixes = session.fixes_for(&target);
-                    // Who a resource lets in counts from its very first
-                    // delivery: at once, before your code hears of it.
-                    let (policies, fixes): (Vec<_>, Vec<_>) =
-                        fixes.into_iter().partition(crate::session::Sent::lets_in);
-                    for fix in policies {
-                        crate::replay::when_ready(&emulator, &fix).await;
+                if session.generation() == generation {
+                    // A role created again gets what Lenslet allowed it before.
+                    if let Some(role) = sent.created_role() {
+                        for grant in session.grants_for(&role) {
+                            emulator.handle(grant.request()).await;
+                        }
                     }
-                    if !fixes.is_empty() {
-                        let (emulator, session) = (emulator.clone(), session.clone());
-                        tokio::spawn(async move {
-                            for fix in fixes {
-                                let Some(setting) = fix.fix_setting() else {
-                                    continue;
-                                };
-                                crate::replay::when_ready_while(&emulator, &fix, || {
-                                    session.fix_still_stands(&target, setting, generation)
-                                        && !session.code_changed_since(&target, setting, at_ms)
-                                })
-                                .await;
-                            }
-                        });
+                    // A function, table or queue created again gets Lenslet's fixes
+                    // to it back (unless the create call already satisfies the fix,
+                    // or your code changes that setting meanwhile).
+                    if call.status < 300
+                        && let Some(target) = sent.created()
+                    {
+                        session.retire_fixes(&sent);
+                        let fixes = session.fixes_for(&target);
+                        // Who a resource lets in counts from its very first
+                        // delivery: at once, before your code hears of it.
+                        let (policies, fixes): (Vec<_>, Vec<_>) =
+                            fixes.into_iter().partition(crate::session::Sent::lets_in);
+                        for fix in policies {
+                            crate::replay::when_ready(&emulator, &fix).await;
+                        }
+                        if !fixes.is_empty() {
+                            let (emulator, session) = (emulator.clone(), session.clone());
+                            tokio::spawn(async move {
+                                for fix in fixes {
+                                    let Some(setting) = fix.fix_setting() else {
+                                        continue;
+                                    };
+                                    crate::replay::when_ready_while(&emulator, &fix, || {
+                                        session.fix_still_stands(&target, setting, generation)
+                                            && !session.code_changed_since(&target, setting, at_ms)
+                                    })
+                                    .await;
+                                }
+                            });
+                        }
                     }
-                }
-                if let Some(target) = sent.changed() {
-                    session.code_changed(target.clone(), &sent);
-                    // What your code sets itself, Lenslet stops setting for it.
-                    session.retire_fixes(&sent);
-                    // It set the policy that was there before the fix.
-                    if sent.sets_setting("Policy") {
-                        for fix in session.fixes_for(&target) {
-                            if fix.fix_setting() == Some("Policy") {
-                                crate::replay::when_ready(&emulator, &fix).await;
+                    if let Some(target) = sent.changed() {
+                        session.code_changed(target.clone(), &sent);
+                        // What your code sets itself, Lenslet stops setting for it.
+                        session.retire_fixes(&sent);
+                        // It set the policy that was there before the fix.
+                        if sent.sets_setting("Policy") {
+                            for fix in session.fixes_for(&target) {
+                                if fix.fix_setting() == Some("Policy") {
+                                    crate::replay::when_ready(&emulator, &fix).await;
+                                }
                             }
                         }
                     }
-                }
-                if !session.keep(sent, generation) && asked < 3 {
-                    continue;
-                }
-                // Your code gave a role a policy of its own: Lenslet's grants it
-                // now covers are retired (and their policies taken away), so the
-                // account is what your code makes it. AWS's own managed policies
-                // never count: they are not your code's to keep.
-                if matches!(
-                    call.operation.as_str(),
-                    "PutRolePolicy"
-                        | "AttachRolePolicy"
-                        | "CreatePolicyVersion"
-                        | "SetDefaultPolicyVersion"
-                ) && call.service == "iam"
-                {
-                    let grants = session.grant_overrides();
-                    if !grants.is_empty() {
-                        let (emulator, session) = (emulator.clone(), session.clone());
-                        tokio::spawn(async move {
-                            for grant in grants {
-                                let crate::session::OverrideKind::Grant { role, allowed } =
-                                    &grant.what
-                                else {
-                                    continue;
-                                };
-                                if session.generation() != generation {
-                                    break;
-                                }
-                                if crate::resources::own_policies_allow(
-                                    &emulator,
-                                    role,
-                                    allowed,
-                                    &session.regions_of(allowed),
-                                )
-                                .await
-                                    && session.retire_if_unchanged(
-                                        &grant.key,
-                                        grant.at_ms,
-                                        generation,
+                    // Your code gave a role a policy of its own: Lenslet's grants it
+                    // now covers are retired (and their policies taken away), so the
+                    // account is what your code makes it. AWS's own managed policies
+                    // never count: they are not your code's to keep.
+                    if matches!(
+                        call.operation.as_str(),
+                        "PutRolePolicy"
+                            | "AttachRolePolicy"
+                            | "CreatePolicyVersion"
+                            | "SetDefaultPolicyVersion"
+                    ) && call.service == "iam"
+                    {
+                        let grants = session.grant_overrides();
+                        if !grants.is_empty() {
+                            let (emulator, session) = (emulator.clone(), session.clone());
+                            tokio::spawn(async move {
+                                for grant in grants {
+                                    let crate::session::OverrideKind::Grant { role, allowed } =
+                                        &grant.what
+                                    else {
+                                        continue;
+                                    };
+                                    if session.generation() != generation {
+                                        break;
+                                    }
+                                    if crate::resources::own_policies_allow(
+                                        &emulator,
+                                        role,
+                                        allowed,
+                                        &session.regions_of(allowed),
                                     )
-                                {
-                                    let policy = grant.key.rsplit(':').next().unwrap_or_default();
-                                    crate::resources::take_back(&emulator, role, policy).await;
+                                    .await
+                                        && session.retire_if_unchanged(
+                                            &grant.key,
+                                            grant.at_ms,
+                                            generation,
+                                        )
+                                    {
+                                        let policy =
+                                            grant.key.rsplit(':').next().unwrap_or_default();
+                                        crate::resources::take_back(&emulator, role, policy).await;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
                     }
                 }
             }
@@ -409,18 +472,51 @@ pub fn loopback_host(host: Option<&http::HeaderValue>) -> bool {
     let Some(host) = host.and_then(|h| h.to_str().ok()) else {
         return host.is_none();
     };
-    let name = match host.strip_prefix('[') {
-        // [::1]:4510
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'@' | b'?' | b'#' | b'\\'))
+    {
+        return false;
+    }
+    let port_ok = |port: &str| !port.is_empty() && port.parse::<u16>().is_ok();
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let suffix_ok = after.is_empty() || after.strip_prefix(':').is_some_and(port_ok);
+        return suffix_ok
+            && addr
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| ip.is_loopback());
+    }
+    if host.contains(']') {
+        return false;
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) => {
+            if !port_ok(port) {
+                return false;
+            }
+            name
+        }
+        None => host,
     };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    name == "localhost"
-        || name.ends_with(".localhost")
-        || name == "::1"
-        || name
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    if name == "localhost" {
+        return true;
+    }
+    if let Some(sub) = name.strip_suffix(".localhost") {
+        return !sub.is_empty()
+            && sub.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+    }
+    name.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// What a request was: its method, address and headers.
@@ -557,7 +653,9 @@ pub fn operation(
     let operation = info
         .operation
         .clone()
-        .or_else(|| wire::form_action(&lenslet_core::body::decode(headers, body).bytes))
+        .or_else(|| {
+            wire::form_action(&lenslet_core::body::decode_within(headers, body, 256 * 1024).bytes)
+        })
         .unwrap_or_else(|| wire::fallback_operation(&info.service, method.as_str(), path, headers));
     (info.service, operation)
 }
@@ -989,6 +1087,12 @@ mod tests {
         assert!(!ok("evil.example:4510"));
         assert!(!ok("192.168.1.5:4510"));
         assert!(!ok("localhost.evil.example"));
+        assert!(!ok("127.0.0.1.evil.com:4510"));
+        assert!(!ok("127.0.0.1@evil.com:4510"));
+        assert!(!ok("[::1]evil:4510"));
+        assert!(!ok("127.0.0.1:notaport"));
+        assert!(!ok(".localhost:4510"));
+        assert!(!ok("a..localhost:4510"));
         assert!(loopback_host(None));
     }
 

@@ -34,8 +34,13 @@ pub const SERVICES: &[&str] = &[
     "cognito-idp",
     "firehose",
     "apigateway",
+    "apigatewayv2",
     "execute-api",
     "ses",
+    "sesv2",
+    "email",
+    "dynamodbstreams",
+    "streams.dynamodb",
 ];
 
 #[derive(Clone)]
@@ -306,9 +311,19 @@ impl Emulator {
             let built = self.router.read().unwrap_or_else(|e| e.into_inner());
             (built.router.clone(), pin())
         };
-        let invocation = request.uri().path().ends_with("/invocations");
-        // (The address it was asked at, where that is this machine's.)
+        let path = request.uri().path();
         let host = request.headers().get(http::header::HOST).cloned();
+        let host_str = host
+            .as_ref()
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default();
+        let execute_api = path.starts_with("/_aws/execute-api/")
+            || host_str.to_ascii_lowercase().contains(".execute-api.");
+        let invocation = path.ends_with("/invocations")
+            || path.ends_with("/invoke-async")
+            || path.ends_with("/invoke-async/")
+            || path.ends_with("/response-streaming-invocations");
+        // (The address it was asked at, where that is this machine's.)
         let asked = host
             .filter(|h| crate::server::loopback_host(Some(h)))
             .and_then(|h| Some(format!("http://{}", h.to_str().ok()?)))
@@ -320,6 +335,7 @@ impl Emulator {
             None => tokio::spawn(work),
         };
         let response = match task.await {
+            Ok(response) if execute_api => response,
             Ok(response) => localize(response, &self.endpoint, &asked, invocation),
             Err(_) => http::Response::builder()
                 .status(500)

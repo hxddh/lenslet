@@ -87,11 +87,46 @@ fn thrown(cause: &str) -> String {
     said
 }
 
-/// The last state the execution entered: the one it failed in. The history
-/// is newest first.
+/// The state the execution failed in: trace `previousEventId` from the terminal
+/// failure event (accurate under `Parallel`/`Map`), falling back to the latest
+/// entered state when event ids are absent.
 fn failed_state(history: &Value) -> Option<String> {
-    history["events"]
-        .as_array()?
+    let events = history["events"].as_array()?;
+    let by_id: std::collections::HashMap<i64, &Value> = events
+        .iter()
+        .filter_map(|e| Some((e["id"].as_i64()?, e)))
+        .collect();
+    if !by_id.is_empty()
+        && let Some(mut cur) = events.iter().find(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some(
+                    "ExecutionFailed"
+                        | "ExecutionTimedOut"
+                        | "TaskFailed"
+                        | "TaskTimedOut"
+                        | "LambdaFunctionFailed"
+                        | "LambdaFunctionTimedOut"
+                )
+            )
+        })
+    {
+        let mut hops = 0;
+        while hops < 128 {
+            hops += 1;
+            if let Some(name) = cur["stateEnteredEventDetails"]["name"].as_str() {
+                return Some(format!("In state “{name}”"));
+            }
+            let Some(prev) = cur["previousEventId"].as_i64().filter(|&id| id > 0) else {
+                break;
+            };
+            let Some(&next) = by_id.get(&prev) else {
+                break;
+            };
+            cur = next;
+        }
+    }
+    events
         .iter()
         .find_map(|e| e["stateEnteredEventDetails"]["name"].as_str())
         .map(|name| format!("In state “{name}”"))
@@ -192,7 +227,9 @@ pub async fn watch(emulator: Emulator, session: Session) {
                             ask_for,
                         )
                         .await;
-                    if let Some(failure) = failure(&description, history.as_ref()) {
+                    if session.generation() == p.generation
+                        && let Some(failure) = failure(&description, history.as_ref())
+                    {
                         session.fail(p.seq, failure);
                     }
                 }

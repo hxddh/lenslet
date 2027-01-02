@@ -26,6 +26,7 @@ pub enum Fix {
     Visibility {
         queue: String,
         url: String,
+        region: Option<String>,
         seconds: u64,
     },
     /// A queue's policy that lets a service send what `source` has for it.
@@ -63,6 +64,12 @@ impl Fix {
     /// The resource it is made to in `region` (the default one, if not said).
     pub fn resource(&self, region: Option<&str>) -> ResourceId {
         let (service, name) = self.named();
+        let region = match self {
+            Fix::Visibility {
+                region: Some(r), ..
+            } => Some(r.as_str()),
+            _ => region,
+        };
         ResourceId::new(service, region, name)
     }
 
@@ -132,9 +139,14 @@ impl Fix {
                 json_call("DynamoDB_20120810.UpdateTable"),
                 json!({ "TableName": table, "BillingMode": "PAY_PER_REQUEST" }).to_string(),
             ),
-            Fix::Visibility { url, seconds, .. } => Ask::request_in(
+            Fix::Visibility {
+                url,
+                region: queue_region,
+                seconds,
+                ..
+            } => Ask::request_in(
                 "sqs",
-                region,
+                queue_region.as_deref().unwrap_or(region),
                 json_call("AmazonSQS.SetQueueAttributes"),
                 json!({
                     "QueueUrl": url,
@@ -196,8 +208,11 @@ async fn queue_policy(
     let mut policy: serde_json::Value = has["Policy"]
         .as_str()
         .and_then(|p| serde_json::from_str(p).ok())
+        .filter(serde_json::Value::is_object)
         .unwrap_or_else(|| json!({ "Version": "2012-10-17", "Statement": [] }));
-    if !policy["Statement"].is_array() {
+    if policy["Statement"].is_null() {
+        policy["Statement"] = json!([]);
+    } else if !policy["Statement"].is_array() {
         policy["Statement"] = json!([policy["Statement"].take()]);
     }
     let statement = json!({
@@ -304,12 +319,17 @@ mod tests {
         let queue = Fix::Visibility {
             queue: "orders".into(),
             url: "https://localhost/000000000000/orders".into(),
+            region: Some("eu-west-1".into()),
             seconds: 30,
         };
         assert_eq!(queue.target(), "sqs:orders");
+        let q_req = queue.request(crate::engine::REGION).unwrap();
+        assert!(String::from_utf8_lossy(q_req.body()).contains(r#""VisibilityTimeout":"30""#));
         assert!(
-            String::from_utf8_lossy(queue.request(crate::engine::REGION).unwrap().body())
-                .contains(r#""VisibilityTimeout":"30""#)
+            q_req.headers()["authorization"]
+                .to_str()
+                .unwrap()
+                .contains("/eu-west-1/sqs/")
         );
     }
 }

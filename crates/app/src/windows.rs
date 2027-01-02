@@ -29,7 +29,7 @@ fn listening(port: u16) -> bool {
 /// window does not say when it does.
 pub fn announce(base: &Path, window: &Window) -> std::io::Result<()> {
     for gone in announced(base).iter().filter(|w| !listening(w.port)) {
-        let _ = std::fs::remove_file(dir(base).join(gone.port.to_string()));
+        remove(base, gone.port);
     }
     let project = window
         .project
@@ -39,6 +39,25 @@ pub fn announce(base: &Path, window: &Window) -> std::io::Result<()> {
         .unwrap_or_default();
     crate::account::private_dir(&dir(base))?;
     crate::account::write_private(&dir(base).join(window.port.to_string()), project.as_bytes())
+}
+
+/// Write the owner-only Bearer token for `port` under `base`.
+pub fn write_token(base: &Path, port: u16, token: &str) -> std::io::Result<()> {
+    crate::account::private_dir(&dir(base))?;
+    crate::account::write_private(&dir(base).join(format!("{port}.token")), token.as_bytes())
+}
+
+/// Read the Bearer token for `port` under `base`, if present.
+pub fn read_token(base: &Path, port: u16) -> Option<String> {
+    let raw = std::fs::read_to_string(dir(base).join(format!("{port}.token"))).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Remove the port announcement and token file for `port` under `base`.
+pub fn remove(base: &Path, port: u16) {
+    let _ = std::fs::remove_file(dir(base).join(port.to_string()));
+    let _ = std::fs::remove_file(dir(base).join(format!("{port}.token")));
 }
 
 /// The windows written down under `base`, closed ones among them.

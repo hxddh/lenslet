@@ -4,7 +4,9 @@ set -euo pipefail
 version="$1"; dist="$2"
 arch="$(uname -m)"
 name="lenslet-${version}-linux-${arch}"
-stage="$(mktemp -d)/${name}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+stage="${work}/${name}"
 mkdir -p "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps" \
   "$stage/share/icons/hicolor/scalable/apps" "$dist"
 install -Dm755 target/release/lenslet "$stage/bin/lenslet"

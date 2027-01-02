@@ -154,18 +154,28 @@ fn t_of(en: &str, zh: &str) -> String {
     }
 }
 
+#[derive(Clone)]
+struct Found(std::rc::Rc<Vec<Entry>>);
+
+impl PartialEq for Found {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub fn palette(ui: Ui) -> impl IntoElement {
     when(
         move || ui.palette.get(),
         move || {
             let query = signal(String::new());
+            let found = computed(move || Found(std::rc::Rc::new(entries(ui, &query.get()))));
             let close = move || ui.palette.set(false);
             let choose = move |id: &SharedString| {
-                let does = untracked(|| {
-                    entries(ui, &query.get())
-                        .into_iter()
+                let does = found.with_untracked(|list| {
+                    list.0
+                        .iter()
                         .find(|e| e.item.id == *id)
-                        .map(|e| e.does)
+                        .map(|e| e.does.clone())
                 });
                 close();
                 match does {
@@ -179,20 +189,18 @@ pub fn palette(ui: Ui) -> impl IntoElement {
                 }
             };
             let look = move |id: &SharedString| {
-                untracked(|| {
-                    entries(ui, &query.get())
-                        .into_iter()
-                        .find(|e| e.item.id == *id)
-                        .map(|e| (e.icon, e.note))
-                })
-                .unwrap_or((Icon::Next, String::new()))
+                found
+                    .with_untracked(|list| {
+                        list.0
+                            .iter()
+                            .find(|e| e.item.id == *id)
+                            .map(|e| (e.icon, e.note.clone()))
+                    })
+                    .unwrap_or((Icon::Next, String::new()))
             };
             let list = nsh_base::command()
                 .items(move || {
-                    entries(ui, &query.get())
-                        .into_iter()
-                        .map(|e| e.item)
-                        .collect::<Vec<_>>()
+                    found.with(|list| list.0.iter().map(|e| e.item.clone()).collect::<Vec<_>>())
                 })
                 .filterable(false)
                 .auto_focus(true)
@@ -231,11 +239,13 @@ pub fn palette(ui: Ui) -> impl IntoElement {
                 })
                 .h(move || {
                     // As tall as what it lists, up to eight or so.
-                    let found = entries(ui, &query.get());
-                    let mut groups: Vec<_> = found.iter().map(|e| e.item.group.clone()).collect();
-                    groups.dedup();
-                    let tall = 62.0 + 34.0 * found.len() as f32 + 32.0 * groups.len() as f32;
-                    px(tall.min(400.0))
+                    found.with(|list| {
+                        let mut groups: Vec<_> =
+                            list.0.iter().map(|e| e.item.group.clone()).collect();
+                        groups.dedup();
+                        let tall = 62.0 + 34.0 * list.0.len() as f32 + 32.0 * groups.len() as f32;
+                        px(tall.min(400.0))
+                    })
                 });
             view()
                 .absolute()

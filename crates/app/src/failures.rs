@@ -34,22 +34,21 @@ impl Place {
         format!("{}:{}", file.display(), self.line)
     }
 
-    /// The file, where it is there to be read.
+    /// The file, where it is there to be read inside the project folder.
     pub fn path(&self, dir: Option<&Path>) -> Option<PathBuf> {
+        let dir = dir?;
+        let base = std::fs::canonicalize(dir).ok()?;
         let file = Path::new(&self.file);
-        let path = match dir {
-            Some(dir) => dir.join(file),
-            None if file.is_absolute() => file.to_path_buf(),
-            None => return None,
+        let within_base = |candidate: PathBuf| {
+            let canon = std::fs::canonicalize(candidate).ok()?;
+            (canon.is_file() && canon.starts_with(&base)).then_some(canon)
         };
-        // (A JVM names the package's folder, not where the sources are.)
-        let within = || {
-            let mut each = SOURCES
+        within_base(dir.join(file)).or_else(|| {
+            // (A JVM names the package's folder, not where the sources are.)
+            SOURCES
                 .iter()
-                .map(|from| dir.map(|d| d.join(from).join(file)));
-            each.find_map(|p| p.filter(|p| p.is_file()))
-        };
-        path.is_file().then_some(path).or_else(within)
+                .find_map(|from| within_base(dir.join(from).join(file)))
+        })
     }
 }
 
@@ -70,7 +69,7 @@ const OTHERS: &[&str] = &[
     "/usr/lib/",
     "/libexec/",
     "node:",
-    "internal/",
+    "node:internal/",
     "_testmain.go",
     "/gems/",
     "/lib/ruby/",
@@ -124,6 +123,9 @@ fn of_package(line: &str, file: &str) -> Option<String> {
 /// The place a line of a traceback names, if it is in your code.
 pub fn place(line: &str) -> Option<Place> {
     let (file, number) = named_in(line)?;
+    if number == 0 {
+        return None;
+    }
     if file.ends_with(".java") || file.ends_with(".kt") {
         return Some(Place {
             file: of_package(line, file)?,
@@ -136,7 +138,7 @@ pub fn place(line: &str) -> Option<Place> {
     let yours = !OTHERS.iter().any(|other| slashed.contains(other))
         && !file.contains('<')
         && !file.get(2..).is_some_and(|rest| rest.contains(':'));
-    (yours && number > 0).then(|| Place {
+    yours.then(|| Place {
         file: file.into(),
         line: number,
     })
@@ -151,15 +153,23 @@ fn named_in(line: &str) -> Option<(&str, u32)> {
             .unwrap_or(text.len());
         text[..end].parse::<u32>().ok()
     };
+    let after_last_ws = |text: &str| {
+        text.char_indices()
+            .rfind(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8())
+    };
     if let Some((file, rest)) = line
         .strip_prefix("File \"")
         .and_then(|l| l.split_once("\", line "))
     {
+        if !CODE.iter().any(|end| file.ends_with(end)) {
+            return None;
+        }
         return Some((file, number(rest)?));
     }
     // PHP's: `#3 /shop/orders.php(9): save()`.
     if let Some((before, rest)) = line.split_once(".php(") {
-        let from = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        let from = after_last_ws(before);
         return Some((&line[from..before.len() + 4], number(rest)?));
     }
     line.match_indices(':').find_map(|(at, _)| {
@@ -170,8 +180,8 @@ fn named_in(line: &str) -> Option<(&str, u32)> {
         let line = number(&line[at + 1..])?;
         let from = before
             .rfind('(')
-            .or_else(|| before.rfind(char::is_whitespace))
-            .map_or(0, |i| i + 1);
+            .map(|i| i + 1)
+            .unwrap_or_else(|| after_last_ws(before));
         let file = before[from..].trim_start_matches(['"', '\'', '[']);
         Some((file.strip_prefix("file://").unwrap_or(file), line))
     })
@@ -298,6 +308,9 @@ pub struct Failures {
     heard: Option<Instant>,
     /// The marks do not say when each test ran.
     untimed: bool,
+    /// Open `node:test` `describe()` suites (`▶ name`), whose closing line
+    /// carries the cumulative duration of all child tests.
+    suites: Vec<String>,
     /// The Go test running now, and what each printed.
     go: Option<String>,
     go_said: HashMap<String, Failure>,
@@ -334,7 +347,11 @@ impl Failures {
         self.heard = Some(now);
     }
 
-    fn begin(&mut self, name: String) -> &mut Failure {
+    fn begin(&mut self, name: String) -> Option<&mut Failure> {
+        if self.all.len() >= TESTS {
+            self.close();
+            return None;
+        }
         let at = self.all.len();
         if self.open.is_empty() || !self.all[self.open.start].said.is_empty() {
             self.open = at..at;
@@ -344,7 +361,7 @@ impl Failures {
             name,
             ..Failure::default()
         });
-        &mut self.all[at]
+        Some(&mut self.all[at])
     }
 
     fn close(&mut self) {
@@ -357,10 +374,14 @@ impl Failures {
             self.heard = Some(now);
         }
         if self.naming {
-            let name = &mut self.all[self.open.start].name;
-            name.push(' ');
-            name.push_str(line.trim_end_matches(':'));
-            self.naming = !line.ends_with(':') && name.len() < 1000;
+            if let Some(failure) = self.all.get_mut(self.open.start) {
+                let name = &mut failure.name;
+                name.push(' ');
+                name.push_str(line.trim_end_matches(':'));
+                self.naming = !line.ends_with(':') && name.len() < 1000;
+            } else {
+                self.naming = false;
+            }
             return;
         }
         if self.go(line, to, now) || self.heading(line, to, now) {
@@ -431,13 +452,21 @@ impl Failures {
                     return false;
                 };
                 self.close();
-                self.naming = !name.ends_with(':');
-                self.begin(name.trim_end_matches(':').into()).number = Some(number);
+                if let Some(failure) = self.begin(name.trim_end_matches(':').into()) {
+                    failure.number = Some(number);
+                    self.naming = !name.ends_with(':');
+                }
                 return true;
             }
             Part::Any => return false,
         }
-        // Node: `✖ failing tests:`, then each. Mocha: `2 failing`.
+        // Node: `▶ suite`, `✖ failing tests:`, then each. Mocha: `2 failing`.
+        if let Some(suite) = line.strip_prefix("▶ ") {
+            if self.suites.len() < 128 {
+                self.suites.push(suite.trim().into());
+            }
+            return true;
+        }
         if line == "✖ failing tests:" {
             self.part = Part::Node;
             return true;
@@ -451,8 +480,14 @@ impl Failures {
         }
         // As they go: `✔ reads the key (3ms)`, `1) saves an order`.
         if let Some((passed, name, took)) = checked(line) {
-            self.ran(took, now);
-            self.mark(name, !passed, None, to);
+            if self.suites.last().is_some_and(|s| s == name) {
+                // Closing a `describe()` suite prints the cumulative duration of
+                // its children, not a separate test's runtime.
+                self.suites.pop();
+            } else {
+                self.ran(took, now);
+                self.mark(name, !passed, None, to);
+            }
         } else if let Some((number, name)) = numbered(line) {
             self.ran(None, now);
             self.mark(name, true, Some(number), to);
@@ -496,22 +531,30 @@ impl Failures {
                 self.ran(seconds(took), now);
                 self.mark(name, failed == 1, None, to);
             }
-            if failed == 1 {
-                let said = self.go_said.remove(name).unwrap_or_default();
-                *self.begin(name.into()) = Failure {
+            let said = self.go_said.remove(name).unwrap_or_default();
+            if failed == 1
+                && let Some(slot) = self.begin(name.into())
+            {
+                *slot = Failure {
                     name: name.into(),
                     ..said
                 };
             }
             return true;
         }
-        if line == "FAIL" || line.starts_with("FAIL\t") || line.starts_with("ok ") {
+        if line == "FAIL"
+            || line.starts_with("FAIL\t")
+            || (line.starts_with("FAIL ") && (self.go.is_some() || !self.go_said.is_empty()))
+            || line.starts_with("ok ")
+        {
             self.close();
             self.go = None;
             self.go_said.clear();
             return line == "FAIL";
         }
-        if let Some(name) = &self.go {
+        if let Some(name) = &self.go
+            && (self.go_said.contains_key(name) || self.go_said.len() < TESTS)
+        {
             let failure = self.go_said.entry(name.clone()).or_default();
             keep(&mut failure.said, line);
             placed(&mut failure.place, line);
@@ -839,5 +882,80 @@ mod tests {
         let go = "panic: gone\n\ngoroutine 1 [running]:\nmain.save(...)\n/me/shop.go:3\nmain.main()\n/me/run.go:9 +0x1d\n";
         assert_eq!(last_place(go).unwrap().label(None), "/me/shop.go:3");
         assert_eq!(last_place("all is well\n"), None);
+    }
+
+    #[test]
+    fn hardening_rejects_traversal_line_zero_and_handles_unicode_ws() {
+        // Multi-byte whitespace before file path must never panic on UTF-8 slicing.
+        assert_eq!(
+            place("at\u{00A0}shop.js:12:3")
+                .map(|p| p.label(None))
+                .as_deref(),
+            Some("shop.js:12")
+        );
+        assert_eq!(
+            place("#0\u{3000}/shop/orders.php(9): save()")
+                .map(|p| p.label(None))
+                .as_deref(),
+            Some("/shop/orders.php:9")
+        );
+        // JVM line 0 is ignored rather than underflowing.
+        assert_eq!(place("at shop.Orders.save(Orders.java:0)"), None);
+        // Python non-code file paths are ignored.
+        assert_eq!(place("File \"/etc/passwd\", line 1, in <module>"), None);
+        // Go `internal/` packages belong to the user's repo, not Node internals.
+        assert_eq!(
+            place("internal/orders/store.go:42: failed")
+                .map(|p| p.label(None))
+                .as_deref(),
+            Some("internal/orders/store.go:42")
+        );
+        // Place::path rejects escapes outside project dir and None dir.
+        let dir = std::env::temp_dir().join(format!("lenslet-place-{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("lenslet-place-out-{}.py", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shop.py"), "x = 1\n").unwrap();
+        std::fs::write(&outside, "secret = 1\n").unwrap();
+        let inside = Place {
+            file: "shop.py".into(),
+            line: 1,
+        };
+        assert!(inside.path(Some(&dir)).is_some());
+        assert!(inside.path(None).is_none());
+        let abs_escape = Place {
+            file: outside.to_string_lossy().into_owned(),
+            line: 1,
+        };
+        assert!(abs_escape.path(Some(&dir)).is_none());
+        let rel_escape = Place {
+            file: format!("../{}", outside.file_name().unwrap().to_string_lossy()),
+            line: 1,
+        };
+        assert!(rel_escape.path(Some(&dir)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
+
+        // Realistic `node --test` describe() suite timing: suite closing line
+        // arrives immediately after the last test with cumulative duration.
+        let mut f = Failures::default();
+        let mut now = Instant::now();
+        let mut to = 0u64;
+        let mut feed = |line: &str, dt_ms: u64| {
+            now += Duration::from_millis(dt_ms);
+            to += line.len() as u64 + 1;
+            f.line(line, to, now);
+        };
+        feed("▶ shop", 0);
+        feed("✔ a (50ms)", 55);
+        feed("✖ b (60ms)", 65);
+        feed("✖ shop (120ms)", 1);
+        feed("✖ failing tests:", 1);
+        feed("✖ b (60ms)", 1);
+        feed("Error: boom", 1);
+        let tests = f.tests();
+        assert_eq!(tests.len(), 2, "{tests:#?}");
+        assert!(tests.iter().all(|t| t.to.is_some()), "{tests:#?}");
     }
 }

@@ -572,6 +572,17 @@ impl Ui {
 
     /// Open the file at `path` beside the work, at `line`.
     pub fn show_code(&self, title: String, path: &std::path::Path, line: u32) {
+        const MAX_CODE_BYTES: u64 = 2 * 1024 * 1024;
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(e) => return self.say(format!("{}: {e}", path.display())),
+        };
+        if !meta.is_file() || meta.len() > MAX_CODE_BYTES {
+            return self.say(t(
+                "This file is too large to preview here",
+                "这个文件太大，无法在这里预览",
+            ));
+        }
         match std::fs::read(path) {
             Ok(code) => {
                 self.selected.set(None);
@@ -649,6 +660,8 @@ impl Ui {
     pub fn clear(&self) {
         engine().clear();
         self.selected.set(None);
+        self.preview.set(None);
+        self.late.set(None);
         // The services listed start over too.
         self.service.set(None);
         // Only the run still going stays.
@@ -891,9 +904,20 @@ impl Ui {
     }
 
     async fn open_account_file(&self, path: PathBuf) {
+        const MAX_ACCOUNT_BYTES: u64 = 64 * 1024 * 1024;
         let ui = *self;
         ui.hold(ts("Opening the account…", "正在打开账户…"));
-        let read = offload(move || std::fs::read_to_string(&path)).await;
+        let read = offload(move || {
+            let meta = std::fs::metadata(&path)?;
+            if !meta.is_file() || meta.len() > MAX_ACCOUNT_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Account file exceeds the 64 MB limit.",
+                ));
+            }
+            std::fs::read_to_string(&path)
+        })
+        .await;
         let text = match read {
             Some(Ok(text)) => text,
             Some(Err(e)) => return ui.say(e.to_string()),
@@ -937,6 +961,13 @@ impl Ui {
             self.say(t("Select a call first", "请先选中一次调用"));
             return;
         };
+        if call.undelivered.is_some() {
+            self.say(t(
+                "Undelivered events have no HTTP request to copy",
+                "未投递的事件没有可复制的 HTTP 请求",
+            ));
+            return;
+        }
         let text = match form {
             CopyAs::Cli => copy_as::aws_cli(&call),
             CopyAs::Curl => Some(copy_as::curl(&call, &engine().endpoint())),
@@ -1367,9 +1398,14 @@ fn workbench() -> AnyElement {
         }
         let run = ui.run();
         let key = ui.snap.with(|s| {
-            // The session's version: a call found failed later (a function a
-            // notification invoked) changes in place, and the list shows it.
-            (s.version, s.calls.len(), s.calls.last().map(|c| c.seq), run)
+            // Only rebuild when calls/runs/overrides changed, not on background
+            // resource inventory refreshes.
+            (
+                s.calls_version,
+                s.calls.len(),
+                s.calls.last().map(|c| c.seq),
+                run,
+            )
         });
         if listed.replace(Some(key)) == Some(key) {
             return;

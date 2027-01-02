@@ -1,3 +1,53 @@
+# Lenslet 33.0.0
+
+Run your code from any terminal or coding agent with the same isolated diagnosis
+as the window, expose Lenslet's ground truth directly over MCP, diff least-privilege
+IAM policies against what you already ship, and harden security, diagnosis, and
+stability across the entire stack.
+
+## Run from anywhere & MCP for coding agents
+- **`lenslet run [--json] -- <cmd> [args…]`**: Runs any command against the
+  running Lenslet window with an isolated run ID and access key, streams output
+  live, and prints a concise root-cause diagnosis on failure (or JSON with
+  `--json`).
+- **`lenslet mcp`**: Zero-dependency stdio Model Context Protocol server
+  exposing six read-only truth tools (`lenslet_status`, `lenslet_diagnosis`,
+  `lenslet_calls`, `lenslet_call`, `lenslet_policy`, `lenslet_resources`).
+- **Live resource state in inspection & diagnosis**: `GET /_lenslet/v1/resource`
+  fetches live emulator attributes and rows for any resource, and
+  `/_lenslet/v1/diagnosis` enriches failures with the root call's live resource
+  state.
+
+## Production-ready IAM delivery
+- **`lenslet policy --diff <existing.json>`**: Deny-aware comparison against an
+  existing IAM policy document showing missing permissions (including explicit
+  `Deny` overrides) and unused `Allow` entries.
+- **`lenslet policy --by-role`**: Splits compiled least-privilege policies by
+  assumed role, Lambda execution role, and caller.
+- **IAM accuracy**: Covers `s3:ListAllMyBuckets`, `s3:HeadObject`,
+  `dynamodb:BatchGetItem`/`BatchWriteItem`/`TransactGetItems`/`TransactWriteItems`
+  multi-table permissions, `sts:AssumeRole` resource ARN, `sqs:SendMessageBatch`/
+  `DeleteMessageBatch` target resolution, explicit `Deny` checks on role
+  policies, and accurate `iam:PassRole` targets.
+
+## Security & stability hardening
+- **Local inspection authentication**: `/_lenslet/v1/*` now requires a per-launch
+  128-bit Bearer token stored in owner-only (`0600`) window files and exported
+  as `LENSLET_TOKEN` (auto-loaded by the CLI and MCP server).
+- **Strict loopback & request bounds**: Tightened `Host` validation against DNS
+  rebinding bypasses, enforced body size limits (HTTP 413), bounded wire
+  decoders, and fixed `curl`/`boto3`/CLI code-generation escaping & sensitive
+  header redaction.
+- **Diagnosis, watchers & observer fixes**: Fixed HTTP API v2 `BadAnswer` false
+  positives, Step Functions `Parallel`/`Map` failed-state tracing, sync Lambda
+  `printed_failure` false flips, cross-run `ConditionalCheckFailedException`
+  misattribution, FIFO/SNS observer lock-release ordering, EventBridge `$or`
+  pseudo-path noise, API Gateway duplicate `GetFunctionConfiguration` calls, and
+  S3 notification `withheld` merging.
+- **Lifecycle, UI & packaging**: Clean shutdown of HTTP listener and stale
+  window files, decoupled call-list refresh from resource polling ticks, capped
+  file reads and failure maps, and hardened Linux/macOS packaging scripts.
+
 # Lenslet 32.0.0
 
 AWS refuses a request in few words: "The conditional request failed", "The

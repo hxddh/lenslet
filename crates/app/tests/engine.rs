@@ -592,21 +592,57 @@ fn both_of_a_functions_fixes_stand_through_a_rewind() {
     assert!(again > deployed);
 }
 
+fn inspect_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n");
+    if let Some(tok) = token {
+        req.push_str(&format!("authorization: Bearer {tok}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str("content-type: application/json\r\n");
+        req.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    req.push_str("connection: close\r\n\r\n");
+    req.push_str(body);
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let body = response.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+    (status, body)
+}
+
 /// Asking for a run there is not is an error, and says so.
 #[test]
 fn inspecting_an_unknown_run_is_an_error() {
     let engine = Engine::start(0).expect("start");
     let port = engine.port;
+    let tok = engine.inspect_token().to_string();
     run(&engine, "make", || {
         sqs(port, "CreateQueue", r#"{"QueueName":"a"}"#);
     });
+    // Missing or wrong Bearer token is rejected with 401.
+    assert_eq!(
+        inspect_http(port, "GET", "/_lenslet/v1/status", None, "").0,
+        401
+    );
+    assert_eq!(
+        inspect_http(port, "GET", "/_lenslet/v1/status", Some("wrong"), "").0,
+        401
+    );
     for what in ["diagnosis", "calls", "policy"] {
         let ask = |run: &str| {
-            rest(
+            inspect_http(
                 port,
-                "aws",
                 "GET",
                 &format!("/_lenslet/v1/{what}?run={run}"),
+                Some(&tok),
                 "",
             )
         };
@@ -615,4 +651,84 @@ fn inspecting_an_unknown_run_is_an_error() {
         assert_eq!(status, 404, "{what}: {body}");
         assert!(body.contains("no run #99"), "{body}");
     }
+}
+
+/// External run isolation (`POST /_lenslet/v1/runs/start` & `/end`) and
+/// live resource inspection (`GET /_lenslet/v1/resource`).
+#[test]
+fn external_run_lifecycle_and_resource_inspect() {
+    let engine = Engine::start(0).expect("start");
+    let port = engine.port;
+    let tok = engine.inspect_token().to_string();
+
+    let (st, started) = inspect_http(
+        port,
+        "POST",
+        "/_lenslet/v1/runs/start",
+        Some(&tok),
+        r#"{"command":"pytest tests/test_orders.py"}"#,
+    );
+    assert_eq!(st, 200, "{started}");
+    let started: serde_json::Value = serde_json::from_str(&started).unwrap();
+    let run_id = started["runId"].as_u64().unwrap();
+    let access_key = started["accessKeyId"].as_str().unwrap().to_string();
+    assert!(access_key.starts_with("lenslet-run-"));
+
+    // Send a signed SQS CreateQueue with the external run's isolated access key.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let payload = r#"{"QueueName":"ext-orders"}"#;
+    let req = format!(
+        "POST / HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\ncontent-type: application/x-amz-json-1.0\r\n\
+         x-amz-target: AmazonSQS.CreateQueue\r\n\
+         authorization: AWS4-HMAC-SHA256 Credential={access_key}/20260101/us-east-1/sqs/aws4_request, SignedHeaders=host, Signature=0\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+    let (st, ended) = inspect_http(
+        port,
+        "POST",
+        &format!("/_lenslet/v1/runs/{run_id}/end"),
+        Some(&tok),
+        r#"{"exit":0,"printed":"1 passed"}"#,
+    );
+    assert_eq!(st, 200, "{ended}");
+
+    // The call is attributed specifically to `run_id`.
+    let (st, calls_body) = inspect_http(
+        port,
+        "GET",
+        &format!("/_lenslet/v1/calls?run={run_id}"),
+        Some(&tok),
+        "",
+    );
+    assert_eq!(st, 200, "{calls_body}");
+    let calls_json: serde_json::Value = serde_json::from_str(&calls_body).unwrap();
+    assert_eq!(calls_json["total"].as_u64(), Some(1));
+    assert_eq!(calls_json["calls"][0]["operation"], "CreateQueue");
+
+    // Resource endpoint returns live emulator state for `sqs/ext-orders`.
+    wait_for("sqs queue appears in resources", || {
+        engine.refresh();
+        engine
+            .snapshot()
+            .resources
+            .iter()
+            .any(|g| g.service == "sqs" && g.items.iter().any(|r| r.name == "ext-orders"))
+    });
+    let (st, res_body) = inspect_http(
+        port,
+        "GET",
+        "/_lenslet/v1/resource?service=sqs&name=ext-orders",
+        Some(&tok),
+        "",
+    );
+    assert_eq!(st, 200, "{res_body}");
+    let res_json: serde_json::Value = serde_json::from_str(&res_body).unwrap();
+    assert_eq!(res_json["service"], "sqs");
+    assert_eq!(res_json["name"], "ext-orders");
 }

@@ -4,9 +4,8 @@
 
 use crate::session::{Call, Sent};
 
-/// The services with one namespace across every Region (as the emulator
-/// has them: SES's identities are shared).
-const GLOBAL: &[&str] = &["s3", "iam", "ses"];
+/// The services with one namespace across every Region.
+const GLOBAL: &[&str] = &["s3", "iam"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ResourceId {

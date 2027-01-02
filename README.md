@@ -150,16 +150,18 @@ yours and **Take Back**. When your code sets the same thing itself, or gives
 the role a policy of its own that allows the same, Lenslet's change retires
 and says so.
 
-You can also pass a project directory (`lenslet ./my-app`) or inspect a
-running Lenslet window from another shell or coding agent without opening
-any extra UI:
+You can also pass a project directory (`lenslet ./my-app`), run commands
+directly against the running window from any shell or coding agent, or connect
+an MCP client without opening any extra UI:
 
 ```bash
+lenslet run -- pytest           # run against Lenslet with isolated run attribution & diagnosis
+lenslet mcp                     # stdio MCP server exposing 6 read-only truth tools
 lenslet status                  # active regions, call counts, latest run, active fixes
-lenslet diagnosis               # root-cause chain, error, and Lambda logs (--json)
+lenslet diagnosis               # root-cause chain, error, resource state, and Lambda logs (--json)
 lenslet calls --failed          # recent AWS calls (--service, --region, --limit, --json)
 lenslet call 12                 # full request/response + Lambda logs for call #12
-lenslet policy                  # compiled least-privilege IAM policy JSON
+lenslet policy --by-role        # least-privilege IAM policy (whole, --by-role, or --diff <file>)
 lenslet resources               # current local AWS inventory
 ```
 

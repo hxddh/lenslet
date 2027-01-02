@@ -214,7 +214,9 @@ fn rpcv2_target(headers: &HeaderMap, path: &str) -> (Option<String>, Option<Stri
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("cbor"));
-    let _ = has_cbor_hint;
+    if !has_cbor_hint {
+        return (None, None);
+    }
     if raw_op.is_empty() || !raw_op.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return (None, None);
     }
@@ -498,14 +500,27 @@ fn s3_operation(method: &str, path: &str, headers: &HeaderMap) -> Option<String>
 /// the path.
 pub fn s3_host_bucket(host: &str) -> Option<&str> {
     let host = strip_port(host).trim_end_matches('.');
-    let name = if let Some(at) = host.find(".s3.").or_else(|| host.find(".s3-")) {
+    let lower = host.to_ascii_lowercase();
+    let name = if let Some(at) = lower.rfind(".s3.").or_else(|| lower.rfind(".s3-")) {
         &host[..at]
-    } else if let Some(name) = host.strip_suffix(".s3") {
-        name
+    } else if lower.ends_with(".s3") {
+        &host[..host.len() - 3]
+    } else if lower.ends_with(".localhost") {
+        let bare = &host[..host.len() - ".localhost".len()];
+        // `s3.localhost` and regional `s3.us-east-1.localhost` are path-style endpoints.
+        if bare.eq_ignore_ascii_case("s3")
+            || bare
+                .to_ascii_lowercase()
+                .strip_prefix("s3.")
+                .is_some_and(|r| !r.is_empty() && !r.contains('.'))
+        {
+            return None;
+        }
+        bare
     } else {
-        host.strip_suffix(".localhost")?
+        return None;
     };
-    (!name.is_empty() && name != "s3" && !name.starts_with('[')).then_some(name)
+    (!name.is_empty() && !name.eq_ignore_ascii_case("s3") && !name.starts_with('[')).then_some(name)
 }
 
 /// One field of an `application/x-www-form-urlencoded` body, decoded; empty
@@ -959,5 +974,33 @@ mod tests {
             "no-reply@shop.dev"
         );
         assert_eq!(email_address(" no-reply@shop.dev "), "no-reply@shop.dev");
+    }
+
+    #[test]
+    fn non_cbor_four_segment_paths_are_not_rpcv2_operations() {
+        let mut s3_headers = HeaderMap::new();
+        s3_headers.insert(
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=AKIA/20270101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00"
+                .parse()
+                .unwrap(),
+        );
+        let info = wire_info(&s3_headers, "/service/foo/operation/bar");
+        assert_eq!(info.service, "s3");
+        assert_eq!(info.operation, None);
+
+        let mut cbor_headers = s3_headers.clone();
+        cbor_headers.insert("smithy-protocol", "rpc-v2-cbor".parse().unwrap());
+        let cbor_info = wire_info(
+            &cbor_headers,
+            "/service/GraniteServiceVersion20100801/operation/PutMetricData",
+        );
+        assert_eq!(cbor_info.operation.as_deref(), Some("PutMetricData"));
+
+        assert_eq!(s3_host_bucket("s3.us-east-1.localhost:4510"), None);
+        assert_eq!(
+            s3_host_bucket("shop.s3.us-east-1.localhost:4510"),
+            Some("shop")
+        );
     }
 }

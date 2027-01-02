@@ -590,14 +590,36 @@ impl Seen<'_> {
         }
         if said("operand in the update expression has an incorrect data type") {
             let item = self.updated(request)?;
+            let list_append = request["UpdateExpression"]
+                .as_str()
+                .is_some_and(|u| u.to_ascii_lowercase().contains("list_append("));
             let (name, is, value) = operands(request).into_iter().find_map(|name| {
                 let value = item.has.get(name)?;
-                let is = kind(value).filter(|k| !matches!(*k, "Number" | "Set" | "List"))?;
+                let is = kind(value).filter(|k| {
+                    if list_append {
+                        *k != "List"
+                    } else {
+                        !matches!(*k, "Number" | "Set" | "List")
+                    }
+                })?;
                 Some((name, is, value))
             })?;
             let value = empty::text(value).map_or(Default::default(), |v| {
                 [format!("It holds {v}. "), format!("它存的是 {v}。")]
             });
+            if list_append {
+                return say(
+                    "operand",
+                    [
+                        format!("{name} is a {is}, not a list"),
+                        format!("{name} 是{}，不是列表", kind_zh(is)),
+                    ],
+                    [
+                        format!("{}list_append needs a List.", value[0]),
+                        format!("{}list_append 需要列表类型。", value[1]),
+                    ],
+                );
+            }
             return say(
                 "operand",
                 [
@@ -846,14 +868,26 @@ impl Seen<'_> {
                     "桶名由 3 到 63 个小写字母、数字、点和连字符组成，开头和结尾必须是字母或数字。",
                 ],
             ),
-            "IllegalLocationConstraintException" => {
+            "IllegalLocationConstraintException" | "InvalidLocationConstraint" => {
                 let region = self.call.region.as_deref().unwrap_or(crate::engine::REGION);
                 let body = &self.call.request.body;
                 let asked = body
                     .split_once("<LocationConstraint>")
                     .and_then(|(_, rest)| rest.split_once('<'))
-                    .map(|(asked, _)| asked.trim());
+                    .map(|(asked, _)| asked.trim())
+                    .filter(|s| !s.is_empty());
                 match asked {
+                    Some(asked) if asked == region && region == "us-east-1" => say(
+                        "location",
+                        [
+                            format!("us-east-1 does not take a LocationConstraint for {name}"),
+                            format!("在 us-east-1 创建 {name} 时不能传 LocationConstraint"),
+                        ],
+                        [
+                            "Omit CreateBucketConfiguration when creating a bucket in us-east-1.",
+                            "在 us-east-1 创建桶时去掉 CreateBucketConfiguration。",
+                        ],
+                    ),
                     Some(asked) => say(
                         "location",
                         [
@@ -1163,21 +1197,28 @@ fn filled(expression: &str, request: &Value) -> String {
         .into_iter()
         .flatten()
     {
-        given.push((name, is.as_str().unwrap_or_default().into()));
+        if !name.is_empty() {
+            given.push((name, is.as_str().unwrap_or_default().into()));
+        }
     }
     for (name, is) in request["ExpressionAttributeValues"]
         .as_object()
         .into_iter()
         .flatten()
     {
-        given.extend(empty::text(is).map(|is| (name, is)));
+        if !name.is_empty() {
+            given.extend(empty::text(is).map(|is| (name, is)));
+        }
     }
     // (The longest first: `:v` begins `:version` too.)
     given.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut said = String::new();
     let mut rest = expression;
     while let Some(first) = rest.chars().next() {
-        match given.iter().find(|(name, _)| rest.starts_with(*name)) {
+        match given.iter().find(|(name, _)| {
+            rest.starts_with(name.as_str()) && !rest[name.len()..].starts_with(is_ident)
+        }) {
             Some((name, is)) => {
                 said.push_str(is);
                 rest = &rest[name.len()..];
@@ -1328,5 +1369,23 @@ mod tests {
         ] {
             assert_eq!(of(&c, &[], &[]), None);
         }
+    }
+
+    #[test]
+    fn filled_handles_empty_placeholder_and_identifier_boundaries() {
+        let req = json!({
+            "ExpressionAttributeValues": {
+                "": {"S": "bad"},
+                ":v": {"N": "1"},
+                ":val": {"N": "2"},
+            },
+            "ExpressionAttributeNames": {
+                "": "bad",
+                "#s": "status",
+                "#st": "state",
+            }
+        });
+        let out = filled("#s = :v AND #st = :val", &req);
+        assert_eq!(out, "status = 1 AND state = 2");
     }
 }

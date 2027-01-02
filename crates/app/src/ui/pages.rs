@@ -563,7 +563,7 @@ pub fn resource(ui: Ui) -> AnyElement {
                                         .columns
                                         .iter()
                                         .position(|n| n == "Body" || n == "Message")
-                                        .unwrap_or(c.columns.len() - 1);
+                                        .unwrap_or_else(|| c.columns.len().saturating_sub(1));
                                     c.columns
                                         .iter()
                                         .enumerate()
