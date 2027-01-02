@@ -59,8 +59,9 @@ fn started(mut command: Command) -> Child {
 }
 
 fn tell(child: &Child, signal: &str) {
-    let told = Command::new("kill").args([signal, &child.id().to_string()]);
-    assert!({ told }.status().unwrap().success());
+    let child = child.id().to_string();
+    let told = Command::new("kill").args([signal, &child]).status();
+    assert!(told.unwrap().success());
 }
 
 #[test]
@@ -175,7 +176,7 @@ fn a_policy_is_compared_with_what_the_code_named() {
 
     // Narrower than the bucket, and enough; and one that is not.
     let file = std::env::temp_dir().join(format!("lenslet-v34-{}.json", std::process::id()));
-    let mut compared = |key: &str| {
+    let compared = |key: &str| {
         let policy = format!(
             r#"{{"Statement":[
                 {{"Effect":"Allow","Action":["iam:*","lambda:*","logs:*","s3:CreateBucket"],"Resource":"*"}},

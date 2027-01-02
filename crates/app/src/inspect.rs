@@ -1553,11 +1553,21 @@ fn print_policy_diff(needs: &str, existing_file: &str, as_json: bool) -> i32 {
         for m in missing {
             println!("  + {} on {}", text(&m["action"]), text(&m["resource"]));
             let exact = m["exact"].as_array().map_or(&[][..], |l| l);
-            for resource in exact.iter().filter(|e| **e != m["resource"]).take(3) {
-                println!("      {}", text(resource));
+            // (Not those that differ in the Region or the account alone.)
+            let what = |v: &Value| {
+                text(v)
+                    .splitn(6, ':')
+                    .last()
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let named = exact.iter().filter(|e| what(e) != what(&m["resource"]));
+            let named: Vec<String> = named.map(text).collect();
+            for resource in named.iter().take(3) {
+                println!("      {resource}");
             }
-            if exact.len() > 3 {
-                println!("      … {} in all", exact.len());
+            if named.len() > 3 {
+                println!("      … {} in all", named.len());
             }
         }
     }

@@ -386,19 +386,27 @@ mod terminal {
 }
 
 /// Ctrl+C is the command's to answer: Lenslet waits for its end, and says
-/// how it went. The terminal tells the command itself; where another program
-/// told Lenslet alone, it is told on.
+/// how it went. The terminal tells the command itself; what another program
+/// tells Lenslet is told on.
 #[cfg(unix)]
 mod signals {
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     static CHILD: AtomicI32 = AtomicI32::new(0);
+    /// Whether Ctrl+C reaches Lenslet and the command alike, where a signal
+    /// does not say that the keyboard sent it.
+    static TYPED: AtomicBool = AtomicBool::new(false);
 
-    extern "C" fn wait(_: libc::c_int) {}
-
-    extern "C" fn tell(signal: libc::c_int) {
+    extern "C" fn tell(signal: libc::c_int, from: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        let keys = signal == libc::SIGINT || signal == libc::SIGQUIT;
+        // SAFETY: the system passes what it knows of the signal; on Linux, one
+        // from the keyboard is of no process.
+        let typed = match cfg!(target_os = "linux") {
+            true => unsafe { (*from).si_pid() == 0 },
+            false => TYPED.load(Ordering::Relaxed),
+        };
         let child = CHILD.load(Ordering::Relaxed);
-        if child > 0 {
+        if child > 0 && !(keys && typed) {
             // SAFETY: `kill` may be called in a signal handler.
             unsafe { libc::kill(child, signal) };
         }
@@ -409,17 +417,22 @@ mod signals {
     }
 
     pub fn hear() {
-        // SAFETY: the handlers do only what a handler may; a handled signal
-        // is the command's default again, and one ignored (`nohup`) stays so.
+        // SAFETY: the handler does only what one may; a handled signal is the
+        // command's default again, and one ignored (`nohup`) stays so.
         unsafe {
             let typed = libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp();
+            TYPED.store(typed, Ordering::Relaxed);
             for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
-                let keys = signal == libc::SIGINT || signal == libc::SIGQUIT;
-                let handler = if keys && typed { wait } else { tell };
-                let handler = handler as extern "C" fn(libc::c_int) as libc::sighandler_t;
-                if libc::signal(signal, handler) == libc::SIG_IGN {
-                    libc::signal(signal, libc::SIG_IGN);
+                let mut was: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut was);
+                if was.sa_sigaction == libc::SIG_IGN {
+                    continue;
                 }
+                let mut now: libc::sigaction = std::mem::zeroed();
+                let handler: extern "C" fn(_, _, _) = tell;
+                now.sa_sigaction = handler as libc::sighandler_t;
+                now.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+                libc::sigaction(signal, &now, std::ptr::null_mut());
             }
         }
     }
